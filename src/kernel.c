@@ -21,6 +21,9 @@
 
 uint32_t multiboot_info_ptr = 0;
 uint32_t multiboot_flags = 0;
+/* Loader name from the multiboot info (flags bit 9), copied at entry before
+ * low memory is recycled.  Empty when the loader does not advertise one. */
+char boot_loader_name_buf[64] = {0};
 
 /* COM1 must be programmed before anything writes a diagnostic to it.  This
  * used to live in net.c (net_init), which meant a machine with no NIC -- or
@@ -132,6 +135,25 @@ static void storage_selftest(void) {
 void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
     (void)mb_magic;
     multiboot_info_ptr = mb_info;
+
+    /* Copy the loader name out of the multiboot info right away: the info
+     * block sits in low memory that the page allocator hands out later, so by
+     * the time cmd_about() runs it has been overwritten. */
+    if (mb_info) {
+        const uint32_t *mbi = (const uint32_t *)mb_info;
+        if (mbi[0] & (1u << 9)) {
+            const char *n = (const char *)mbi[0x40 / 4];
+            uint32_t a = (uint32_t)n;
+            if (a >= 0x1000u && a < 0x100000u) {
+                int i = 0;
+                while (n[i] && i < (int)sizeof(boot_loader_name_buf) - 1) {
+                    boot_loader_name_buf[i] = n[i];
+                    i++;
+                }
+                boot_loader_name_buf[i] = 0;
+            }
+        }
+    }
 
     vga_init();
     serial_init();       /* COM1 115200 8N1 before any diagnostic */

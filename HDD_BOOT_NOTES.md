@@ -33,7 +33,7 @@
 
 ```
 LBA 0            stage1.s   512 B   MBR：用 INT 13h AH=42h 读 LBA 1..4 到 0x7E00
-LBA 1..4         stage2.s   2048 B  ATA PIO loader（32 位保护模式）
+LBA 1..4         stage2.s   2048 B  实模式加载器：INT13h 读 + INT15h AH=87h 搬移
 LBA 5..2047      ——                 1 MiB 空隙，未使用
 LBA 2048..        FAT32 分区         由 fat_mkfs 建立
 分区之后          kernel.bin          由 install 从内存拷入（见下）
@@ -41,11 +41,22 @@ LBA 2048..        FAT32 分区         由 fat_mkfs 建立
 
 - **stage1**（`boot/stage1.s`）：只做一件事——把 stage2 从 LBA 1 读到 `0x0000:0x7E00`
   然后跳过去。分区表和 `0xAA55` 保留，安装器只覆盖前 `0x1BE` 字节。
-- **stage2**（`boot/stage2.s`）：开 A20、读 INT 15h AH=88h 的扩展内存大小，
-  然后**一次性**进入 32 位保护模式，从此不再回实模式。用自己实现的 ATA PIO
-  （`0x1F0`，`rep insw` 一条指令搬一个扇区）把内核读到 `0x01000000`。
-- 加载完成后伪造一个最小 multiboot info（`0x9000`），`eax=0x2BADB002`、`ebx=0x9000`，
-  跳到 **multiboot header 里的 `entry_addr`（`load_addr + 0x1C`）**。
+- **stage2**（`boot/stage2.s`）：**全程实模式**。开 A20、读 INT 15h AH=88h 的扩展
+  内存大小，然后循环：INT 13h AH=42h 读 120 扇区到 0x10000 的 bounce buffer，
+  再用 INT 15h AH=87h（BIOS 块移动服务）把它搬到 `0x01000000`。全部读完后
+  一次性进入保护模式，伪造 multiboot info（`0x9000`），`eax=0x2BADB002`、
+  `ebx=0x9000`，跳到 **multiboot header 里的 `entry_addr`（`load_addr + 0x1C`）**。
+
+### 为什么是 INT13h + INT15h 而不是自己驱动 ATA
+
+两条路都实现并验证过，最终选 INT13h 是因为**通用性**：
+
+- **ATA PIO 版本**（曾经跑通）：进保护模式后用 `0x1F0` 端口 + `rep insw` 读盘。
+  实测约 4800 扇区/秒，10 MiB 内核 4 秒读完，比 INT13h 快。但它**只认 legacy
+  IDE 端口**——纯 AHCI 的机器（VMware 的部分 SATA 配置就是）根本不暴露 `0x1F0`，
+  会停在 `ata_error`。
+- **INT13h + INT15h 版本**（当前采用）：只用 BIOS 服务，任何能启动的 x86 都能用。
+  代价是慢一些（BIOS 逐扇区读 + 两次搬移）。
 
 ### 关键点：入口不是 load_addr
 
@@ -54,14 +65,23 @@ header 的 `entry_addr` 字段（偏移 `0x1C`）。跳到 `0x1000000` 本身是
 必然崩溃。stage2 现在是现读 header 里的入口地址，所以内核重新链接也不需要改
 bootloader。
 
-### 为什么必须在保护模式里读盘
+### 三个必须记住的 BIOS 细节
 
-第一阶段版本用「INT 13h 读一块 → 进保护模式搬一块 → 回实模式」的循环，结果
-**第一次循环正常，第二次 `int 0x13` 就把整机复位**。串口探针定位到
-`2rPCSXb1234o` 后复位——即第一块数据搬完后，下一次 BIOS 调用直接 triple fault。
-原因是 SeaBIOS 的磁盘服务本身是 32 位 thunk，而我们换掉了 GDTR/IDTR，回来再调
-它状态就坏了。所以最后改成完全不用 BIOS 读盘，只在进入保护模式前用一次
-INT 15h AH=88h。
+1. **INT 13h AH=42h 单次最多 127 扇区**。写 128 会让 BIOS 越界，现象是第二次
+   调用直接把机器复位。现在用 120。
+2. **INT 15h AH=87h 的 `CX` 是字数（word），不是字节数**。传字节数会搬双倍长度、
+   跑出 buffer 末尾。字节数 / 2 才对。
+3. **INT 15h AH=87h 的 GDT 里偏移 `0x20`/`0x28` 是 BIOS 自己的 CS/SS 描述符**，
+   必须填成有效的 flat 描述符；留成 null 会让 BIOS 切保护模式时 #GP → triple
+   fault（现象：串口停在搬移前的最后一个探针，之后整机复位）。
+4. **描述符是 8 字节**：`limit_lo(2) base_lo(2) base_mid(1) access(1)
+   limit_hi+flags(1) base_hi(1)`。把 `limit_hi+flags` 写成 `.word` 会让整张
+   GDT 错位一格，表就完全无效了。
+
+另外，早期版本用「INT13h 读一块 → 进保护模式搬一块 → 回实模式」的循环，
+**第一次正常，第二次 `int 0x13` 就 triple fault**——SeaBIOS 的磁盘服务本身是
+32 位 thunk，换掉 GDTR/IDTR 后回来再调它状态已经坏了。这也是为什么现在要么
+全程实模式（当前方案），要么全程保护模式（ATA 方案），不能来回切。
 
 ### 内核为什么要放分区之后
 
@@ -102,11 +122,14 @@ python build/inject_hddboot.py build/disk.img build/kernel.bin \
 
 ## 已知限制
 
-- **只支持 ATA 主通道（I/O 端口 `0x1F0`）**。QEMU `-drive if=ide` 和绝大多数
-  BIOS 的 IDE 兼容模式都在这里；若某台机器把硬盘只暴露成原生 AHCI 而不提供
-  legacy 端口，stage2 会停在 `ata_error`（串口输出 `A`）。
-- **单扇区 PIO**，实测约 4800 扇区/秒（≈2.4 MiB/s），10 MiB 内核约 4 秒读完。
-  想更快可改成一次发 `sector count = N` 的批量读，命令开销能降两个数量级。
-- stage2 每 4096 扇区往 COM1 打一个 `.` 作为心跳，串口日志里那串点就是它。
+- **依赖 BIOS 的 INT 13h 扩展（EDD）**。1998 年以后的机器都有；纯 UEFI 无 CSM
+  的机器没有实模式 BIOS，这套方案不适用（那种机器要另做 UEFI 引导）。
+- **速度**：每批 120 扇区两次 BIOS 调用，10 MiB 内核约 8-10 秒。想更快可以
+  在保护模式下自己驱动 ATA（见上面 ATA PIO 的说明），代价是牺牲 AHCI 兼容性。
+- stage2 每 4096 扇区往 COM1 打一个 `.` 作为心跳，串口日志里那串点就是它；
+  读盘失败时打 `E` 并停机。
 - 内核必须是 multiboot 1 + AOUT kludge（`flags bit16`），且 `bss_end_addr` 等于
   `load_end_addr`（当前镜像满足；若将来出现真实 .bss，stage2 需要补清零）。
+- multiboot info 放在 `0x9000`，**内核会很快复用它**。`kernel_main()` 在入口
+  处把 `boot_loader_name` 复制到 `boot_loader_name_buf`，`cmd_about()` 之后
+  才读得到；直接留到 shell 里读 `multiboot_info_ptr` 只会读到 0。

@@ -253,19 +253,13 @@ static void cmd_about(void) {
     vga_set_fg(VGA_LIGHT_GREY);
     vga_write("  A tiny Unix-like OS on GRUB Multiboot\n");
     vga_write("  Architecture : i386 (32-bit x86)\n");
-    /* Report the loader that actually started us: multiboot flags bit 9
-     * carries boot_loader_name.  Our own stage2 advertises "CatOS stage2";
-     * GRUB advertises its version string. */
-    extern uint32_t multiboot_info_ptr;
+    /* Report the loader that actually started us.  kernel_main() copies the
+     * multiboot boot_loader_name into this buffer before low memory gets
+     * reused; when the loader does not provide one we assume GRUB, which is
+     * what the CD image uses. */
+    extern char boot_loader_name_buf[64];
     const char *loader = "GRUB 2 (ISO9660 / El Torito)";
-    if (multiboot_info_ptr) {
-        const uint32_t *mbi = (const uint32_t *)multiboot_info_ptr;
-        if (mbi[0] & (1u << 9)) {
-            const char *n = (const char *)mbi[0x40 / 4];
-            uint32_t a = (uint32_t)n;
-            if (a >= 0x1000u && a < 0x100000u && *n) loader = n;
-        }
-    }
+    if (boot_loader_name_buf[0]) loader = boot_loader_name_buf;
     vga_write("  Bootloader   : ");
     vga_write(loader);
     vga_write("\n");

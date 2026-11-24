@@ -48,10 +48,14 @@ def main():
         raise SystemExit('kernel does not fit: need LBA %d + %d, disk has %d'
                          % (kernel_lba, sectors, total))
 
-    # stage1: only the first 0x1BE bytes (boot code), keep MBR table + sig
+    # stage1: only the boot code.  Stop at 0x1A0 so the CatOS resource tag
+    # written by the installer survives, and never touch the partition table
+    # (0x1BE..0x1FD) or 0xAA55.
     boot = open(s1, 'rb').read()
     assert len(boot) == BPS and boot[510:512] == b'\x55\xaa'
-    d[0:0x1BE] = boot[0:0x1BE]
+    if any(boot[0x1A0:0x1BE]):
+        raise SystemExit('stage1 now extends into the resource-tag area')
+    d[0:0x1A0] = boot[0:0x1A0]
     d[446] = 0x80                 # mark partition 0 active (BIOS boot flag)
 
     # stage2 at LBA 1 (4 sectors), patch kernel LBA + sector count
