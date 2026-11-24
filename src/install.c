@@ -24,6 +24,9 @@
 #include "ce.h"
 #include "vga.h"
 #include <stdint.h>
+/* stage1/stage2 byte arrays, generated from boot/*.s by
+ * build/gen_bootblob.py during the build (see build.sh). */
+#include "bootblob.inc"
 
 #define IW 320
 #define IH 200
@@ -231,6 +234,86 @@ static void prog_cb(int done, int total, const char *path) {
     draw_frame();
 }
 
+/* ---- hard-disk boot chain -------------------------------------------- */
+/* The kernel runs on an identity map of low memory (see paging.c), so the
+ * multiboot header the loader copied to 0x1000000 is still readable from
+ * here.  That lets the installer copy "itself" onto the target disk without
+ * keeping a second 10 MiB copy inside the kernel image. */
+#define BOOT_KERNEL_ADDR  0x1000000u
+#define BOOT_MAGIC        0x1BADB002u
+#define BOOT_STAGE2_LBA   1u
+#define BOOT_CHUNK        32u          /* sectors per ATA write (<= 255) */
+
+static void boot_put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+static uint32_t boot_get32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Lay down stage1 (MBR), stage2 (LBA 1) and the kernel image (just past the
+ * FAT32 volume, whose tail fat_mkfs reserves) so the disk boots on its own.
+ * Returns 0 on success. */
+static int boot_install(int disk) {
+    uint8_t sec[512];
+
+    /* --- the disk must already carry a partition table --- */
+    if (block_read_disk(disk, 0, 1, sec) != 0) return -1;
+    if (sec[510] != 0x55 || sec[511] != 0xAA) return -1;
+    uint32_t part_start = boot_get32(sec + 446 + 8);
+    if (part_start < 3u || part_start >= block_disk_sectors(disk)) return -1;
+
+    /* --- the running kernel tells us where it ends --- */
+    const uint8_t *k = (const uint8_t *)BOOT_KERNEL_ADDR;
+    if (boot_get32(k) != BOOT_MAGIC) return -1;
+    uint32_t load_addr = boot_get32(k + 0x10);
+    uint32_t load_end  = boot_get32(k + 0x14);
+    if (load_addr != BOOT_KERNEL_ADDR || load_end <= load_addr) return -1;
+    uint32_t ksecs = (load_end - load_addr + 511u) / 512u;
+
+    /* --- where the kernel may live: right after the FAT32 volume --- */
+    if (block_read_disk(disk, part_start, 1, sec) != 0) return -1;
+    uint32_t vol_secs = boot_get32(sec + 0x20);
+    uint32_t kernel_lba = part_start + vol_secs;
+    if (kernel_lba + ksecs > block_disk_sectors(disk)) return -1;
+
+    /* --- stage1 into the MBR, keeping the partition table and 0xAA55 --- */
+    if (block_read_disk(disk, 0, 1, sec) != 0) return -1;
+    for (int i = 0; i < 0x1BE; i++) sec[i] = boot_stage1_blob[i];
+    sec[446] = 0x80;                /* boot flag on the first partition */
+    if (block_write_disk(disk, 0, 1, sec) != 0) return -1;
+
+    /* --- stage2 with the kernel location patched into it --- */
+    static uint8_t st2[BOOT_STAGE2_LEN];
+    for (int i = 0; i < BOOT_STAGE2_LEN; i++) st2[i] = boot_stage2_blob[i];
+    boot_put32(st2 + 0x600, kernel_lba);
+    boot_put32(st2 + 0x604, ksecs);
+    if (block_write_disk(disk, BOOT_STAGE2_LBA, 4, st2) != 0) return -1;
+
+    /* --- the kernel image, copied straight out of memory --- */
+    for (uint32_t off = 0; off < ksecs; ) {
+        uint32_t n = ksecs - off;
+        if (n > BOOT_CHUNK) n = BOOT_CHUNK;
+        if (block_write_disk(disk, kernel_lba + off, (uint8_t)n,
+                             k + off * 512u) != 0) return -1;
+        off += n;
+        if ((off & 0x1FFu) == 0 || off >= ksecs) {
+            st_pct = 10 + (int)(off * 82u / ksecs);
+            say("Writing the boot loader...");
+            draw_frame();
+        }
+    }
+
+    /* --- read back: the disk must really hold the kernel magic --- */
+    if (block_read_disk(disk, kernel_lba, 1, sec) != 0) return -1;
+    if (boot_get32(sec) != BOOT_MAGIC) return -1;
+    return 0;
+}
+
 /* ---- the install itself --------------------------------------------- */
 static void do_install(void) {
     int target = st_sel;
@@ -265,6 +348,19 @@ static void do_install(void) {
         }
     }
     st_pct = 8;
+
+    /* Write the boot chain first: stage1 overwrites the first 446 bytes of
+     * the MBR, so the resource tag (0x1A0) must be applied afterwards or it
+     * would be wiped. */
+    say("Writing the boot loader...");
+    draw_frame();
+    if (boot_install(target) != 0) {
+        st_busy = 0; st_err = 1; st_pct = 0;
+        say("Could not write the boot loader");
+        say_sub("the disk rejected the boot sector write");
+        draw_frame();
+        return;
+    }
 
     if (st_mark) {
         say("Writing the CatOS resource tag...");

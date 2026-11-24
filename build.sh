@@ -113,6 +113,19 @@ echo "== compiling bootsec.s (El Torito boot sector) =="
 $CC -m32 -c boot/bootsec.s -o build/bootsec.o
 $OBJCOPY -O binary -j .text build/bootsec.o build/bootsec.bin
 
+# Hard-disk boot chain (used by the installer and build/inject_hddboot.py):
+#   stage1.s -> 512-byte MBR, reads stage2 from LBA 1
+#   stage2.s -> ATA PIO loader, pulls kernel.bin to 0x01000000 in protected
+#               mode and jumps to the multiboot entry_addr
+echo "== building hard-disk boot chain (stage1 + stage2) =="
+$CC -m32 -c boot/stage1.s -o build/stage1.o
+$OBJCOPY -O binary -j .text build/stage1.o build/stage1.bin
+$CC -m32 -c boot/stage2.s -o build/stage2.o
+$OBJCOPY -O binary -j .text build/stage2.o build/stage2.bin
+# Embed both stages into the kernel so `install` can write a bootable disk.
+echo "== embedding boot chain (src/bootblob.inc) =="
+python build/gen_bootblob.py build/stage1.bin build/stage2.bin src/bootblob.inc
+
 # AP trampoline: assembled, linked flat at 0x8000, then embedded in the
 # kernel image so smp_init() can copy it to 0x8000 (see src/smp.c).
 echo "== building AP trampoline (0x8000) =="

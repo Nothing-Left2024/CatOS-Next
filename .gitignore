@@ -19,6 +19,7 @@
 # ---------- 构建脚本自动生成的字节表（build.sh 每次重建） ----------
 src/builtin_apps.inc
 src/ksym_tab.inc
+src/bootblob.inc
 
 # ---------- CE 用户程序编译中间目录（源在 extapp/*.c，产物在 extapp/bin/） ----------
 extapp/build/
