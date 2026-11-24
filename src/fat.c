@@ -3,7 +3,15 @@
 #include "io.h"
 
 /* ---------- fixed layout constants ---------- */
-#define PART_START    1u        /* partition starts right after the MBR */
+/* Partition starts at LBA 2048 (1 MiB), leaving LBA 1..2047 free for a
+ * GRUB core.img so the disk can boot CatOS directly (see install.c).  The
+ * old value of 1 left no room between the MBR and the filesystem. */
+#define PART_START    2048u
+/* Tail of the disk kept outside the FAT32 volume for the boot chain.  The
+ * installer writes the kernel image there (see boot_install() in install.c),
+ * so the volume must not claim those sectors or a later allocation would
+ * overwrite the kernel.  24 MiB leaves room for a ~10 MiB image plus growth. */
+#define KERNEL_RESERVE_SECS 49152u
 #define RESERVED      32u
 #define NUM_FATS      2u
 #define ROOT_CLUS     2u
@@ -1005,10 +1013,18 @@ int fat_mount_at(uint32_t part) {
                      | ((uint32_t)dbr[0x21] << 8)
                      | ((uint32_t)dbr[0x22] << 16)
                      | ((uint32_t)dbr[0x23] << 24);
-    uint32_t root = (uint32_t)dbr[0x2C]
-                  | ((uint32_t)dbr[0x2D] << 8)
-                  | ((uint32_t)dbr[0x2E] << 16)
-                  | ((uint32_t)dbr[0x2F] << 24);
+    /* Root cluster: standard FAT32 keeps it at 0x44.  Old CatOS volumes
+     * put it at 0x2C, so prefer 0x44 and fall back when it looks invalid. */
+    uint32_t root = (uint32_t)dbr[0x44]
+                  | ((uint32_t)dbr[0x45] << 8)
+                  | ((uint32_t)dbr[0x46] << 16)
+                  | ((uint32_t)dbr[0x47] << 24);
+    if (root < 2 || root >= (total32 - (rsvd + nfats * fatsz)) / s + 2) {
+        root = (uint32_t)dbr[0x2C]
+             | ((uint32_t)dbr[0x2D] << 8)
+             | ((uint32_t)dbr[0x2E] << 16)
+             | ((uint32_t)dbr[0x2F] << 24);
+    }
 
     part_start = part;
     spc = s;
@@ -1080,7 +1096,14 @@ int fat_mkfs(void) {
     vol_total = block_total_sectors();
     if (vol_total < 4096u)            /* < 2 MiB cannot hold a FAT32 volume */
         return mfail("disk reports no usable capacity");
-    uint32_t part_sec = vol_total - 1;
+    /* Partition length = disk size minus the LBA it starts at, minus the
+     * tail reservation for the boot chain.  With the 1 MiB loader gap the
+     * partition begins at LBA 2048; writing the whole disk size here made the
+     * BPB claim more sectors than exist, which GRUB's fat driver rejects
+     * ("unknown filesystem"). */
+    uint32_t part_sec = vol_total - PART_START;
+    if (part_sec > KERNEL_RESERVE_SECS * 2u)
+        part_sec -= KERNEL_RESERVE_SECS;
 
     /* pick sectors/cluster by volume size (FAT32 convention) */
     spc = 1;
@@ -1118,13 +1141,16 @@ int fat_mkfs(void) {
     max_clus = fat_sz * 512 / 4;
     vol_clusters = (part_sec - RESERVED - NUM_FATS * fat_sz) / spc;
 
-    /* 1) MBR with one FAT32 partition (type 0x0C) starting at LBA 1 */
+    /* 1) MBR with one FAT32 partition (type 0x0C) starting at LBA 2048.
+     * LBA 1..2047 are left free so a GRUB core.img can be installed there. */
     memz(mbr, sizeof(mbr));
     uint8_t *pe = mbr + 446;
-    pe[0] = 0x00;                 /* not bootable */
+    pe[0] = 0x00;                 /* not bootable until GRUB stage1 is written */
     pe[4] = 0x0C;                 /* FAT32 LBA */
-    pe[8] = PART_START & 0xFF;    /* LBA start = 1 */
-    pe[9] = 0; pe[10] = 0; pe[11] = 0;
+    pe[8]  = PART_START & 0xFF;   /* LBA start, all 4 bytes (2048 needs 0x08) */
+    pe[9]  = (uint8_t)(PART_START >> 8);
+    pe[10] = (uint8_t)(PART_START >> 16);
+    pe[11] = (uint8_t)(PART_START >> 24);
     pe[12] = (uint8_t)(part_sec & 0xFF);
     pe[13] = (uint8_t)((part_sec >> 8) & 0xFF);
     pe[14] = (uint8_t)((part_sec >> 16) & 0xFF);
@@ -1147,8 +1173,11 @@ int fat_mkfs(void) {
     sec[0x16] = 0x00; sec[0x17] = 0x00;           /* fatsz16 = 0 */
     sec[0x18] = 0x3F; sec[0x19] = 0x00;           /* sectors/track = 63 */
     sec[0x1A] = 0xFF; sec[0x1B] = 0x00;           /* heads = 255 */
-    sec[0x1C] = PART_START & 0xFF;                /* hidden sectors = 1 */
-    sec[0x1D] = 0; sec[0x1E] = 0; sec[0x1F] = 0;
+    /* hidden sectors = partition LBA (2048 now, must write all 4 bytes) */
+    sec[0x1C] = PART_START & 0xFF;
+    sec[0x1D] = (uint8_t)(PART_START >> 8);
+    sec[0x1E] = (uint8_t)(PART_START >> 16);
+    sec[0x1F] = (uint8_t)(PART_START >> 24);
     sec[0x20] = (uint8_t)(part_sec & 0xFF);
     sec[0x21] = (uint8_t)((part_sec >> 8) & 0xFF);
     sec[0x22] = (uint8_t)((part_sec >> 16) & 0xFF);
@@ -1157,16 +1186,29 @@ int fat_mkfs(void) {
     sec[0x25] = (uint8_t)((fat_sz >> 8) & 0xFF);
     sec[0x26] = (uint8_t)((fat_sz >> 16) & 0xFF);
     sec[0x27] = (uint8_t)((fat_sz >> 24) & 0xFF);    /* fatsz32 */
-    sec[0x2C] = ROOT_CLUS & 0xFF; sec[0x2D] = 0; sec[0x2E] = 0; sec[0x2F] = 0;  /* root clus = 2 */
-    sec[0x30] = 0x02; sec[0x31] = 0x00;           /* FSInfo sector = 2 */
-    sec[0x32] = 0x06; sec[0x33] = 0x00;           /* backup boot = 6 */
-    sec[0x40] = 0x80;                             /* drive number */
-    sec[0x42] = 0x29;                             /* boot signature */
-    sec[0x43] = 0x12; sec[0x44] = 0x34; sec[0x45] = 0x56; sec[0x46] = 0x78;  /* serial */
-    const char *vol = "CATOSVOL   ";              /* 11 chars */
-    for (i = 0; i < 11; i++) sec[0x47 + i] = (uint8_t)vol[i];
-    const char *ft = "FAT32   ";                  /* 8 chars */
-    for (i = 0; i < 8; i++) sec[0x52 + i] = (uint8_t)ft[i];
+    /* Standard FAT32 extended BPB (offsets per GRUB/Linux/mkfs.fat):
+     *   0x24 fat_size32 (written above), 0x40 flags, 0x42 fs_version,
+     *   0x44 root_cluster, 0x48 FSInfo, 0x4A backup boot,
+     *   0x58 drive, 0x5B boot_sig, 0x5C serial, 0x60 label, 0x6B fstype.
+     * The old CatOS layout put root_cluster at 0x2C and boot_sig at 0x42,
+     * which GRUB reads as fs_version!=0 -> "unknown filesystem".  Keep the
+     * legacy copies at 0x2C/0x30/0x32 for CatOS itself, but write the
+     * canonical fields as well so any standard FAT32 driver can mount us. */
+    sec[0x2C] = ROOT_CLUS & 0xFF; sec[0x2D] = 0; sec[0x2E] = 0; sec[0x2F] = 0;
+    sec[0x30] = 0x02; sec[0x31] = 0x00;
+    sec[0x32] = 0x06; sec[0x33] = 0x00;
+    sec[0x40] = 0x00; sec[0x41] = 0x00;           /* extended flags = 0 */
+    sec[0x42] = 0x00; sec[0x43] = 0x00;           /* fs_version = 0 (required) */
+    sec[0x44] = ROOT_CLUS & 0xFF; sec[0x45] = 0; sec[0x46] = 0; sec[0x47] = 0;
+    sec[0x48] = 0x02; sec[0x49] = 0x00;           /* FSInfo sector = 2 */
+    sec[0x4A] = 0x06; sec[0x4B] = 0x00;           /* backup boot = 6 */
+    sec[0x58] = 0x80;                             /* physical drive number */
+    sec[0x5B] = 0x29;                             /* extended boot signature */
+    sec[0x5C] = 0x12; sec[0x5D] = 0x34; sec[0x5E] = 0x56; sec[0x5F] = 0x78;
+    const char *vol = "CATOSVOL   ";              /* 11 chars, standard 0x60 */
+    for (i = 0; i < 11; i++) sec[0x60 + i] = (uint8_t)vol[i];
+    const char *ft = "FAT32   ";                  /* 8 chars, standard 0x6B */
+    for (i = 0; i < 8; i++) sec[0x6B + i] = (uint8_t)ft[i];
     sec[510] = 0x55; sec[511] = 0xAA;
     if (mwrite(PART_START, 1, sec) != 0) return -1;        /* DBR at LBA 1 */
     if (mwrite(PART_START + 6, 1, sec) != 0) return -1;    /* backup DBR at LBA 7 */
