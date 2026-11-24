@@ -1,0 +1,541 @@
+/*
+ * dmain.c - the desktop shell proper: sessions, desktop icons, Start menu,
+ * context menus, the event loop and program launching.
+ *
+ * This is the only file with ce_main().  Everything the user sees on the
+ * background belongs here; the windows themselves live in their own modules
+ * (dfm.c, dterm.c, dedit.c, dset.c) and only talk to this file through the
+ * small interface in desktop.h.
+ *
+ * Launching a program (the interesting part):
+ *   - a console .ce gets a Terminal window that owns it (dterm.c), because a
+ *     program without a GUI has nowhere else to write;
+ *   - a GUI .ce (one that calls cde_enter) gets a host window: the kernel
+ *     gives it a private 320x200 surface (cde_guest_begin), the program runs
+ *     as its own process so a crash cannot take the desktop with it, and
+ *     whatever it draws shows up in the window, panning with the wheel.
+ * The program kind is read from the .ce header, so no name list is involved.
+ */
+#include "desktop.h"
+
+/* the kernel writes the system-call table pointer into this slot before
+ * ce_main() runs; it must exist in exactly one of the shell's modules */
+catos_api_t *__ce_api __attribute__((section(".ce_api"))) = (catos_api_t *)0;
+
+app_t  apps[MAX_APP];
+app_t *cur = &apps[0];
+app_t *fm_app;
+int    quit;
+
+/* the guest host window while a GUI program runs inside a window */
+static int guest_host = -1;
+
+/* ---- sessions ------------------------------------------------------ */
+
+int app_alloc(int kind) {
+    for (int i = 0; i < MAX_APP; i++)
+        if (!apps[i].used) {
+            app_t *a = &apps[i];
+            for (uint32_t k = 0; k < sizeof(app_t); k++) ((char *)a)[k] = 0;
+            a->used = 1;
+            a->kind = kind;
+            a->list = -1;
+            a->edit = -1;
+            a->win = -1;
+            a->owner = -1;
+            return i;
+        }
+    return -1;
+}
+
+void app_free(app_t *a) {
+    a->used = 0;
+    a->kind = AK_NONE;
+    a->win = -1;
+    a->list = -1;
+    a->edit = -1;
+}
+
+app_t *app_by_win(int win) {
+    if (win < 0) return 0;
+    for (int i = 0; i < MAX_APP; i++)
+        if (apps[i].used && apps[i].win == win) return &apps[i];
+    return 0;
+}
+
+static int id_in(const int *ids, int n, int wid) {
+    for (int i = 0; i < n; i++) if (ids[i] == wid && wid > 0) return 1;
+    return 0;
+}
+
+app_t *app_by_widget(int wid) {
+    if (wid <= 0) return 0;
+    for (int i = 0; i < MAX_APP; i++) {
+        app_t *a = &apps[i];
+        if (!a->used) continue;
+        if (a->list == wid || a->edit == wid) return a;
+        if (a->kind == AK_SET) {
+            if (id_in(a->set_wall, 8, wid) || id_in(a->set_mouse, 3, wid) ||
+                id_in(a->set_wheel, 4, wid) || id_in(a->set_fold, 3, wid) ||
+                id_in(a->set_res, 2, wid))
+                return a;
+        }
+    }
+    return 0;
+}
+
+/* close everything still open (used on exit) */
+void app_foreach_close(void) {
+    for (int i = 0; i < MAX_APP; i++) {
+        if (!apps[i].used) continue;
+        cur = &apps[i];
+        switch (apps[i].kind) {
+        case AK_FM:   fm_close(); break;
+        case AK_TERM: term_close(); break;
+        case AK_ED:   ed_close(); break;
+        case AK_SA:   sa_close(); break;
+        case AK_RN:   rn_close(); break;
+        case AK_SET:  set_close(); break;
+        default: break;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* launching programs                                                  */
+/* ------------------------------------------------------------------ */
+
+/* GUI program hosting: the window is a view onto the program's 320x200
+ * surface, scaled to whatever size the window has.  The program runs as a
+ * job, so the desktop is not stuck inside sys_shell() while it plays. */
+#define GUEST_CW 318
+#define GUEST_CH 167
+
+static int guest_job;            /* job id of the hosted program (0 = none) */
+
+static void guest_run(const char *path) {
+    catos_api_t *api = CE_API();
+    char title[32], cwd[PATH_MAX];
+    const char *base = path;
+    for (const char *q = path; *q; q++) if (*q == '/') base = q + 1;
+    scpy(title, base);
+    path_dir(cwd, path);
+
+    int host = api->cde_guest_begin(GUEST_CW, GUEST_CH, title);
+    if (host < 0) {
+        char b[48];
+        scpy(b, "program window failed: code ");
+        app_uint(b, (unsigned)(-host));
+        if (cur->win >= 0) term_put(b);
+        return;
+    }
+
+    int job = job_start(cwd, path, "");
+    if (job <= 0) {
+        api->cde_guest_end();            /* also closes the empty host */
+        term_open(cwd);
+        if (cur->win >= 0) {
+            char b[56];
+            scpy(b, "Cannot start the program (");
+            app_uint(b, (unsigned)(job < 0 ? -job : 0));
+            scat(b, ")");
+            term_put(b);
+        }
+        return;
+    }
+
+    guest_host = host;
+    guest_job = job;
+    api->cde_redraw();
+}
+
+/* While a hosted program runs, the desktop hand stays off the shared CDE
+ * state: the guest owns the window table, the event queue and the drawing
+ * surface.  All we do is notice when it is gone and put the desktop back. */
+static void guest_pump(void) {
+    if (guest_job <= 0) return;
+    catos_api_t *api = CE_API();
+    if (api->cde_job_state(guest_job) == 0) return;
+
+    api->cde_job_close(guest_job);
+    guest_job = 0;
+    guest_host = -1;
+    api->cde_guest_end();                /* reap guest windows + host */
+    api->cde_redraw();
+}
+
+int run_ce_path(const char *path) {
+    if (!path || !path[0]) return 0;
+    int kind = file_kind(path);
+    if (kind < 0) kind = is_ce(path) ? 0 : -1;
+    if (kind < 0) return 0;
+    if (kind == 0) { term_open_app(path); return 1; }
+    guest_run(path);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* shell commands (Start menu + desktop icons)                         */
+/* ------------------------------------------------------------------ */
+
+static void shell_cmd(int tag) {
+    switch (tag) {
+    case CMD_FM:       fm_open_path(USER_HOME); break;
+    case CMD_TERM:     term_open(USER_HOME); break;
+    case CMD_EDITOR:   ed_open(""); break;
+    case CMD_DOCS:     fm_open_path("/appdevelop"); break;
+    case CMD_HOME:     fm_open_path(USER_HOME); break;
+    case CMD_DEV:      fm_open_path("/dev"); break;
+    case CMD_SETTINGS: set_open(); break;
+    case CMD_ABOUT: {
+        term_open(USER_HOME);
+        /* term_open() leaves cur where it was, so look the window up */
+        app_t *t = 0;
+        for (int i = 0; i < MAX_APP; i++)
+            if (apps[i].used && apps[i].kind == AK_TERM) { t = &apps[i]; break; }
+        if (t) {
+            app_t *keep = cur;
+            cur = t;
+            term_put("CatOS 0.17 / CDE 0.17 / desktop 0.17");
+            term_put("file manager + rename + menus,");
+            term_put("program windows for GUI apps");
+            cur = keep;
+        }
+        break;
+    }
+    case CMD_SHUTDOWN:
+        /* ACPI S5.  FAT is synced by the kernel before the power is cut,
+         * so a running terminal command cannot leave a torn directory. */
+        CE_API()->poweroff();
+        break;
+    default: break;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* context menus                                                       */
+/* ------------------------------------------------------------------ */
+
+static app_t *ctx_owner;          /* session that opened the popup */
+
+static void desktop_menu(int x, int y) {
+    if (!menu_open(x, y)) return;
+    menu_item("My &Computer", CTX_D_FM);
+    menu_item("&Terminal",    CTX_D_TERM);
+    menu_item("&Editor",      CTX_D_EDITOR);
+    menu_sep();
+    menu_item("&Settings...", CTX_D_SET);
+    menu_item("&Home folder", CTX_D_HOME);
+    menu_sep();
+    menu_item("Shut &Down...", CTX_D_SHUT);
+    menu_show();
+}
+
+static void ctx_dispatch(int tag) {
+    app_t *keep = cur;
+    if (ctx_owner && ctx_owner->used) cur = ctx_owner;
+    switch (tag) {
+    /* desktop */
+    case CTX_D_FM:     fm_open_path(USER_HOME); break;
+    case CTX_D_TERM:   term_open(USER_HOME); break;
+    case CTX_D_EDITOR: ed_open(""); break;
+    case CTX_D_SET:    set_open(); break;
+    case CTX_D_HOME:   fm_open_path(USER_HOME); break;
+    case CTX_D_SHUT:   CE_API()->poweroff(); break;
+    /* file manager */
+    case CTX_FM_OPEN:
+        if (cur->kind == AK_FM && fm_selected() >= 0) fm_open_row(cur->sel);
+        break;
+    case CTX_FM_RUN:
+        if (cur->kind == AK_FM && fm_selected() >= 0) {
+            char np[PATH_MAX];
+            path_join(np, cur->path, cur->raw[cur->sel]);
+            run_ce_path(np);
+        }
+        break;
+    case CTX_FM_EDIT:
+        if (cur->kind == AK_FM && fm_selected() >= 0) {
+            char np[PATH_MAX];
+            path_join(np, cur->path, cur->raw[cur->sel]);
+            ed_open(np);
+        }
+        break;
+    case CTX_FM_REN:     rn_open(); break;
+    case CTX_FM_DEL:     fm_delete(); break;
+    case CTX_FM_NEWDIR:  fm_new_dir(); break;
+    case CTX_FM_NEWFILE: fm_new_file(); break;
+    case CTX_FM_REFRESH: if (cur->kind == AK_FM) fm_load(cur->path); break;
+    case CTX_FM_UP:      fm_up(); break;
+    case CTX_FM_HOME:    fm_load(USER_HOME); break;
+    default: break;
+    }
+    if (keep && keep->used) cur = keep;
+    ctx_owner = 0;
+}
+
+/* right click: the core reports window/widget/icon under the pointer and the
+ * shell decides which menu belongs there */
+static void on_rclick(cde_event_t *ev) {
+    app_t *a = app_by_win(ev->tag);
+    ctx_owner = a;
+    if (!a) {
+        desktop_menu(ev->x, ev->y);      /* bare desktop */
+        return;
+    }
+    cur = a;
+    if (a->kind == AK_FM) {
+        int row = (ev->widget == a->list) ? ev->key : -1;
+        if (row >= 0) fm_select(row);
+        fm_context_menu(row, ev->x, ev->y);
+        return;
+    }
+    if (a->kind == AK_TERM) {
+        if (!menu_open(ev->x, ev->y)) return;
+        menu_item("&Clear",    M_TERM_CLEAR);
+        menu_item("&Commands", M_TERM_HELP);
+        menu_sep();
+        menu_item("&Close",    M_TERM_CLOSE);
+        menu_show();
+        return;
+    }
+    if (a->kind == AK_ED) {
+        if (!menu_open(ev->x, ev->y)) return;
+        menu_item("&Save",       M_ED_SAVE);
+        menu_item("Save &As...", M_ED_SAVEAS);
+        menu_sep();
+        menu_item("&Close",      M_ED_CLOSE);
+        menu_show();
+        return;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* window menus / closes                                               */
+/* ------------------------------------------------------------------ */
+
+static void win_menu(cde_event_t *ev) {
+    app_t *a = app_by_win(ev->widget);
+    if (!a) return;
+    cur = a;
+    switch (a->kind) {
+    case AK_FM:   fm_menu(ev->tag); break;
+    case AK_TERM: term_menu(ev->tag); break;
+    case AK_ED:   ed_menu(ev->tag); break;
+    case AK_SET:  set_menu(ev->tag); break;
+    case AK_SA:
+        if (ev->tag == M_SA_HERE) sa_confirm();
+        else if (ev->tag == M_SA_UP) { path_up(a->path); sa_refresh(); }
+        else if (ev->tag == M_SA_CANCEL) sa_close();
+        break;
+    case AK_RN:
+        if (ev->tag == M_RN_OK) rn_confirm();
+        else if (ev->tag == M_RN_CANCEL) rn_close();
+        break;
+    default: break;
+    }
+}
+
+static void on_win_close(int id) {
+    /* the host window of a running guest: closing it would hide the program
+     * while it keeps drawing; the window goes away with cde_guest_end() */
+    if (guest_host >= 0 && id == guest_host) return;
+    app_t *a = app_by_win(id);
+    if (!a) { CE_API()->cde_win_close(id); return; }
+    app_t *saved = cur;
+    cur = a;
+    switch (a->kind) {
+    case AK_FM:   fm_close(); break;
+    case AK_TERM: term_close(); break;
+    case AK_ED:   ed_close(); break;
+    case AK_SA:   sa_close(); break;
+    case AK_RN:   rn_close(); break;
+    case AK_SET:  set_close(); break;
+    default:      CE_API()->cde_win_close(id); app_free(a); break;
+    }
+    if (cur == a || !cur->used) cur = &apps[0];
+    if (saved && saved->used && saved != a) cur = saved;
+}
+
+/* ------------------------------------------------------------------ */
+/* main                                                                */
+/* ------------------------------------------------------------------ */
+
+__attribute__((section(".text.ce_entry")))
+int ce_main(int argc, char **argv) {
+    catos_api_t *api = CE_API();
+    (void)argc; (void)argv;
+
+    if (!api->cde_enter("CatOS 0.17")) return 1;
+
+    cfg_load();
+    cfg_apply();
+
+    api->cde_desk_icon(6, 4,   CDE_ICON_COMPUTER, "My Computer", CMD_FM);
+    api->cde_desk_icon(6, 46,  CDE_ICON_TERMINAL, "Terminal",    CMD_TERM);
+    api->cde_desk_icon(6, 88,  CDE_ICON_EDITOR,   "Editor",      CMD_EDITOR);
+    api->cde_desk_icon(6, 130, CDE_ICON_FOLDER,   "Documents",   CMD_DOCS);
+
+    api->cde_start_button("Start");
+    api->cde_start_clear();
+    api->cde_start_item("My Computer",    CMD_FM, 0);
+    api->cde_start_item("Terminal",       CMD_TERM, 0);
+    api->cde_start_item("Editor",         CMD_EDITOR, 0);
+    api->cde_start_item("Settings...",    CMD_SETTINGS, 0);
+    api->cde_start_item("", 0, CDE_MENU_SEP);
+    api->cde_start_item("Home",           CMD_HOME, 0);
+    api->cde_start_item("Devices (/dev)", CMD_DEV, 0);
+    api->cde_start_item("About CatOS",    CMD_ABOUT, 0);
+    api->cde_start_item("", 0, CDE_MENU_SEP);
+    api->cde_start_item("Shut Down...",   CMD_SHUTDOWN, 0);
+
+    api->cde_redraw();
+
+    quit = 0;
+    while (!quit) {
+        /* A hosted program owns the shared CDE state while it runs (window
+         * table, event queue, drawing surface).  Touching any of it from
+         * here would race with the guest process, so just wait for it. */
+        if (guest_job > 0) {
+            guest_pump();
+            api->delay(20);
+            continue;
+        }
+
+        /* Programs and shell commands run as background jobs; their output
+         * and exit codes are collected here, between events. */
+        term_pump();
+
+        cde_event_t ev;
+        int had_event = 0;
+        while (api->cde_poll_event(&ev)) {
+            had_event = 1;
+            app_t *saved = cur;
+            switch (ev.type) {
+            case CDE_EVT_MENU:
+                if (ev.tag >= 500) {
+                    /* window menu-bar item, or a context menu that reused a
+                     * window tag (the popup reports widget = -1) */
+                    if (ev.widget < 0 && ctx_owner && ctx_owner->used)
+                        ev.widget = ctx_owner->win;
+                    win_menu(&ev);
+                } else if (ev.tag >= 300) {
+                    ctx_dispatch(ev.tag);
+                } else {
+                    shell_cmd(ev.tag);
+                }
+                break;
+
+            case CDE_EVT_ICON_OPEN:
+                shell_cmd(ev.tag);
+                break;
+
+            case CDE_EVT_RCLICK:
+                on_rclick(&ev);
+                break;
+
+            case CDE_EVT_POPUP_CLOSE:
+                /* the core closed the popup for us; nothing to undo */
+                ctx_owner = 0;
+                break;
+
+            case CDE_EVT_LIST_SELECT: {
+                app_t *a = app_by_widget(ev.widget);
+                if (!a) break;
+                cur = a;
+                if (a->kind == AK_FM && ev.widget == a->list) {
+                    cur->sel = ev.index;
+                    unsigned now = api->ticks();
+                    if (ev.index == cur->last_sel &&
+                        (now - cur->last_tick) < 50) {
+                        fm_open_row(ev.index);          /* double click */
+                    } else {
+                        cur->last_sel = ev.index;
+                        cur->last_tick = now;
+                    }
+                } else if (a->kind == AK_SA && ev.widget == a->list) {
+                    unsigned now = api->ticks();
+                    if (ev.index == cur->last_sel &&
+                        (now - cur->last_tick) < 50) {
+                        sa_enter(ev.index);
+                    } else {
+                        cur->last_sel = ev.index;
+                        cur->last_tick = now;
+                    }
+                }
+                break;
+            }
+
+            case CDE_EVT_EDIT_SUBMIT: {
+                app_t *a = app_by_widget(ev.widget);
+                if (!a) break;
+                cur = a;
+                if (a->kind == AK_TERM && ev.widget == a->edit) term_submit();
+                else if (a->kind == AK_SA && ev.widget == a->edit) sa_confirm();
+                else if (a->kind == AK_RN && ev.widget == a->edit) rn_confirm();
+                break;
+            }
+
+            case CDE_EVT_CLICK: {
+                app_t *a = app_by_widget(ev.widget);
+                if (a && a->kind == AK_SET) { cur = a; set_click(a, ev.tag); }
+                break;
+            }
+
+            case CDE_EVT_WIN_CLOSE:
+                on_win_close(ev.widget);
+                break;
+
+            case CDE_EVT_WIN_RESIZED: {
+                app_t *a = app_by_win(ev.widget);
+                if (a && a->kind == AK_ED) { cur = a; ed_resize(ev.index, ev.key); }
+                break;
+            }
+
+            case CDE_EVT_WHEEL: {
+                /* the guest picture is scaled to fit now, so there is nothing
+                 * left to pan: the wheel belongs to the guest program */
+                app_t *a = app_by_win(ev.tag);
+                if (a && a->kind == AK_ED) { cur = a; ed_wheel(ev.key); }
+                break;
+            }
+
+            case CDE_EVT_KEY: {
+                int fw = api->cde_focused_win();
+                app_t *a = app_by_win(fw);
+                if (a) cur = a;
+                if (cur->kind == AK_TERM && cur->win >= 0 &&
+                    fw == cur->win && cur->edit >= 0) {
+                    if (ev.key == 0x100 || ev.key == 0x101) {   /* Up / Down */
+                        term_history(ev.key == 0x100 ? -1 : 1);
+                        break;
+                    }
+                    if (ev.key == 0x01 || ev.key == 0x15) {     /* ^A / ^U */
+                        api->cde_set_text(cur->edit, "");
+                        api->cde_redraw();
+                        break;
+                    }
+                }
+                if (cur->kind == AK_ED) ed_key(ev.key);
+                break;
+            }
+
+            case CDE_EVT_QUIT:
+                quit = 1;
+                break;
+
+            default:
+                break;
+            }
+            if (quit) break;
+            /* restore the previous session unless the handler freed it */
+            if (saved && saved->used && cur != saved) cur = saved;
+        }
+        /* Idle: sleep a tick instead of spinning, which also gives the
+         * scheduler a slot for the jobs we just polled. */
+        if (!had_event) api->delay(8);
+    }
+
+    app_foreach_close();
+    api->cde_exit();
+    return 0;
+}

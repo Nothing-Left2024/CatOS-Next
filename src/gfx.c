@@ -1,0 +1,1088 @@
+/* gfx.c - CatOS graphics layer: 320x200, 256 colours.
+ *
+ * Fully 32-bit (SVGA LFB on VMware, programmed mode 13h elsewhere), with
+ * v0.9 double buffering: primitives draw into an off-screen buffer and
+ * gfx_flush() copies only the dirty rectangles to video memory.  Window
+ * client areas are separate buffers composited with gfx_blit(); a machine
+ * too small for the back buffer falls back to direct drawing.
+ */
+
+#include "gfx.h"
+#include "io.h"
+#include "paging.h"
+#include "mm.h"
+
+/* draw target: the VGA window at 0xA0000 (mode 13h) or, on machines with
+ * a VMware SVGA device, its linear framebuffer.  `pitch` is the bytes per
+ * scanline of the active target; both are set up by gfx_enter_mode13h(). */
+static uint8_t *fb = (uint8_t *)0xA0000;
+static int      pitch = GFX_W;
+/* where gfx_end_target() returns to; 0 = the screen */
+static uint8_t *base_tgt;
+static int      base_w, base_h;
+/* the VGA window itself -- the plane-2 font snapshot always goes through
+ * this pointer, even while drawing to the SVGA framebuffer */
+static uint8_t *const vga_fb = (uint8_t *)0xA0000;
+static int gfx_on = 0;
+
+/* ---- double buffering + draw targets (v0.9) --------------------------
+ * Every primitive draws into `draw`, NOT straight into video memory:
+ *
+ *   back == 0  -> no off-screen buffer (kmalloc failed on a tiny machine):
+ *                 draw == fb, primitives write video RAM directly and
+ *                 gfx_flush() is a no-op.  Behaviour is identical to
+ *                 pre-v0.9, tearing included.
+ *   back != 0  -> draw == back; gfx_flush() copies only the dirty
+ *                 rectangles to video RAM, so a full redraw costs a few
+ *                 64 KiB memcpys instead of thousands of visible writes.
+ *
+ * Window contents live in their own buffers and are composited into
+ * `back` with gfx_blit(); gfx_set_target() redirects the primitives at
+ * such a buffer.  All coordinates stay logical (320x200, scaled by
+ * gscale on the way out), so existing code needs no changes. */
+static uint8_t *back;
+static int      back_pitch;
+static uint8_t *draw;
+static int      draw_pitch;
+static int      draw_w, draw_h;              /* logical size of the target */
+static int      clip_x0, clip_y0, clip_x1, clip_y1;
+
+#define GFX_DIRTY_MAX 48
+static struct { int x, y, w, h; } dirty_r[GFX_DIRTY_MAX];
+static int      dirty_n;
+static int      dirty_all;                   /* everything changed */
+
+/* Pending bounding box for primitive drawing.  The primitives call
+ * dirty_touch() for every run they paint; merging those touches into one
+ * rectangle keeps the dirty list from overflowing (the software cursor
+ * alone paints a hundred tiny runs per frame) while still guaranteeing
+ * that nothing drawn into the back buffer is left unflushed.  Before this,
+ * only gfx_clear()/gfx_blit() marked dirty, so widget painting and cursor
+ * motion never reached video memory -- the desktop looked frozen. */
+static int pd_x0, pd_y0, pd_x1, pd_y1, pd_valid;
+
+static void dirty_touch(int x, int y, int w, int h) {
+    if (!gfx_on || !back || draw != back) return;
+    if (w <= 0 || h <= 0) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > GFX_W) w = GFX_W - x;
+    if (y + h > GFX_H) h = GFX_H - y;
+    if (w <= 0 || h <= 0) return;
+    if (pd_valid) {
+        if (x < pd_x0) pd_x0 = x;
+        if (y < pd_y0) pd_y0 = y;
+        if (x + w - 1 > pd_x1) pd_x1 = x + w - 1;
+        if (y + h - 1 > pd_y1) pd_y1 = y + h - 1;
+    } else {
+        pd_x0 = x; pd_y0 = y; pd_x1 = x + w - 1; pd_y1 = y + h - 1;
+        pd_valid = 1;
+    }
+}
+
+static int gscale = 1;
+static int gmode  = 0;          /* 0 = text, 1 = vga13h, 2 = svga */
+
+
+static void set_screen_target(void) {
+    if (back) { draw = back; draw_pitch = back_pitch; }
+    else      { draw = fb;   draw_pitch = pitch;     }
+    draw_w = GFX_W;
+    draw_h = GFX_H;
+    clip_x0 = 0;  clip_y0 = 0;
+    clip_x1 = GFX_W - 1;  clip_y1 = GFX_H - 1;
+}
+
+/* mark a logical rectangle as changed; clipped to the screen */
+void gfx_dirty(int x, int y, int w, int h) {
+    if (!gfx_on || !back) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > GFX_W) w = GFX_W - x;
+    if (y + h > GFX_H) h = GFX_H - y;
+    if (w <= 0 || h <= 0) return;
+    if (dirty_n >= GFX_DIRTY_MAX) { dirty_all = 1; return; }
+    dirty_r[dirty_n].x = x;
+    dirty_r[dirty_n].y = y;
+    dirty_r[dirty_n].w = w;
+    dirty_r[dirty_n].h = h;
+    dirty_n++;
+}
+
+/* copy one dirty rectangle from the back buffer to video memory */
+static void blit_rect(int lx, int ly, int lw, int lh) {
+    int sx = lx * gscale, sy = ly * gscale;
+    int sw = lw * gscale, sh = lh * gscale;
+    for (int r = 0; r < sh; r++) {
+        uint8_t *d = fb + (sy + r) * pitch + sx;
+        const uint8_t *s = back + (sy + r) * back_pitch + sx;
+        for (int i = 0; i < sw; i++) d[i] = s[i];
+    }
+}
+
+void gfx_flush(void) {
+    if (pd_valid) {
+        if (dirty_n < GFX_DIRTY_MAX) {
+            dirty_r[dirty_n].x = pd_x0;
+            dirty_r[dirty_n].y = pd_y0;
+            dirty_r[dirty_n].w = pd_x1 - pd_x0 + 1;
+            dirty_r[dirty_n].h = pd_y1 - pd_y0 + 1;
+            dirty_n++;
+        } else {
+            dirty_all = 1;
+        }
+        pd_valid = 0;
+    }
+    if (!gfx_on || !back) { dirty_n = 0; dirty_all = 0; return; }
+    if (dirty_all) {
+        blit_rect(0, 0, GFX_W, GFX_H);
+    } else {
+        for (int i = 0; i < dirty_n; i++)
+            blit_rect(dirty_r[i].x, dirty_r[i].y, dirty_r[i].w, dirty_r[i].h);
+    }
+    dirty_n = 0;
+    dirty_all = 0;
+}
+
+void gfx_flush_all(void) {
+    dirty_all = 1;
+    gfx_flush();
+}
+
+/* Pixel size of the active mode: 1 for a 320x200 target (plain VGA mode
+ * 13h or SVGA 320x200), 2 when the SVGA device only accepts 640x400 and we
+ * render the 320x200 UI into it doubled.  All primitives work in logical
+ * 320x200 coordinates and expand by this factor. */
+/* ---- temporary COM1 tracing (debug) --------------------------------
+ * Dumps the live VGA register file so QEMU and VMware runs can be
+ * compared register by register.  COM1 was initialised by net_init()
+ * before the shell (and therefore before any gfx call).  The poll is
+ * bounded: a machine without a serial port must not hang here. */
+#define GFX_TRACE 1
+#if GFX_TRACE
+static void tr_c(char c) {
+    for (int i = 0; i < 100000; i++)
+        if (inb(0x3F8 + 5) & 0x20) break;
+    outb(0x3F8, (uint8_t)c);
+}
+static void tr_s(const char *s) { while (*s) tr_c(*s++); }
+static void tr_h2(uint8_t v) {
+    const char *d = "0123456789ABCDEF";
+    tr_c(d[(v >> 4) & 0xF]); tr_c(d[v & 0xF]);
+}
+static void gfx_trace(const char *tag) {
+    tr_s("[gfx] "); tr_s(tag);
+    tr_s(" MIS="); tr_h2(inb(0x3CC));
+    tr_s(" SR=");
+    for (int i = 0; i < 5; i++) { outb(0x3C4, (uint8_t)i); tr_h2(inb(0x3C5)); tr_c(' '); }
+    tr_s("CR=");
+    outb(0x3D4, 0x11); outb(0x3D5, (uint8_t)(inb(0x3D5) & 0x7F));
+    for (int i = 0; i < 25; i++) { outb(0x3D4, (uint8_t)i); tr_h2(inb(0x3D5)); tr_c(' '); }
+    tr_s("GC=");
+    for (int i = 0; i < 9; i++) { outb(0x3CE, (uint8_t)i); tr_h2(inb(0x3CF)); tr_c(' '); }
+    tr_s("AR=");
+    for (int i = 0x10; i < 0x15; i++) { inb(0x3DA); outb(0x3C0, (uint8_t)i); tr_h2(inb(0x3C1)); tr_c(' '); }
+    inb(0x3DA); outb(0x3C0, 0x20);   /* restore PAS: video on */
+    tr_s("\n");
+}
+#else
+static void gfx_trace(const char *tag) { (void)tag; }
+#endif
+
+/* EGA-style 16 colors for DAC entries 0..15; each channel is a 6-bit value
+ * (0..63).  Order matches the enum in gfx.h. */
+static const uint8_t pal16[16][3] = {
+    {  0,  0,  0 },   /* black          */
+    {  0,  0, 42 },   /* blue           */
+    {  0, 42,  0 },   /* green          */
+    {  0, 42, 42 },   /* cyan           */
+    { 42,  0,  0 },   /* red            */
+    { 42,  0, 42 },   /* magenta        */
+    { 42, 21,  0 },   /* brown          */
+    { 42, 42, 42 },   /* grey           */
+    { 21, 21, 21 },   /* dark grey      */
+    {  0,  0, 63 },   /* light blue     */
+    {  0, 63,  0 },   /* light green    */
+    {  0, 63, 63 },   /* light cyan     */
+    { 63,  0,  0 },   /* light red      */
+    { 63,  0, 63 },   /* light magenta  */
+    { 63, 63,  0 },   /* yellow         */
+    { 63, 63, 63 },   /* white          */
+};
+
+extern const uint8_t gfx_font8[95][8];
+
+uint8_t *gfx_fb(void) { return (uint8_t *)fb; }
+int      gfx_pitch(void) { return pitch; }
+int gfx_active(void) { return gfx_on; }
+
+/* ---- VGA register programming ------------------------------------- */
+
+static void seq_wr(uint8_t idx, uint8_t val) {
+    outb(0x3C4, idx); outb(0x3C5, val);
+}
+static void crtc_wr(uint8_t idx, uint8_t val) {
+    outb(0x3D4, idx); outb(0x3D5, val);
+}
+static void gc_wr(uint8_t idx, uint8_t val) {
+    outb(0x3CE, idx); outb(0x3CF, val);
+}
+static void ac_wr(uint8_t idx, uint8_t val) {
+    inb(0x3DA);                       /* reset the AC address flip-flop */
+    outb(0x3C0, idx); outb(0x3C0, val);   /* index then data, both at 3C0 */
+}
+
+static void load_dac_palette(void) {
+    /* Write the 8-bit equivalents (v * 255 / 63) rather than the raw 6-bit
+     * values: the VGA DAC keeps only the low 6 bits, so 170 still lands as
+     * 42 there, while VMware's SVGA 8bpp path reads the same register file
+     * as 8-bit components -- feeding it 6-bit numbers renders the whole
+     * palette at a quarter brightness.  One table, both paths correct. */
+    outb(0x3C8, 0);                   /* DAC palette write index 0 */
+    for (int i = 0; i < 16; i++) {
+        outb(0x3C9, (uint8_t)(pal16[i][0] * 255u / 63u));
+        outb(0x3C9, (uint8_t)(pal16[i][1] * 255u / 63u));
+        outb(0x3C9, (uint8_t)(pal16[i][2] * 255u / 63u));
+    }
+}
+
+/* ---- VMware SVGA ---------------------------------------------------
+ * VMware's SVGA-II device is what actually drives the display on a VMware
+ * guest, and it derives the screen size from its own registers -- not from
+ * the VGA CRTC.  Programming mode 13h through the CRTC alone therefore
+ * leaves the guest either on the old text console or on a resolution the
+ * device guessed from the timings (720x400 / 640x480), with the pixel
+ * data smeared across it.
+ *
+ * The reliable, BIOS-free path is the device's own 8bpp linear
+ * framebuffer: set width/height/depth, enable, then draw at
+ * FB_START + FB_OFFSET with the pitch the device reports.  The VGA
+ * register path stays as the fallback for machines without SVGA.
+ *
+ * The register file is the device's I/O BAR: index at +0, value at +1
+ * (this is what the Linux vmwgfx driver uses).  Locate it through PCI
+ * instead of assuming a port number -- VMware's BIOS picks one (0x1070
+ * on a stock Workstation box), QEMU another. */
+#define SVGA_PCI_VENDOR   0x15ADu
+#define SVGA_PCI_DEVICE   0x0405u        /* SVGA-II */
+#define SVGA_PCI_DEVICE2  0x0710u        /* SVGA (older) */
+
+#define SVGA_REG_ID              0
+#define SVGA_REG_ENABLE          1
+#define SVGA_REG_WIDTH           2
+#define SVGA_REG_HEIGHT          3
+#define SVGA_REG_MAX_WIDTH       4
+#define SVGA_REG_MAX_HEIGHT      5
+#define SVGA_REG_DEPTH           6
+#define SVGA_REG_BITS_PER_PIXEL  7
+#define SVGA_REG_PSEUDOCOLOR     8
+#define SVGA_REG_BYTES_PER_LINE  12
+#define SVGA_REG_FB_START        13
+#define SVGA_REG_FB_OFFSET       14
+#define SVGA_REG_VRAM_SIZE       15
+#define SVGA_PALETTE_BASE        1024     /* 256 colours * 3 bytes */
+
+static uint16_t svga_io = 0;             /* index port of the I/O BAR */
+static uint32_t svga_fb_bar = 0;         /* framebuffer BAR (physical) */
+static int      svga_present = -1;       /* -1 unknown, 0 no, 1 yes */
+static int      svga_active = 0;         /* 1 while we own the SVGA mode */
+
+static uint32_t svga_rd(uint32_t reg) {
+    outl(svga_io, reg);
+    return inl(svga_io + 1);
+}
+static void svga_wr(uint32_t reg, uint32_t val) {
+    outl(svga_io, reg);
+    outl(svga_io + 1, val);
+}
+
+static uint32_t pci_cfg32(uint8_t dev, uint8_t fn, uint8_t off) {
+    outl(0xCF8, 0x80000000u | ((uint32_t)dev << 11) |
+                ((uint32_t)fn << 8) | (off & 0xFCu));
+    return inl(0xCFC);
+}
+
+/* 1 when an SVGA device was found and svga_io / svga_fb_bar are valid */
+static int svga_probe(void) {
+    if (svga_present >= 0) return svga_present;
+    svga_present = 0;
+    for (int dev = 0; dev < 32 && !svga_present; dev++) {
+        for (int fn = 0; fn < 8 && !svga_present; fn++) {
+            uint32_t id = pci_cfg32((uint8_t)dev, (uint8_t)fn, 0);
+            uint16_t vendor = (uint16_t)(id & 0xFFFFu);
+            uint16_t device = (uint16_t)(id >> 16);
+            if (vendor != SVGA_PCI_VENDOR) continue;
+            if (device != SVGA_PCI_DEVICE && device != SVGA_PCI_DEVICE2) continue;
+
+            uint32_t bar0 = pci_cfg32((uint8_t)dev, (uint8_t)fn, 0x10);
+            uint32_t bar1 = pci_cfg32((uint8_t)dev, (uint8_t)fn, 0x14);
+            if (!(bar0 & 1u)) continue;              /* want the I/O BAR */
+            uint16_t base = (uint16_t)(bar0 & 0xFFFCu);
+            if (!base) continue;
+
+            outl(base, SVGA_REG_ID);
+            uint32_t svga_id = inl(base + 1);
+            if ((svga_id & 0xFFFFF000u) != 0x90000000u) continue;
+
+            svga_io = base;
+            svga_fb_bar = bar1 & 0xFFFFFFF0u;
+            svga_present = 1;
+            gfx_trace("svga found");
+        }
+    }
+    if (!svga_present) gfx_trace("no svga");
+    return svga_present;
+}
+
+/* Put the device into a w*h*8bpp linear-framebuffer mode.  Returns 1 on
+ * success and leaves fb/pitch pointing at the device framebuffer. */
+static int svga_enter_8bpp(int w, int h) {
+    if (!svga_probe() || !svga_fb_bar) return 0;
+
+    /* The BAR lives in PCI MMIO space, well above the RAM the kernel
+     * identity-maps at boot.  Without an explicit mapping every write to
+     * the framebuffer raises #PF, which looks exactly like a black screen
+     * (the mode switch succeeded, so the text console is gone as well). */
+    uint32_t vram = svga_rd(SVGA_REG_VRAM_SIZE);
+    if (vram < (4u << 20))  vram = 4u << 20;
+    if (vram > (64u << 20)) vram = 64u << 20;
+    if (paging_enabled() && paging_map_mmio(svga_fb_bar, vram) != 0) {
+        gfx_trace("svga: cannot map the framebuffer BAR");
+        return 0;
+    }
+
+    svga_wr(SVGA_REG_ENABLE, 0);                 /* reprogram while idle */
+    svga_wr(SVGA_REG_WIDTH, (uint32_t)w);
+    svga_wr(SVGA_REG_HEIGHT, (uint32_t)h);
+    svga_wr(SVGA_REG_DEPTH, 8);
+    svga_wr(SVGA_REG_BITS_PER_PIXEL, 8);
+
+    if (svga_rd(SVGA_REG_BITS_PER_PIXEL) != 8) {
+        gfx_trace("svga: 8bpp refused");
+        return 0;                                /* 32bpp-only device */
+    }
+    uint32_t bpl = svga_rd(SVGA_REG_BYTES_PER_LINE);
+    if (!bpl || bpl > 4096u) {
+        gfx_trace("svga: bad pitch");
+        return 0;
+    }
+
+    svga_wr(SVGA_REG_ENABLE, 1);
+
+    /* A device may accept the register writes and still refuse the mode
+     * (some revisions clamp to their minimum geometry).  Trust only what
+     * it reports back once enabled -- otherwise we would draw into VRAM
+     * that is never scanned out, i.e. a black screen. */
+    if (svga_rd(SVGA_REG_WIDTH) != (uint32_t)w ||
+        svga_rd(SVGA_REG_HEIGHT) != (uint32_t)h) {
+        svga_wr(SVGA_REG_ENABLE, 0);
+        gfx_trace("svga: geometry refused");
+        return 0;
+    }
+
+    uint32_t off = svga_rd(SVGA_REG_FB_OFFSET);
+    uint8_t *linear = (uint8_t *)(svga_fb_bar + off);
+
+    /* the mapping must really be there before we hand it to the UI */
+    volatile uint8_t *probe = linear;
+    uint8_t keep = probe[0];
+    probe[0] = 0xA5;
+    int ok = (probe[0] == 0xA5);
+    probe[0] = keep;
+    if (!ok) {
+        svga_wr(SVGA_REG_ENABLE, 0);
+        gfx_trace("svga: fb not writable");
+        return 0;
+    }
+
+    fb = linear;
+    pitch = (int)bpl;
+    svga_active = 1;
+
+    /* Palette: VMware serves 8bpp from the VGA DAC but reads its entries
+     * as full 8-bit components, so load_dac_palette() writes the 8-bit
+     * form of each EGA colour.  Program the device's own palette
+     * registers as well -- versions that prefer them then agree. */
+    for (int i = 0; i < 16; i++) {
+        svga_wr(SVGA_PALETTE_BASE + i * 3 + 0, (uint32_t)pal16[i][0] * 255u / 63u);
+        svga_wr(SVGA_PALETTE_BASE + i * 3 + 1, (uint32_t)pal16[i][1] * 255u / 63u);
+        svga_wr(SVGA_PALETTE_BASE + i * 3 + 2, (uint32_t)pal16[i][2] * 255u / 63u);
+    }
+    return 1;
+}
+
+/* give the display back to the VGA core (text console) */
+static void svga_disable(void) {
+    if (!svga_active) return;
+    svga_wr(SVGA_REG_ENABLE, 0);
+    svga_active = 0;
+}
+
+/* ---- mode 13h ----------------------------------------------------- */
+
+static void gfx_program_mode13h(void);
+
+/* ---- BIOS text-mode snapshot --------------------------------------
+ * The kernel boots in the BIOS-provided 80x25 text console.  Before we
+ * reprogram anything we read back the live sequencer / CRTC / GC / AC
+ * state and replay it verbatim on exit, so the shell console returns to the
+ * exact register configuration QEMU's BIOS gave us (a hand-written text
+ * table mismatches the plane decode and leaves 0xB8000 blank). */
+
+static uint8_t snap_seq[5];
+static uint8_t snap_crtc[25];
+static uint8_t snap_gc[9];
+static uint8_t snap_ac[20];          /* AC palette 0x00..0x0F + control 0x10..0x13 */
+static uint8_t snap_dac[768];        /* full 256-entry DAC palette */
+static uint8_t snap_misc;
+static int snap_done = 0;
+
+/* The 8x16 text font lives in VGA plane 2 at 0xA0000.  Mode 13h writes to
+ * the framebuffer through chain-4 addressing, which reaches all four planes
+ * and therefore destroys that font; without a copy the console turns into
+ * garbage (or a screen full of repeated glyphs) after leaving the desktop. */
+static uint8_t font_snap[16384];
+static int font_saved = 0;
+static uint16_t text_snap[80 * 25];      /* char + attribute of the console */
+static volatile uint16_t *const textbuf = (volatile uint16_t *)0xB8000;
+
+/* Reading the font plane needs the same memory layout the write path uses:
+ * odd/even addressing off (SR4), plane 2 selected (SR2 map mask + GR4 read
+ * map), sequential addressing and the 0xA0000 window.  Saving without that
+ * would copy the interleaved char/attribute view instead of the glyphs. */
+static void font_regs_before(void) {
+    seq_wr(0x02, 0x04);              /* map mask: plane 2 only */
+    seq_wr(0x04, 0x06);              /* odd/even off, sequential */
+    gc_wr(0x04, 0x02);               /* read map select = plane 2 */
+    gc_wr(0x05, 0x00);
+    gc_wr(0x06, 0x04);               /* A0000..AFFFF */
+}
+
+static void font_regs_after(void) {
+    seq_wr(0x02, snap_seq[2]);
+    seq_wr(0x04, snap_seq[4]);
+    gc_wr(0x04, snap_gc[4]);
+    gc_wr(0x05, snap_gc[5]);
+    gc_wr(0x06, snap_gc[6]);
+}
+
+static void save_font(void) {
+    font_regs_before();
+    for (int i = 0; i < 16384; i++) font_snap[i] = vga_fb[i];
+    font_regs_after();
+    font_saved = 1;
+}
+
+static void restore_font(void) {
+    font_regs_before();
+    for (int i = 0; i < 16384; i++) vga_fb[i] = font_snap[i];
+    font_regs_after();
+}
+
+static void save_text_state(void) {
+    /* 0xB8000 is the 0x8000 offset of text planes 0/1 inside the 256 KiB
+     * VRAM, so the mode 13h framebuffer overwrites the console cells:
+     * keep a copy of them (80x25 char/attribute words) on every entry,
+     * the register snapshot only needs to be taken once. */
+    for (int i = 0; i < 80 * 25; i++) text_snap[i] = textbuf[i];
+
+    if (snap_done) return;
+    for (int i = 0; i < 5; i++) {
+        outb(0x3C4, (uint8_t)i); snap_seq[i] = inb(0x3C5);
+    }
+    /* unlock CR11 so CR0..CR7 can actually be read back */
+    outb(0x3D4, 0x11);
+    outb(0x3D5, (uint8_t)(inb(0x3D5) & 0x7F));
+    for (int i = 0; i < 25; i++) {
+        outb(0x3D4, (uint8_t)i); snap_crtc[i] = inb(0x3D5);
+    }
+    for (int i = 0; i < 9; i++) {
+        outb(0x3CE, (uint8_t)i); snap_gc[i] = inb(0x3CF);
+    }
+    /* AC: palette 0x00..0x0F and the control registers 0x10..0x13 */
+    for (int i = 0; i < 20; i++) {
+        inb(0x3DA);
+        outb(0x3C0, (uint8_t)i);
+        snap_ac[i] = inb(0x3C1);
+    }
+    inb(0x3DA);                      /* leave the flip-flop in a known state */
+    /* DAC: all 256 entries, so text-mode colours come back exactly */
+    outb(0x3C7, 0);
+    for (int i = 0; i < 768; i++) snap_dac[i] = inb(0x3C9);
+    snap_misc = inb(0x3CC);
+    save_font();                     /* keep a copy of the text font */
+    snap_done = 1;
+}
+
+/* ---- runtime font taken from the VGA text plane -----------------------
+ * The built-in gfx_font8 table is a Consolas-9px downsample: at 8x8 the
+ * small letters collapse into blobs, which is what made the CDE desktop
+ * text look garbled.  The VGA card keeps a real, crisp bitmap font in
+ * plane 2 for the text console and save_font() already copies it, so draw
+ * with that font (8 wide x 16 tall) whenever it is available.  CDE centres
+ * its text with gfx_text_height(), so it stays correct either way. */
+static uint8_t rt_font[95][16];
+static int     rt_font_ok = 0;
+
+/* Compact 8x12 UI font.  A VGA 8x16 glyph only has ink in rows 2..13;
+ * rows 0,1 and 14,15 are blank.  Cropping them keeps EVERY stroke intact
+ * while shrinking the cell by 25%.  Downsampling (OR-ing neighbouring rows
+ * or sampling every other line) was tried here before and turned 'e' into
+ * 'o' / 'V' into 'U' -- never do that.  Glyph width is still 8 px. */
+#define UI_FONT_H 12
+static uint8_t ui_font[95][UI_FONT_H];
+static int     ui_font_ok = 0;
+
+static void build_ui_font(void) {
+    for (int g = 0; g < 95; g++)
+        for (int r = 0; r < UI_FONT_H; r++)
+            /* fallback path: the built-in 8x8 table, bottom 4 rows blank */
+            ui_font[g][r] = rt_font_ok ? rt_font[g][r + 2]
+                                       : (r < 8 ? gfx_font8[g][r] : 0);
+    ui_font_ok = 1;
+}
+
+/* 8x8 variant derived from the same VGA font: OR two 16-px rows into one
+ * so ascenders and descenders both survive.  The built-in gfx_font8 table
+ * is a 9px downsample whose lowercase letters collapse into blobs, which
+ * is why CDE text looked garbled; this keeps the crisp VGA shapes. */
+static uint8_t font8_rt[95][8];
+static int     font8_ok = 0;
+
+static uint8_t rev8(uint8_t b) {
+    b = (uint8_t)((b >> 4) | (b << 4));
+    b = (uint8_t)(((b & 0xCC) >> 2) | ((b & 0x33) << 2));
+    b = (uint8_t)(((b & 0xAA) >> 1) | ((b & 0x55) << 1));
+    return b;
+}
+
+/* Must run while the text-mode font is still live in plane 2. */
+static void build_runtime_font(void) {
+    if (!font_saved) return;
+
+    /* glyph height comes from CRTC max-scan-line; in plane 2 every
+     * character occupies a fixed 32-byte slot */
+    outb(0x3D4, 0x09);
+    uint8_t cr9 = inb(0x3D5);
+    int height = (cr9 >= 7 && cr9 <= 31) ? (int)cr9 + 1 : 16;
+    if (height < 12) return;                 /* 8x8 console: keep the table */
+
+    int ink = 0;
+    for (int g = 0; g < 95; g++) {
+        const uint8_t *src = &font_snap[(uint32_t)(g + 32) * 32u];
+        for (int r = 0; r < 16; r++) {
+            int s = (height == 16) ? r : (r * height / 16);
+            uint8_t v = (s < 32) ? rev8(src[s]) : 0;   /* MSB = leftmost */
+            rt_font[g][r] = v;
+            if (v) ink++;
+        }
+    }
+    /* a real font has ink in most glyphs; an empty plane 2 means the BIOS
+     * did not leave its font where we read it from */
+    rt_font_ok = (ink > 600);
+    if (rt_font_ok) {
+        /* The VGA glyph body spans rows 2..11 with descenders in 12..14.
+         * Squash that range into 8 rows instead of blindly sampling every
+         * other line (which turned 'e' into 'o' and 'V' into 'U'):
+         *   8: 2 3 4+5 6 7+8 9 10+11 12+13+14
+         * The last row is the descender line, so g/j/p/q/y keep their tails. */
+        static const uint8_t map[8][3] = {
+            { 2, 255, 255 }, { 3, 255, 255 }, { 4, 5, 255 }, { 6, 255, 255 },
+            { 7, 8, 255 },   { 9, 255, 255 }, { 10, 11, 255 }, { 12, 13, 14 }
+        };
+        for (int g = 0; g < 95; g++)
+            for (int r = 0; r < 8; r++) {
+                uint8_t v = 0;
+                for (int k = 0; k < 3; k++)
+                    if (map[r][k] < 16) v |= rt_font[g][map[r][k]];
+                /* rt_font is already LSB-first; a second rev8() here
+                 * mirrored every glyph -- one cause of the old 8x8 garbage. */
+                font8_rt[g][r] = v;
+            }
+        font8_ok = 1;
+    }
+}
+
+int gfx_text_height(void) { return UI_FONT_H; }
+
+int gfx_enter_mode13h(void) {
+    gfx_trace("pre");
+    save_text_state();
+    build_runtime_font();             /* VGA 8x16 glyphs */
+    build_ui_font();                  /* cropped 8x12 UI glyphs */
+    gfx_trace(rt_font_ok ? "font=vga8x12" : "font=builtin8x8");
+
+    fb = vga_fb;
+    pitch = GFX_W;
+    gscale = 1;
+    gmode = 0;
+
+    /* Mode ladder, most capable first.  Each step is verified before it is
+     * accepted: an SVGA device that silently ignores WIDTH/HEIGHT leaves a
+     * black screen, and a VGA that does not latch graphics mode leaves the
+     * framebuffer invisible -- both used to look like "the desktop hangs".
+     *
+     *  1. SVGA 320x200x8   (VMware; 1:1, what the UI is designed for)
+     *  2. SVGA 640x400x8   (devices that only accept 640-wide modes: the
+     *                       same UI drawn at 2x, so nothing is lost)
+     *  3. VGA mode 13h     (plain VGA / QEMU)
+     *  4. nothing          (restore the text console and report) */
+    if (svga_enter_8bpp(GFX_W, GFX_H)) {
+        gscale = 1;
+        gmode = 2;
+        gfx_trace("mode=svga 320x200x8 linear");
+    } else if (svga_enter_8bpp(GFX_W * 2, GFX_H * 2)) {
+        gscale = 2;
+        gmode = 2;
+        gfx_trace("mode=svga 640x400x8 linear (2x)");
+    } else {
+        /* Fallback: plain VGA mode 13h through the CRTC.  No real-mode
+         * BIOS hop -- the register table below is the whole mode set. */
+        gfx_program_mode13h();
+        gfx_trace("post-modeset");
+
+        /* verify: AC10 bit0 = graphics mode, AC10 bit6 = 256-color */
+        (void)inb(0x3DA);
+        outb(0x3C0, 0x10);
+        uint8_t ar10 = inb(0x3C1);
+        (void)inb(0x3DA);
+        outb(0x3C0, 0x20);            /* restore PAS: video on */
+        if (!(ar10 & 0x01)) {
+            gfx_trace("mode13 FAILED (AC10 bit0 clear)");
+            gfx_on = 0;
+            gfx_restore_text();
+            return 0;
+        }
+        gscale = 1;
+        gmode = 1;
+    }
+
+    load_dac_palette();
+
+    /* off-screen buffer for double buffering.  On a machine too small to
+     * hold it the primitives transparently fall back to writing video RAM
+     * directly (set_screen_target picks fb); gfx_flush() then does nothing. */
+    back_pitch = GFX_W * gscale;
+    back = (uint8_t *)kmalloc((uint32_t)back_pitch * (GFX_H * gscale));
+    base_tgt = 0;                 /* a new mode invalidates any base target */
+    set_screen_target();
+
+    gfx_on = 1;
+    gfx_trace(back ? "post (double buffered)" : "post (direct)");
+    gfx_clear(GFX_BLACK);
+    gfx_flush_all();
+    return 1;
+}
+
+int gfx_mode(void)      { return gmode; }
+int gfx_scale(void)     { return gscale; }
+int gfx_width(void)     { return GFX_W * gscale; }
+int gfx_height(void)    { return GFX_H * gscale; }
+const char *gfx_mode_name(void) {
+    if (gmode == 2) return gscale == 2 ? "svga 640x400x8 (2x)" : "svga 320x200x8";
+    if (gmode == 1) return "vga mode13h 320x200x8";
+    return "text";
+}
+
+int gfx_set_scale(int scale) {
+    if (!gfx_on || (scale != 1 && scale != 2)) return -1;
+    if (scale == gscale) return 0;
+    /* Only the SVGA path can change geometry.  Mode 13h is hard-wired to
+     * 320x200 by the CRTC table; trying to reprogram it live broke the
+     * display on real VGA, so refuse instead of leaving a black screen. */
+    if (!svga_active) return -1;
+    if (!svga_enter_8bpp(GFX_W * scale, GFX_H * scale)) return -1;
+    gscale = scale;
+    if (back) kfree(back);
+    back_pitch = GFX_W * gscale;
+    back = (uint8_t *)kmalloc((uint32_t)back_pitch * (GFX_H * gscale));
+    base_tgt = 0;
+    set_screen_target();
+    gfx_clear(GFX_BLACK);
+    gfx_flush_all();
+    return 0;
+}
+
+/* Canonical mode 13h register set (320x200x256, chain-4, linear
+ * 0xA0000..0xAFFFF).  Values follow the IBM VGA BIOS mode table. */
+static void gfx_program_mode13h(void) {
+    /* 1. turn video output off while we reprogram the whole controller */
+    (void)inb(0x3DA);                 /* reset AC flip-flop */
+    outb(0x3C0, 0x00);                /* index 0, PAS=0: video disabled */
+
+    /* 2. misc output: 25MHz dot clock, colour, 0xA0000..0xBFFFF RAM map */
+    outb(0x3C2, 0x63);
+
+    /* 3. sequencer: hold reset, program, release */
+    seq_wr(0x00, 0x01);              /* asynchronous reset asserted */
+    seq_wr(0x01, 0x01);              /* 8-dot clock, screen on */
+    seq_wr(0x02, 0x0F);              /* write plane mask: all four planes */
+    seq_wr(0x03, 0x00);              /* character map select */
+    seq_wr(0x04, 0x0E);              /* extended memory, odd/even off, chain 4 */
+    seq_wr(0x00, 0x03);              /* release both resets (as the BIOS does) */
+
+    /* 4. CRTC: unlock CR11 bit 7, load the full mode-13h timing set
+     *    (CR00..CR18), then re-lock.  The table must be complete: an
+     *    earlier version of this table was missing four zeros plus the
+     *    0x9C/0x0E/0x8F triple, so every value after CR0x0C landed on the
+     *    wrong register.  CR0x0D (start address low) became 0x28, which
+     *    shifted the whole picture 160 pixels to the right with wrap-around,
+     *    and CR0x12 (vertical display end) became 0xFF, which made the
+     *    scanout 512 lines tall.  The desktop looked sheared in QEMU and on
+     *    any adapter that trusts the CRTC. */
+    static const uint8_t crtc13[25] = {
+        0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0xBF, 0x1F,   /* CR0x00 - 0x07 */
+        0x00, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   /* CR0x08 - 0x0F */
+        0x9C, 0x0E, 0x8F, 0x28, 0x40, 0x96, 0xB9, 0xA3,   /* CR0x10 - 0x17 */
+        0xFF                                              /* CR0x18        */
+    };
+    crtc_wr(0x11, 0x00);             /* unlock CR0..CR7 */
+    for (int i = 0; i < 25; i++)
+        if (i != 0x11) crtc_wr((uint8_t)i, crtc13[i]);
+    crtc_wr(0x11, 0x8E);             /* vertical retrace end + protect */
+
+    /* 5. graphics controller: chain-4, 256-colour shift, 0xA0000 window */
+    gc_wr(0x00, 0x00);
+    gc_wr(0x01, 0x00);
+    gc_wr(0x02, 0x00);
+    gc_wr(0x03, 0x00);
+    gc_wr(0x04, 0x00);               /* read map select 0 */
+    gc_wr(0x05, 0x40);               /* shift 256: 256-colour addressing */
+    gc_wr(0x06, 0x05);               /* memory map: 0xA0000, chain-4 off */
+    gc_wr(0x07, 0x0F);               /* colour don't-care */
+    gc_wr(0x08, 0xFF);               /* bit mask: all bits writeable */
+
+    /* 6. attribute controller: palette 0..15 then the mode registers */
+    (void)inb(0x3DA);                 /* reset AC flip-flop */
+    for (int i = 0; i < 16; i++) {
+        outb(0x3C0, (uint8_t)i);      /* index 0x00..0x0F */
+        outb(0x3C0, (uint8_t)i);      /* data: colours map 1:1 */
+    }
+    ac_wr(0x10, 0x41);               /* graphics mode + 256-colour (bit 6) */
+    ac_wr(0x11, 0x00);               /* blink disabled, no line compare */
+    ac_wr(0x12, 0x0F);               /* all four colour planes enabled */
+    ac_wr(0x13, 0x00);               /* horizontal pan = 0 */
+    ac_wr(0x14, 0x00);               /* colour select = 0 */
+
+    /* 7. re-enable video output */
+    (void)inb(0x3DA);
+    outb(0x3C0, 0x20);                /* index 0 with PAS=1: video on */
+}
+
+void gfx_restore_text(void) {
+    gfx_trace("rest-pre");
+    /* stop the SVGA device first: while it is enabled it keeps driving
+     * the screen and the VGA register replay below has no visible
+     * effect.  The VGA state itself is untouched in that path. */
+    svga_disable();
+    /* replay the BIOS text-mode snapshot captured at enter time */
+    if (snap_done) {
+        /* 1. stop video output while the controller is reprogrammed */
+        (void)inb(0x3DA);
+        outb(0x3C0, 0x00);
+
+        /* 2. sequencer: hold reset, restore SR1..SR4, release with saved SR0 */
+        seq_wr(0x00, 0x01);
+        for (int i = 1; i < 5; i++) seq_wr((uint8_t)i, snap_seq[i]);
+        seq_wr(0x00, snap_seq[0]);
+
+        outb(0x3C2, snap_misc);
+
+        /* 3. CRTC: unlock, restore CR0..CR10, then CR11 and CR12..CR24 */
+        outb(0x3D4, 0x11);
+        outb(0x3D5, (uint8_t)(inb(0x3D5) & 0x7F));
+        for (int i = 0; i < 11; i++) crtc_wr((uint8_t)i, snap_crtc[i]);
+        crtc_wr(0x11, (uint8_t)(snap_crtc[11] & 0x7F));
+        for (int i = 12; i < 25; i++) crtc_wr((uint8_t)i, snap_crtc[i]);
+        crtc_wr(0x11, snap_crtc[11]);            /* restore the lock bit */
+
+        /* 4. graphics controller: every saved plane/mode register */
+        for (int i = 0; i < 9; i++) gc_wr((uint8_t)i, snap_gc[i]);
+
+        /* 5. attribute controller: palette 0x00..0x0F and control 0x10..0x13 */
+        for (int i = 0; i < 20; i++) ac_wr((uint8_t)i, snap_ac[i]);
+
+        /* 6. DAC palette: all 256 entries back to the BIOS values */
+        outb(0x3C8, 0);
+        for (int i = 0; i < 768; i++) outb(0x3C9, snap_dac[i]);
+
+        /* 7. put the text font back into plane 2 */
+        if (font_saved) restore_font();
+
+        /* 8. re-enable video output (PAS = 1) */
+        (void)inb(0x3DA);
+        outb(0x3C0, 0x20);
+    }
+
+    gfx_trace("rest-post");
+    gfx_on = 0;
+    if (back) { kfree(back); back = 0; }
+    fb = vga_fb;
+    pitch = GFX_W;
+    draw = fb;
+    draw_pitch = pitch;
+
+    /* put the console cells back (the font is restored above, so they
+     * render as the text that was on screen when the app started) */
+    for (int i = 0; i < 80 * 25; i++) textbuf[i] = text_snap[i];
+}
+
+/* ---- primitives ---------------------------------------------------- */
+
+void gfx_clear(uint8_t color) {
+    int w = draw_w * gscale;
+    if (w > draw_pitch) w = draw_pitch;
+    for (int y = 0; y < draw_h * gscale; y++) {
+        uint8_t *row = draw + (uint32_t)(y * draw_pitch);
+        for (int x = 0; x < w; x++) row[x] = color;
+    }
+    if (draw == back) gfx_dirty(0, 0, GFX_W, GFX_H);
+}
+
+/* one logical row of `w` pixels at (x,y), expanded by gscale, clipped to
+ * the current target and its clip rectangle */
+static void px_run(int x, int y, int w, uint8_t color) {
+    if (x < clip_x0) { w -= clip_x0 - x; x = clip_x0; }
+    if (x + w > clip_x1 + 1) w = clip_x1 + 1 - x;
+    if (w <= 0 || y < clip_y0 || y > clip_y1) return;
+    dirty_touch(x, y, w, 1);
+    int sx = x * gscale, sy = y * gscale, sw = w * gscale;
+    for (int r = 0; r < gscale; r++) {
+        uint8_t *p = draw + (sy + r) * draw_pitch + sx;
+        for (int i = 0; i < sw; i++) p[i] = color;
+    }
+}
+
+void gfx_pixel(int x, int y, uint8_t color) {
+    if (x < clip_x0 || x > clip_x1 || y < clip_y0 || y > clip_y1) return;
+    px_run(x, y, 1, color);
+}
+
+void gfx_hline(int x, int y, int w, uint8_t color) {
+    if (y < clip_y0 || y > clip_y1) return;
+    /* Clipping away the part left of the target must SHRINK the run, as
+     * px_run() and gfx_blit() already do.  Using `+=` here made any window
+     * drawn at a negative x (allowed since v0.14) paint its whole caption /
+     * border / client background across the screen instead of stopping at
+     * the visible edge. */
+    if (x < clip_x0) { w -= clip_x0 - x; x = clip_x0; }
+    if (x + w > clip_x1 + 1) w = clip_x1 + 1 - x;
+    if (w <= 0) return;
+    px_run(x, y, w, color);
+}
+
+void gfx_vline(int x, int y, int h, uint8_t color) {
+    if (x < clip_x0 || x > clip_x1) return;
+    if (y < clip_y0) { h -= clip_y0 - y; y = clip_y0; }
+    if (y + h > clip_y1 + 1) h = clip_y1 + 1 - y;
+    if (h <= 0) return;
+    for (int i = 0; i < h; i++) px_run(x, y + i, 1, color);
+}
+
+void gfx_line(int x0, int y0, int x1, int y1, uint8_t color) {
+    int dx = x1 - x0, dy = y1 - y0;
+    int adx = dx < 0 ? -dx : dx;
+    int ady = dy < 0 ? -dy : dy;
+    int steps = adx >= ady ? adx : ady;
+    if (steps <= 0) { gfx_pixel(x0, y0, color); return; }
+    for (int i = 0; i <= steps; i++) {
+        int x = x0 + dx * i / steps;
+        int y = y0 + dy * i / steps;
+        gfx_pixel(x, y, color);
+    }
+}
+
+void gfx_rect(int x, int y, int w, int h, uint8_t color) {
+    gfx_hline(x, y, w, color);
+    gfx_hline(x, y + h - 1, w, color);
+    gfx_vline(x, y, h, color);
+    gfx_vline(x + w - 1, y, h, color);
+}
+
+void gfx_fill_rect(int x, int y, int w, int h, uint8_t color) {
+    if (x < clip_x0) { w -= clip_x0 - x; x = clip_x0; }
+    if (y < clip_y0) { h -= clip_y0 - y; y = clip_y0; }
+    if (x + w > clip_x1 + 1) w = clip_x1 + 1 - x;
+    if (y + h > clip_y1 + 1) h = clip_y1 + 1 - y;
+    if (w <= 0 || h <= 0) return;
+    for (int j = 0; j < h; j++)
+        px_run(x, y + j, w, color);
+}
+
+void gfx_circle(int cx, int cy, int r, uint8_t color) {
+    if (r <= 0) { gfx_pixel(cx, cy, color); return; }
+    int x = r, y = 0, err = 0;
+    while (x >= y) {
+        gfx_pixel(cx + x, cy + y, color);
+        gfx_pixel(cx - x, cy + y, color);
+        gfx_pixel(cx + x, cy - y, color);
+        gfx_pixel(cx - x, cy - y, color);
+        gfx_pixel(cx + y, cy + x, color);
+        gfx_pixel(cx - y, cy + x, color);
+        gfx_pixel(cx + y, cy - x, color);
+        gfx_pixel(cx - y, cy - x, color);
+        if (err <= 0) { y++; err += 2 * y + 1; }
+        if (err > 0)  { x--; err -= 2 * x + 1; }
+    }
+}
+
+void gfx_fill_circle(int cx, int cy, int r, uint8_t color) {
+    if (r <= 0) { gfx_pixel(cx, cy, color); return; }
+    for (int y = -r; y <= r; y++) {
+        int span = 0;
+        while (span * span + y * y <= r * r) span++;
+        span--;
+        gfx_hline(cx - span, cy + y, 2 * span + 1, color);
+    }
+}
+
+/* ---- 8x8 bitmap text ---------------------------------------------- */
+
+void gfx_text(int x, int y, uint8_t color, const char *s) {
+    if (!s) return;
+    int cx = x;
+    while (*s) {
+        unsigned char c = (unsigned char)*s++;
+        if (c >= 32 && c <= 126) {
+            for (int row = 0; row < UI_FONT_H; row++) {
+                uint8_t bits = ui_font_ok ? ui_font[c - 32][row]
+                             : (row < 8 ? gfx_font8[c - 32][row] : 0);
+                for (int col = 0; col < 8; col++)
+                    if (bits & (1 << col))
+                        gfx_pixel(cx + col, y + row, color);
+            }
+        }
+        cx += 8;
+    }
+}
+
+int gfx_text_width(const char *s) {
+    if (!s) return 0;
+    int n = 0;
+    while (*s++) n++;
+    return n * 8;
+}
+
+/* ---- 8x8 UI font --------------------------------------------------
+ * Always uses the built-in bitmap font, never the 8x16 VGA plane font.
+ * The CDE builds every control from these exact 8-pixel metrics, so
+ * labels, list rows and title bars can be sized without clipping. */
+void gfx_text8(int x, int y, uint8_t color, const char *s) {
+    if (!s) return;
+    int cx = x;
+    while (*s) {
+        unsigned char c = (unsigned char)*s++;
+        if (c >= 32 && c <= 126) {
+            const uint8_t *g = font8_ok ? font8_rt[c - 32] : gfx_font8[c - 32];
+            for (int row = 0; row < 8; row++) {
+                uint8_t bits = g[row];
+                for (int col = 0; col < 8; col++)
+                    if (bits & (1 << col)) gfx_pixel(cx + col, y + row, color);
+            }
+        }
+        cx += 8;
+    }
+}
+
+int gfx_text8_width(const char *s) {
+    if (!s) return 0;
+    int n = 0;
+    while (*s++) n++;
+    return n * 8;
+}
+
+int gfx_text8_height(void) { return 8; }
+
+
+/* ---- draw targets, blits and bitmaps (v0.9) ------------------------ */
+
+/* Redirect the primitives at a caller-owned buffer of `w` x `h` logical
+ * pixels (CDE window client areas).  gfx_end_target() restores the screen. */
+void gfx_set_target(uint8_t *buf, int w, int h) {
+    if (!buf || w <= 0 || h <= 0) return;
+    draw = buf;
+    draw_pitch = w * gscale;
+    draw_w = w;
+    draw_h = h;
+    clip_x0 = 0;  clip_y0 = 0;
+    clip_x1 = w - 1;  clip_y1 = h - 1;
+}
+
+void gfx_end_target(void) {
+    if (base_tgt) { gfx_set_target(base_tgt, base_w, base_h); return; }
+    set_screen_target();
+}
+
+/* The base target is where drawing lands after gfx_end_target().  Normally
+ * that is the screen; while CDE hosts a guest program it is the guest's
+ * private 320x200 surface. */
+void gfx_set_base(uint8_t *buf, int w, int h) {
+    base_tgt = buf;
+    base_w = w;
+    base_h = h;
+    if (buf && w > 0 && h > 0) gfx_set_target(buf, w, h);
+    else set_screen_target();
+}
+
+/* Copy a physical-pixel bitmap into the current target at logical (dx,dy).
+ * Used by the window compositor to place a window's client buffer; the
+ * destination region is marked dirty automatically. */
+void gfx_blit(const uint8_t *src, int src_pitch, int dx, int dy, int w, int h) {
+    if (!src || w <= 0 || h <= 0) return;
+    /* Windows may hang off the left/top edge of the screen.  Remember how
+     * many source rows/columns were clipped away: the visible part of the
+     * client buffer starts at that offset, not at (0,0).  Without this the
+     * compositor shifts the whole window content when it is partly off
+     * screen.  All offsets are logical pixels; the buffer itself stores
+     * physical pixels, so they are scaled by gscale. */
+    int sxoff = 0, syoff = 0;
+    if (dx < clip_x0) { sxoff = clip_x0 - dx; w -= sxoff; dx = clip_x0; }
+    if (dy < clip_y0) { syoff = clip_y0 - dy; h -= syoff; dy = clip_y0; }
+    if (dx + w > clip_x1 + 1) w = clip_x1 + 1 - dx;
+    if (dy + h > clip_y1 + 1) h = clip_y1 + 1 - dy;
+    if (w <= 0 || h <= 0) return;
+    int sx = dx * gscale, sw = w * gscale, sh = h * gscale;
+    int sox = sxoff * gscale, soy = syoff * gscale;
+    for (int j = 0; j < sh; j++) {
+        uint8_t *d = draw + (dy * gscale + j) * draw_pitch + sx;
+        const uint8_t *s = src + (soy + j) * src_pitch + sox;
+        for (int i = 0; i < sw; i++) d[i] = s[i];
+    }
+    if (draw == back) gfx_dirty(dx, dy, w, h);
+}
+
+/* raw 8bpp indexed bitmap, one byte per pixel, row-major */
+void gfx_bitmap(int x, int y, int w, int h, const uint8_t *pix) {
+    if (!pix || w <= 0 || h <= 0) return;
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            gfx_pixel(x + i, y + j, pix[j * w + i]);
+}
+
+/* same, but palette index 0 is transparent (icons with shaped edges) */
+void gfx_bitmap_masked(int x, int y, int w, int h, const uint8_t *pix) {
+    if (!pix || w <= 0 || h <= 0) return;
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++) {
+            uint8_t c = pix[j * w + i];
+            if (c) gfx_pixel(x + i, y + j, c);
+        }
+}
+
+/* read a logical rectangle of the CURRENT target back into `out`
+ * (row-major, w*h bytes).  Useful for save-under effects and tests. */
+void gfx_snapshot(int x, int y, int w, int h, uint8_t *out) {
+    if (!out || w <= 0 || h <= 0) return;
+    for (int j = 0; j < h; j++) {
+        int yy = y + j;
+        if (yy < clip_y0 || yy > clip_y1) {
+            for (int i = 0; i < w; i++) out[j * w + i] = 0;
+            continue;
+        }
+        for (int i = 0; i < w; i++) {
+            int xx = x + i;
+            if (xx < clip_x0 || xx > clip_x1) { out[j * w + i] = 0; continue; }
+            out[j * w + i] = draw[(yy * gscale) * draw_pitch + xx * gscale];
+        }
+    }
+}

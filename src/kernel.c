@@ -1,0 +1,241 @@
+#include "vga.h"
+#include "keyboard.h"
+#include "shell.h"
+#include "net.h"
+#include "idt.h"
+#include "gfx.h"
+#include "io.h"
+#include "mm.h"
+#include "gdt.h"
+#include "paging.h"
+#include "proc.h"
+#include "block.h"
+#include "part.h"
+#include "fat.h"
+#include "hwinfo.h"
+#include "fs.h"
+#include "fat.h"
+#include "smp.h"
+#include "usb.h"
+#include "vol.h"
+
+uint32_t multiboot_info_ptr = 0;
+uint32_t multiboot_flags = 0;
+
+/* COM1 must be programmed before anything writes a diagnostic to it.  This
+ * used to live in net.c (net_init), which meant a machine with no NIC -- or
+ * any message printed before the network came up -- went out at whatever
+ * frame format the firmware left behind.  VMware then truncates every byte
+ * to its stale 5/7-bit setting and the log reads like static, while QEMU
+ * happens to pass the bytes through.  Program 115200 8N1 once, up front. */
+
+static void serial_init(void) {
+    outb(0x3F9, 0x00);      /* IER: interrupts off */
+    outb(0x3FB, 0x80);      /* LCR: DLAB on */
+    outb(0x3F8, 0x01);      /* DLL: divisor 1 -> 115200 baud */
+    outb(0x3F9, 0x00);      /* DLM */
+    outb(0x3FB, 0x03);      /* LCR: 8 data bits, no parity, 1 stop bit */
+    outb(0x3FA, 0xC7);      /* FCR: enable + clear FIFOs, 14-byte trigger */
+    outb(0x3FC, 0x03);      /* MCR: DTR + RTS */
+}
+
+/* ---- graphics smoke test (build with -DGFX_SELFTEST) ----------------
+ * Switches into mode 13h at boot and paints colour bars, so the display
+ * path can be checked on machines where no command can be typed (the
+ * VMware validation run has no keyboard injection). */
+#ifdef GFX_SELFTEST
+/* ~ms milliseconds from the 8254 channel-0 counter (1.193 MHz) */
+static void st_delay_ms(int ms) {
+    for (int i = 0; i < ms; i++) {
+        outb(0x43, 0x00);
+        uint16_t prev = (uint16_t)(inb(0x40) | (inb(0x40) << 8));
+        uint32_t acc = 0;
+        while (acc < 1193u) {
+            outb(0x43, 0x00);
+            uint16_t cur = (uint16_t)(inb(0x40) | (inb(0x40) << 8));
+            acc += (uint16_t)(prev - cur);       /* the counter counts down */
+            prev = cur;
+        }
+    }
+}
+
+static void gfx_selftest(void) {
+    vga_write("selftest: cycle 1 - mode set + quadrants\n");
+    gfx_enter_mode13h();
+    /* four quadrants: any scaling/offset shows up immediately, and the
+     * colours prove the palette the device is actually using */
+    gfx_clear(GFX_BLACK);
+    gfx_fill_rect(0, 0, GFX_W / 2, GFX_H / 2, GFX_RED);
+    gfx_fill_rect(GFX_W / 2, 0, GFX_W / 2, GFX_H / 2, GFX_GREEN);
+    gfx_fill_rect(0, GFX_H / 2, GFX_W / 2, GFX_H / 2, GFX_BLUE);
+    gfx_fill_rect(GFX_W / 2, GFX_H / 2, GFX_W / 2, GFX_H / 2, GFX_WHITE);
+    gfx_fill_rect(110, 84, 100, 32, GFX_BLACK);
+    gfx_rect(110, 84, 100, 32, GFX_YELLOW);
+    gfx_text(118, 92, GFX_YELLOW, "320x200x8");
+    st_delay_ms(6000);
+
+    /* cycle 1 exit: the text console must come back intact (the graphics
+     * writes clobbered the plane-2 font, which restore replays) */
+    gfx_restore_text();
+    vga_write("selftest: cycle 1 restored to text\n");
+    st_delay_ms(3000);
+
+    vga_write("selftest: cycle 2 - enter again\n");
+    gfx_enter_mode13h();
+    gfx_clear(GFX_BLACK);
+    for (int i = 0; i < GFX_H; i += 8)
+        gfx_hline(0, i, GFX_W, (uint8_t)((i / 8) % 16));
+    gfx_text(8, 8, GFX_WHITE, "cycle 2: re-enter OK");
+    st_delay_ms(6000);
+
+    gfx_restore_text();
+    vga_write("selftest: cycle 2 restored to text - done\n");
+    for (;;) __asm__ volatile ("pause");
+}
+#endif
+
+/* ---- storage smoke test (build with -DSTORAGE_SELFTEST) -------------
+ * VMware validation runs have no keyboard injection, so the shell cannot be
+ * driven there.  This formats the first disk and reports over COM1 exactly
+ * like the 'format' command does, which is enough to prove that reads and
+ * writes reach the virtual disk. */
+#ifdef STORAGE_SELFTEST
+static void s_dbg(const char *s) {
+    while (*s) { while (!(inb(0x3FD) & 0x20)) ; outb(0x3F8, (uint8_t)*s++); }
+}
+static void s_num(uint32_t v) {
+    char b[12]; int n = 0;
+    if (!v) { s_dbg("0"); return; }
+    while (v) { b[n++] = (char)('0' + v % 10); v /= 10; }
+    while (n) { char c[2]; c[0] = b[--n]; c[1] = 0; s_dbg(c); }
+}
+static void storage_selftest(void) {
+    s_dbg("selftest: format ");
+    s_num(block_total_sectors() / 2048);
+    s_dbg(" MiB on ");
+    s_dbg(block_backend());
+    s_dbg("\n");
+    if (fs_format() != 0) {
+        s_dbg("selftest: format FAILED: ");
+        s_dbg(fat_last_error());
+        s_dbg("\n");
+        return;
+    }
+    s_dbg("selftest: format OK, ");
+    s_num(fat_volume_clusters());
+    s_dbg(" clusters, ");
+    s_num(fat_cluster_size() / 512);
+    s_dbg(" sectors/cluster\n");
+}
+#endif
+
+void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
+    (void)mb_magic;
+    multiboot_info_ptr = mb_info;
+
+    vga_init();
+    serial_init();       /* COM1 115200 8N1 before any diagnostic */
+    mm_init(mb_info);    /* page allocator over the multiboot memory map */
+    kheap_init();        /* kernel heap: reserved 16 MiB arena at 64 MiB */
+    gdt_init();          /* flat GDT + TSS (user segments, kernel stack) */
+    idt_init();          /* catch CPU exceptions instead of triple-faulting */
+    idt_enable_syscall_gate();   /* int 0x80 reachable from ring 3 */
+    kb_init();
+    paging_init();       /* identity-map the kernel, add CR3/CR0.PG */
+    proc_init();         /* PIC + PIT 100 Hz, shell becomes task 0 */
+
+    /* Storage stack: pick AHCI (SATA) or legacy ATA, then parse the
+     * partition table so that /dev/hdaN nodes exist before the shell
+     * probes/mounts the FAT volume.
+     *
+     * Live mode: when no disk answers at all, build a RAM disk and format it
+     * so the normal FAT32 path (and therefore /bin apps, the editor and the
+     * desktop) works from the CD with either no drive or a blank one. */
+    block_init();
+
+    /* USB mass storage becomes more hdN disks (UHCI + Bulk-Only).  It runs
+     * before the partition scan so a stick plugged in at boot shows up in
+     * /dev and can be formatted/installed like any other drive. */
+    usb_init();
+    if (usb_msc_count() > 0) {
+        vga_write("usb: ");
+        vga_putc((char)('0' + (usb_msc_count() > 9 ? 9 : usb_msc_count())));
+        vga_write(" mass-storage drive(s)\n");
+    }
+
+    if (block_disk_count() > 0) {
+        /* The disk tagged as the CatOS resource disk wins over "disk 0":
+         * that is how an install on hd1 becomes the system volume on the
+         * next boot without touching the firmware boot order. */
+        int rsc = vol_find_resource();
+        if (rsc >= 0 && block_select_disk(rsc) == 0) {
+            char nm[16];
+            block_disk_name(rsc, nm, sizeof(nm));
+            vga_write("storage: CatOS resource disk /dev/");
+            vga_write(nm);
+            vga_write(" selected\n");
+        }
+        part_init();
+        /* every disk's table is needed by /dev (hd0p1, hd1p1, ...) */
+        for (int d = 0; d < block_disk_count(); d++) part_scan_disk(d);
+    } else {
+        int made = -1;
+        for (uint32_t mb = 16; mb >= 4; mb /= 2) {
+            if (block_ramdisk_create(mb * 2048u) == 0) { made = 0; break; }
+        }
+        if (made == 0 && fat_mkfs() == 0) {   /* MBR + FAT32 over the RAM disk */
+            part_init();
+        }
+    }
+    vga_write("storage: ");
+    vga_write(hw_storage_summary());
+    vga_write("\n");
+    if (block_is_ramdisk())
+        vga_write("storage: no disk found - live session (changes are lost on reboot)\n");
+
+    /* Minimal SMP: wake the APs (each runs a private idle loop). */
+    {
+        int cpus = smp_init();
+        vga_write("smp: ");
+        vga_putc((char)('0' + (cpus > 9 ? 9 : cpus)));
+        vga_write(" cpu(s)");
+        int on = smp_online();
+        if (on > 0) {
+            vga_write(", ");
+            vga_putc((char)('0' + (on > 9 ? 9 : on)));
+            vga_write(" AP online");
+        } else {
+            vga_write(", uniprocessor");
+        }
+        vga_write("\n");
+    }
+
+    if (net_init() < 0) {
+        vga_write("net: no supported NIC (e1000 / pcnet / ne2000)\n");
+        vga_write("probe: ");
+        vga_write(net_probe_log());
+        vga_write("\n");
+        vga_write("add to QEMU:  -netdev user,id=n0  -device e1000,netdev=n0\n");
+    } else {
+        /* net_init() has already applied the default IPv4 configuration */
+        vga_write("net: ");
+        vga_write(net_adapter_name());
+        vga_write(" up (");
+        for (int i = 0; i < 4; i++) {
+            char t[4]; int d = net_our_ip[i], n = 0;
+            if (d == 0) vga_putc('0');
+            while (d > 0) { t[n++] = (char)('0' + d % 10); d /= 10; }
+            while (n > 0) vga_putc(t[--n]);
+            if (i < 3) vga_putc('.');
+        }
+        vga_write(")\n");
+    }
+
+#ifdef GFX_SELFTEST
+    gfx_selftest();
+#endif
+#ifdef STORAGE_SELFTEST
+    storage_selftest();
+#endif
+    shell_run();
+}

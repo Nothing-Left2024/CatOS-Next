@@ -1,0 +1,113 @@
+#ifndef GFX_H_GUARD
+#define GFX_H_GUARD
+
+#include <stdint.h>
+
+/*
+ * CatOS graphics layer - 320x200, 256-colour indexed raster.
+ *
+ * The kernel boots in text mode; gfx_enter_mode13h() switches to the
+ * graphics mode and gfx_restore_text() puts the 80x25 console back.  The
+ * framebuffer lives at 0xA0000 on a plain VGA, or in the VMware SVGA
+ * device's linear framebuffer when one is present -- either way the
+ * primitives below hide the difference; only gfx_fb() exposes it.
+ *
+ * Colors 0..15 mirror the classic VGA/EGA palette (see enum below).  All
+ * primitives bounds-check their coordinates.
+ */
+
+#define GFX_W 320
+#define GFX_H 200
+
+enum gfx_color {
+    GFX_BLACK = 0,   GFX_BLUE = 1,    GFX_GREEN = 2,    GFX_CYAN = 3,
+    GFX_RED = 4,     GFX_MAGENTA = 5, GFX_BROWN = 6,    GFX_GREY = 7,
+    GFX_DARKGREY = 8, GFX_LBLUE = 9,  GFX_LGREEN = 10,  GFX_LCYAN = 11,
+    GFX_LRED = 12,   GFX_LMAGENTA = 13, GFX_YELLOW = 14, GFX_WHITE = 15
+};
+
+/* mode switch: returns 1 when a framebuffer is live, 0 when every path
+ * failed (the text console is restored before returning 0) */
+int      gfx_enter_mode13h(void);
+void     gfx_restore_text(void);
+int      gfx_active(void);
+
+/* which path is live: 0 = text, 1 = VGA mode 13h, 2 = VMware SVGA */
+int      gfx_mode(void);
+/* 1 for a 320x200 target, 2 when an SVGA 640x400 mode renders the UI at 2x */
+int      gfx_scale(void);
+int      gfx_width(void);            /* physical pixels (GFX_W * gfx_scale()) */
+int      gfx_height(void);
+const char *gfx_mode_name(void);     /* printable description */
+
+/* Change the display scale at runtime: 1 = 320x200, 2 = SVGA 640x400.
+ * Returns 0 on success, -1 when the active GPU cannot change mode (plain
+ * VGA mode 13h) or the requested scale is invalid.  The caller (CDE) must
+ * reallocate its window buffers afterwards since their size is gscale-dependent. */
+int      gfx_set_scale(int scale);
+
+/* framebuffer access: GFX_W * GFX_H bytes, one byte per pixel.  The
+ * pointer is 0xA0000 for a plain VGA and the SVGA linear framebuffer on a
+ * VMware guest, so treat it as opaque and prefer the primitives. */
+uint8_t *gfx_fb(void);
+/* bytes per scanline of the active target (320 on plain VGA, whatever the
+ * SVGA device reports otherwise) -- needed by code that saves/restores
+ * pixels directly instead of through the primitives */
+int      gfx_pitch(void);
+
+/* primitives */
+void gfx_clear(uint8_t color);
+void gfx_pixel(int x, int y, uint8_t color);
+void gfx_hline(int x, int y, int w, uint8_t color);
+void gfx_vline(int x, int y, int h, uint8_t color);
+void gfx_line(int x0, int y0, int x1, int y1, uint8_t color);
+void gfx_rect(int x, int y, int w, int h, uint8_t color);
+void gfx_fill_rect(int x, int y, int w, int h, uint8_t color);
+void gfx_circle(int cx, int cy, int r, uint8_t color);
+void gfx_fill_circle(int cx, int cy, int r, uint8_t color);
+
+/* bitmap text: 8 pixels wide, gfx_text_height() = 12 tall.  The glyphs are
+ * the crisp VGA 8x16 font cropped to rows 2..13 (no resampling), so the UI
+ * is 25% shorter without any loss of legibility. */
+void gfx_text(int x, int y, uint8_t color, const char *s);
+int  gfx_text_width(const char *s);
+int  gfx_text_height(void);
+
+/* Legacy 8x8 text, kept for CE apps that explicitly want tiny labels.
+ * The CDE itself uses gfx_text() (crisp 8x12) -- see above. */
+void gfx_text8(int x, int y, uint8_t color, const char *s);
+int  gfx_text8_width(const char *s);
+int  gfx_text8_height(void);
+
+/* ---- v0.9: double buffering, draw targets, bitmaps ------------------ */
+
+/* Copy the dirty rectangles of the off-screen buffer to video memory.
+ * No-op when the machine could not afford a back buffer (direct mode). */
+void gfx_flush(void);
+void gfx_flush_all(void);            /* always copy everything */
+void gfx_dirty(int x, int y, int w, int h);
+
+/* Redirect the primitives at a caller-owned w x h buffer (CDE window
+ * client areas).  gfx_end_target() returns to the screen. */
+void gfx_set_target(uint8_t *buf, int w, int h);
+void gfx_end_target(void);
+/* Make buf the *base* target: gfx_end_target() returns to it instead of the
+ * screen.  CDE uses this to host a guest program's screen in a window.
+ * gfx_set_base(NULL,0,0) restores the normal behaviour. */
+void gfx_set_base(uint8_t *buf, int w, int h);
+
+/* Copy a physical-pixel bitmap (src_pitch bytes per row) into the current
+ * target at logical (dx,dy); the region is marked dirty. */
+void gfx_blit(const uint8_t *src, int src_pitch, int dx, int dy, int w, int h);
+
+/* Raw 8bpp indexed bitmaps, one byte per pixel, row-major.
+ * gfx_bitmap_masked() treats palette index 0 as transparent. */
+void gfx_bitmap(int x, int y, int w, int h, const uint8_t *pix);
+void gfx_bitmap_masked(int x, int y, int w, int h, const uint8_t *pix);
+
+/* Read a logical rectangle of the current target back into `out`. */
+void gfx_snapshot(int x, int y, int w, int h, uint8_t *out);
+
+
+#endif
+

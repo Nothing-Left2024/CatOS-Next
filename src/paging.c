@@ -1,0 +1,127 @@
+/* paging.c - identity map for the kernel + private windows for processes. */
+
+#include "paging.h"
+#include "mm.h"
+
+#define PD_ENTRIES 1024
+#define KERNEL_MAPPED_MIB 512u
+#define KERNEL_PTS (KERNEL_MAPPED_MIB / 4u)      /* one PT covers 4 MiB */
+
+static uint32_t kernel_pd[PD_ENTRIES] __attribute__((aligned(4096)));
+static uint32_t kernel_pts[KERNEL_PTS][PD_ENTRIES] __attribute__((aligned(4096)));
+static uint32_t current_pd;
+static int      paging_on;
+
+static inline void *phys_ptr(uint32_t p) { return (void *)p; }   /* identity */
+
+static void zero_page(uint32_t *p) {
+    for (uint32_t i = 0; i < PD_ENTRIES; i++) p[i] = 0;
+}
+
+void paging_init(void) {
+    zero_page(kernel_pd);
+    for (uint32_t i = 0; i < KERNEL_PTS; i++) zero_page(kernel_pts[i]);
+
+    uint32_t limit = pfa_max_addr();
+    for (uint32_t i = 0; i < KERNEL_PTS; i++) {
+        uint32_t base = i * 0x400000u;
+        if (base >= limit) break;
+        /* map the pages of this 4 MiB region that physically exist */
+        for (uint32_t j = 0; j < PD_ENTRIES; j++) {
+            uint32_t phys = base + j * MM_PAGE_SIZE;
+            if (phys >= limit) break;
+            kernel_pts[i][j] = phys | PAGE_PRESENT | PAGE_RW;   /* supervisor */
+        }
+        kernel_pd[i] = (uint32_t)&kernel_pts[i][0] | PAGE_PRESENT | PAGE_RW;
+    }
+
+    __asm__ volatile ("mov %0, %%cr3" : : "r"((uint32_t)&kernel_pd[0]) : "memory");
+    current_pd = (uint32_t)&kernel_pd[0];
+
+    uint32_t cr0;
+    __asm__ volatile ("mov %%cr0, %0" : "=r"(cr0));
+    cr0 |= 0x80000000u;          /* PG */
+    cr0 |= 0x00010000u;          /* WP: honour read-only in ring 0 too */
+    __asm__ volatile ("mov %0, %%cr0" : : "r"(cr0) : "memory");
+    paging_on = 1;
+}
+
+int      paging_enabled(void)     { return paging_on; }
+uint32_t paging_kernel_pd(void)   { return (uint32_t)&kernel_pd[0]; }
+uint32_t paging_current_pd(void)  { return current_pd; }
+
+void paging_switch(uint32_t pd_phys) {
+    if (!pd_phys || pd_phys == current_pd) return;
+    current_pd = pd_phys;
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(pd_phys) : "memory");
+}
+
+uint32_t paging_new_pd(uint32_t *pt_out) {
+    uint32_t *pd = (uint32_t *)pfa_alloc0();
+    uint32_t *pt = (uint32_t *)pfa_alloc0();
+    if (!pd || !pt) {
+        if (pd) pfa_free(pd);
+        if (pt) pfa_free(pt);
+        return 0;
+    }
+    /* share every kernel mapping (U/S=0 keeps ring 3 out) */
+    for (uint32_t i = 0; i < PD_ENTRIES; i++) pd[i] = kernel_pd[i];
+    /* private window over USER_BASE */
+    pd[USER_BASE >> 22] = (uint32_t)pt | PAGE_PRESENT | PAGE_RW | PAGE_USER;
+    if (pt_out) *pt_out = (uint32_t)pt;
+    return (uint32_t)pd;
+}
+
+void paging_free_pd(uint32_t pd_phys) {
+    if (!pd_phys || pd_phys == (uint32_t)&kernel_pd[0]) return;
+    uint32_t *pd = (uint32_t *)pd_phys;
+    uint32_t pt = pd[USER_BASE >> 22] & 0xFFFFF000u;
+    /* the PT may have been shared with no one; release it, then the PD */
+    if (pt && pt != (uint32_t)&kernel_pts[USER_BASE >> 22][0]) pfa_free((void *)pt);
+    pfa_free((void *)pd);
+}
+
+int paging_map(uint32_t pd_phys, uint32_t vaddr, uint32_t phys, uint32_t flags) {
+    if (!pd_phys) return -1;
+    if (vaddr < USER_BASE || vaddr >= USER_LIMIT) return -1;
+    if ((vaddr | phys) & (MM_PAGE_SIZE - 1)) return -1;
+    uint32_t *pd = (uint32_t *)pd_phys;
+    uint32_t pde = pd[USER_BASE >> 22];
+    if (!(pde & PAGE_PRESENT)) return -1;
+    uint32_t *pt = (uint32_t *)(pde & 0xFFFFF000u);
+    pt[(vaddr >> 12) & 0x3FF] = (phys & 0xFFFFF000u) | (flags & 0xFFFu) | PAGE_PRESENT;
+    /* the TLB may hold a stale entry for this page in the current space */
+    if (pd_phys == current_pd) {
+        __asm__ volatile ("invlpg (%0)" : : "r"(vaddr) : "memory");
+    }
+    return 0;
+}
+
+int paging_is_user(uint32_t vaddr) {
+    return vaddr >= USER_BASE && vaddr < USER_LIMIT;
+}
+
+/* Identity-map a non-RAM physical range (PCI MMIO).  The boot map stops at
+ * the top of usable RAM, so a device BAR -- the VMware SVGA framebuffer sits
+ * around 0xE0000000 -- has no mapping at all and the first pixel write raises
+ * a page fault that kills the app and leaves the screen black.  We allocate
+ * one page table per 4 MiB chunk on demand and fill it with identity entries,
+ * supervisor-only, then reload CR3 so the current address space picks it up. */
+int paging_map_mmio(uint32_t phys, uint32_t size) {
+    if (!paging_on || !size) return 0;
+    uint32_t first = (phys >> 22);
+    uint32_t last  = ((phys + size - 1u) >> 22);
+    if (last >= PD_ENTRIES) last = PD_ENTRIES - 1;
+    for (uint32_t pde = first; pde <= last; pde++) {
+        if (kernel_pd[pde] & PAGE_PRESENT) continue;
+        uint32_t *pt = (uint32_t *)pfa_alloc0();
+        if (!pt) return -1;
+        for (uint32_t i = 0; i < PD_ENTRIES; i++)
+            pt[i] = ((pde << 22) + i * MM_PAGE_SIZE) | PAGE_PRESENT | PAGE_RW;
+        kernel_pd[pde] = (uint32_t)pt | PAGE_PRESENT | PAGE_RW;
+        if (current_pd && current_pd != (uint32_t)&kernel_pd[0])
+            ((uint32_t *)current_pd)[pde] = kernel_pd[pde];
+    }
+    __asm__ volatile ("mov %%cr3, %%eax\n\tmov %%eax, %%cr3" ::: "eax", "memory");
+    return 0;
+}

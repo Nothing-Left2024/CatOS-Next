@@ -1,0 +1,54 @@
+# CatOS-grub — 只跟踪源码、构建配置、测试脚本、文档与项目记忆。
+# 编译产物、磁盘镜像、测试截图/日志一律不入库。
+
+# ---------- 编译产物 ----------
+*.o
+*.obj
+*.a
+*.so
+*.bin
+*.exe
+*.pe
+*.out
+*.asm
+*.lst
+*.map
+*.ce
+*.dis
+
+# ---------- 构建脚本自动生成的字节表（build.sh 每次重建） ----------
+src/builtin_apps.inc
+src/ksym_tab.inc
+
+# ---------- CE 用户程序编译中间目录（源在 extapp/*.c，产物在 extapp/bin/） ----------
+extapp/build/
+
+# ---------- 磁盘镜像 / 归档（体积大且可再生成） ----------
+*.iso
+*.img
+*.vhd
+*.vhdx
+*.vmdk
+*.vmsd
+*.vmxf
+*.7z
+*.zip
+
+# ---------- 测试输出 / 截图 / 日志 ----------
+*.png
+*.jpg
+*.ppm
+*.dump
+*.log
+*.pcap
+build_log.txt
+
+# ---------- build/：全忽略，只留脚本与适配片段 ----------
+build/*
+!build/*.py
+!build/*.sh
+!build/*.part
+
+# ---------- 系统杂项 ----------
+Thumbs.db
+desktop.ini

@@ -1,0 +1,115 @@
+/* syscall.c - int 0x80 dispatcher for the CE API table.
+ *
+ * Why a trampoline table instead of pointing the API slot straight at the
+ * kernel functions: in ring 3 the kernel's addresses are supervisor-only,
+ * so a direct call would fault.  Each entry of the stub page is
+ *
+ *     b8 <index>  cd 80  c3        mov eax,index; int 0x80; ret
+ *
+ * which costs one interrupt per call but needs no changes to .ce files
+ * (the ABI is still "call through the pointer in the API slot").
+ *
+ * Argument addressing: the trampoline was reached by `call`, so the user
+ * stack holds [return address][arg1]...[arg6].  From ring 3 the CPU also
+ * pushed SS:ESP, available as f->useresp.  When a callback invoked by the
+ * kernel (e.g. the `ls` callback) calls back in from ring 0, the same
+ * layout sits right after the interrupt frame's EIP/CS/EFLAGS.
+ */
+
+#include "syscall.h"
+#include "ce.h"
+#include "proc.h"
+#include "paging.h"
+#include "mm.h"
+#include "vga.h"
+#include "fs.h"
+#include "io.h"
+
+extern uint32_t sys_call6(void *fn, uint32_t *args);
+extern uint32_t sys_call8(void *fn, uint32_t *args);
+
+/* per-process user heap: bump allocator inside the private window */
+static uint32_t user_alloc(uint32_t size) {
+    extern void *proc_user_alloc(uint32_t);
+    return (uint32_t)proc_user_alloc(size);
+}
+
+static int copy_user_string(char *dst, const char *src, int max) {
+    int i = 0;
+    if (!src) { dst[0] = 0; return 0; }
+    while (src[i] && i < max - 1) { dst[i] = src[i]; i++; }
+    dst[i] = 0;
+    return i;
+}
+
+/* exec() from ring 3: spawn a child process on the same .ce and wait for
+ * it.  Loading over the caller's image (what ring-0 exec does) is not an
+ * option once every process owns its address space. */
+static int sys_exec(const char *path, int argc, char **argv) {
+    char pbuf[160];
+    char abuf[1024];
+    char *av[32];
+    if (!path) return -1;
+    copy_user_string(pbuf, path, sizeof(pbuf));
+    int an = argc;
+    if (an < 0) an = 0;
+    if (an > 31) an = 31;
+    int used = 0;
+    for (int i = 0; i < an; i++) {
+        const char *s = (argv && argv[i]) ? argv[i] : "";
+        int n = 0;
+        while (s[n] && used + n + 1 < (int)sizeof(abuf)) { abuf[used + n] = s[n]; n++; }
+        abuf[used + n] = 0;
+        av[i] = &abuf[used];
+        used += n + 1;
+    }
+    av[an] = 0;
+    int pid = proc_spawn(pbuf, an, av);
+    if (pid < 0) return -1;
+    return proc_wait(pid);
+}
+
+frame_t *syscall_dispatch(frame_t *f) {
+    uint32_t nr = f->eax;
+    int count = ce_api_count();
+    if ((int)nr >= count) { f->eax = (uint32_t)-1; return f; }
+
+    /* locate the six cdecl arguments */
+    uint32_t *base;
+    if ((f->cs & 3) == 3) {
+        base = (uint32_t *)f->useresp;                 /* [0]=ret, [1]=arg1 */
+    } else {
+        base = (uint32_t *)((uint8_t *)&f->eip + 12);  /* ring-0 callback */
+    }
+    uint32_t args[8];
+    for (int i = 0; i < 8; i++) args[i] = base[1 + i];
+
+    int idx_exit = CE_API_INDEX(exit);
+    int idx_exec = CE_API_INDEX(exec);
+    int idx_alloc = CE_API_INDEX(alloc);
+    int idx_free = CE_API_INDEX(free);
+
+    if ((int)nr == idx_exit) {
+        return proc_exit_current(f, (int)args[0]);
+    }
+    if ((int)nr == idx_exec) {
+        f->eax = (uint32_t)sys_exec((const char *)args[0], (int)args[1],
+                                    (char **)args[2]);
+        return f;
+    }
+    if ((int)nr == idx_alloc) {
+        f->eax = user_alloc(args[0]);
+        return f;
+    }
+    if ((int)nr == idx_free) {
+        /* bump allocator: memory is returned when the process exits */
+        f->eax = 0;
+        return f;
+    }
+
+    void *fn = ce_api_fn((int)nr);
+    if (!fn) { f->eax = (uint32_t)-1; return f; }
+
+    f->eax = sys_call8(fn, args);
+    return f;
+}

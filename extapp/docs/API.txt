@@ -1,0 +1,538 @@
+
+================================================================
+API 2.6 - overlapping windows + bitmaps
+================================================================
+
+The window manager (v0.9) adds real top-level windows to the CDE: each one
+has a title bar (drag to move), an [x] close button and a client area kept
+in its own off-screen buffer.  The desktop is recomposited on every
+cde_poll_event, so dragging never tears and closing a window reveals the
+one underneath intact.
+
+  int w = api->cde_win_create(x, y, cw, ch, "Title", tag);
+      Client area cw x ch (the frame is added on top: 15 px title bar and
+      a 1 px border).  Caps: cw <= 240, ch <= 140, at most CDE_MAX_WINS = 3
+      windows.  Returns the window id (>=0) or -1 (no slot / out of memory).
+      The new window starts focused and on top.
+
+  api->cde_win_close(w);
+      Frees the client buffer and removes the window at the next poll.
+
+  api->cde_win_move(w, x, y);      api->cde_win_focus(w);
+      Programmatic move / raise.  Dragging does the same internally.
+
+  api->cde_win_begin(w);   ...draw...   api->cde_win_end();
+      Redirects the gfx primitives at the window's client buffer: (0,0) is
+      the CLIENT top-left, gfx_text/fill_rect/pixel/bitmap all clip to it.
+      cde_poll_event() resets the target to the screen, so begin() before
+      every drawing pass.
+
+  api->gfx_bitmap(x, y, w, h, pix);
+      Raw 8bpp indexed bitmap, one byte per pixel, row-major, drawn into
+      the CURRENT target (screen or window client).
+
+  api->gfx_flush();
+      v0.9 double buffering: primitives draw off-screen; this copies the
+      changed rectangles to video memory.  cde_poll_event() flushes for
+      you, so GUI apps normally never call it -- programs that draw with
+      the raw gfx API only (no CDE) must call it once per frame.
+
+Events (new types, appended so old .ce files keep working):
+
+  CDE_EVT_WIN_CLOSE  ev.widget = window id  -- the [x] button was pressed.
+                     The app decides whether to cde_win_close().
+  CDE_EVT_WIN_MOVED  ev.widget = window id  -- a drag finished.
+
+A minimal two-window app:
+
+    int wa = api->cde_win_create(10, 10, 120, 80, "One", 1);
+    int wb = api->cde_win_create(60, 40, 120, 80, "Two", 2);
+    api->cde_win_begin(wa);
+    api->gfx_text(4, 4, 0, "hello from one");
+    api->cde_win_end();
+    cde_event_t ev;
+    for (;;) {
+        while (api->cde_poll_event(&ev)) {
+            if (ev.type == CDE_EVT_QUIT) return 0;
+            if (ev.type == CDE_EVT_WIN_CLOSE && ev.widget == wb)
+                api->cde_win_close(wb);
+        }
+    }
+
+Ring-3 rules are unchanged: the compositor runs in the kernel, the app
+only ever draws into its own client buffers.
+                             run another .ce program with arguments and
+                               wait for it.  Returns the child's exit code
+                               (its ce_main() return value, or the value
+                               passed to child's exit()); -1 = file not
+                               found / load error.
+                                 char *a[] = {"/bin/add.ce", "30", "12", 0};
+                                 int r = api->exec("/bin/add.ce", 3, a);
+                                 api->print_int(r);      /* prints 42 */
+                               Each nesting level gets its own stack.  The
+                               caller's image+bss, heap, argv snapshot and
+                               kernel context are saved and restored around
+                               the child, so deep chains are isolated: a
+                               child cannot corrupt the caller's memory or
+                               leave heap blocks behind, and the caller's
+                               argv still reads correctly after exec().  Up
+                               to 31 arguments per call (2048 bytes total).
+                               See nestdemo.ce for a two-level example:
+                               nestdemo -> middle -> add.
+
+--- misc ------------------------------------------------------------
+void exit(int code);           return to the shell immediately (the code
+                               becomes the program's exit code, readable
+                               by the caller via exec() or shown by run)
+
+--- networking (AMD PCnet-PCI, QEMU user-net) ----------------------
+int net_init(void);            init the NIC (idempotent, called at boot)
+int net_up(void);              1 when the NIC is running
+int http_get(const char *url, char *buf, int max);
+                               one-shot HTTP GET.  Returns bytes copied
+                               into buf (>=0) or an error code:
+                                 -1 NIC down    -2 hostname unsupported
+                                 -3 connect     -4 HTTP status not 2xx
+                                 -5 response    -6 send failed
+                               URL form: http://host[:port]/path  where
+                               host may be an IP or a DNS name.
+int net_dns(const char *host, char *ip_out);
+                               resolve a host name to a dotted IPv4
+                               string (via the QEMU user-net DNS,
+                               10.0.2.3).  Returns 0 = ok, -1 = failed.
+                               IP literals ("10.0.2.2") pass through.
+int net_udp_send(const char *ip, int port, const char *data, int len);
+                               send one UDP datagram to ip:port.
+                               Returns 0 = ok, -1 = failed.
+int net_udp_recv(char *src_ip, int *src_port, char *buf, int max);
+                               wait (bounded) for one UDP datagram;
+                               copies payload into buf, fills src_ip /
+                               *src_port.  Returns bytes received,
+                               -1 = timed out / no datagram.
+int net_ping(const char *ip);  send one ICMP echo and wait for the
+                               reply.  Returns 0 = reply, -1 = no reply.
+int net_ip(char *out);         copies this machine's IPv4 address as a
+                               dotted string into out (e.g. 10.0.2.15).
+
+  Example (see extapp/netinfo.c for a complete program):
+
+      api->net_init();
+      if (!api->net_up()) { ...network adapter not ready... }
+      char ip[24];
+      api->net_ip(ip);                     /* "10.0.2.15" */
+      api->write(ip);
+      if (api->net_dns("example.com", ip) == 0) api->write(ip);
+      if (api->net_ping("10.0.2.2") == 0)  api->write("alive\n");
+      char buf[1024];
+      int n = api->http_get("http://10.0.2.2:8080/API.txt", buf, sizeof(buf));
+      if (n >= 0) { api->write(buf); }     /* n = number of bytes received */
+
+  (Network layout: QEMU user-net guest 10.0.2.15 / host 10.0.2.2 /
+   DNS 10.0.2.3; VMware NAT guest 192.168.64.10 / gateway 192.168.64.1 /
+   DNS 192.168.64.2 (vmnat's DNS proxy on the NAT gateway address).
+   The driver auto-detects the NIC layout and rewrites the IP/gateway/DNS
+   accordingly.  To fetch from the host run
+   `python -m http.server 8080` there: QEMU guests use
+   http://10.0.2.2:8080/..., VMware guests http://192.168.64.1:8080/...
+   (the host firewall must allow the VMnet8 inbound connection once).)
+
+--- beginner-friendly helpers (v2.0+, all NULL-safe / bounds-checked) -
+void print_int(int v);         print a decimal integer (handles negatives)
+void print_hex(uint32_t v);    print "0x" + 8 lowercase hex digits
+void set_fg(int color);        set foreground color 0..15
+void delay(uint32_t ms);       busy-wait (CPU loop; good for animations)
+int  atoi(const char *s);      decimal string -> int (0 if bad input)
+int  strlen(const char *s);    string length
+int  strcmp(const char *a, const char *b);
+                               -1 / 0 / +1 style comparison
+void strcpy(char *d, const char *s);
+                               copy string into d
+int  getch(void);              blocking single key (ASCII or KB_* code)
+int  file_exists(const char *path);
+                               1 = exists (file or directory)
+int  fsize(const char *path);  file size in bytes, -1 if absent
+
+--- CDE desktop environment (v2.4, GUI apps) -------------------------
+CatOS Desktop Environment.  A GUI CE program must NOT touch the VGA
+framebuffer or the PS/2 mouse controller itself.  It describes its
+buttons and list boxes to the kernel CDE core and consumes the events
+the core pushes back; the core owns the desktop chrome, the mouse
+cursor, hit-testing, selection and repainting.  Include the ready-made
+client header `cde.h` (it wraps every call below) instead of reaching
+into the API table by hand.
+
+Screen: VGA mode 13h, 320 x 200 indexed color, coordinates are pixels
+with (0,0) at the top-left.  Color indices 0..15:
+
+    0 BLACK   1 BLUE    2 GREEN   3 CYAN     4 RED     5 MAGENTA
+    6 BROWN   7 GREY    8 DARKGREY 9 LBLUE  10 LGREEN 11 LCYAN
+    12 LRED  13 LMAGENTA 14 YELLOW 15 WHITE
+
+Desktop lifecycle:
+int  cde_enter(const char *title);
+                               switch into mode 13h and build the CDE
+                               desktop (title bar + taskbar); 0 = ok.
+                               Call this once before any widget/gfx
+                               call.
+void cde_exit(void);           leave the desktop, restore the 80x25
+                               text console and return to the shell.
+
+Widgets (the core draws and hit-tests these; the app only reacts):
+int  cde_button(int x, int y, int w, int h, const char *label, int tag);
+                               create a push button; returns a widget
+                               id, -1 when the widget table is full
+                               (max 24 widgets).  `tag` is echoed back
+                               on click so the app can identify it.
+int  cde_list(int x, int y, int w, int h, int tag);
+                               create a list box; returns a widget id.
+void cde_list_items(int id, const char **items, int n);
+                               fill a list box with n NUL-terminated
+                               strings (max 16 rows); row 0 becomes the
+                               current selection.  Call again after
+                               adding/removing rows to refresh it.
+
+Event pump:
+int  cde_poll_event(cde_event_t *ev);
+                               copy the next event into ev; returns 1
+                               when an event was available, 0 when the
+                               queue was empty.  When it returns 0 the
+                               loop MUST keep pumping (do not exit on
+                               the first empty read):
+                                   for (;;) {
+                                       if (!cde_poll_event(&ev)) continue;
+                                       if (ev.type == CDE_EVT_QUIT) break;
+                                       ...
+                                   }
+void cde_redraw(void);         force a full repaint of desktop,
+                               widgets and cursor (normally the core
+                               repaints every frame itself).
+
+cde_event_t layout (all fields filled by the core):
+    int type;      one of CDE_EVT_* below
+    int widget;    widget id that produced the event, -1 if none
+    int tag;       tag supplied when that widget was created
+    int x, y;      mouse position in screen pixels
+    int buttons;   held button mask: CDE_BTN_LEFT 1 / RIGHT 2 / MIDDLE 4
+    int key;       ASCII / special code for CDE_EVT_KEY
+    int index;     selected row for CDE_EVT_LIST_SELECT
+
+Event types:
+    CDE_EVT_NONE        0   no event
+    CDE_EVT_MOUSE_MOVE  1   pointer moved (x/y/buttons)
+    CDE_EVT_MOUSE_DOWN  2   button pressed
+    CDE_EVT_MOUSE_UP    3   button released
+    CDE_EVT_CLICK       4   press+release over a button
+    CDE_EVT_KEY         5   keyboard key (ev.key)
+    CDE_EVT_LIST_SELECT 6   a list row was clicked (ev.index)
+    CDE_EVT_QUIT        7   Esc / close requested: leave the desktop
+
+Raw graphics primitives (draw into the app's working area; all calls
+bounds-check their coordinates and use a color index 0..15):
+void gfx_clear(int color);                       fill the whole screen
+void gfx_pixel(int x, int y, int color);         one pixel
+void gfx_line(int x0, int y0, int x1, int y1, int color);
+                                                 straight line
+void gfx_rect(int x, int y, int w, int h, int color);
+                                                 rectangle outline
+void gfx_fill_rect(int x, int y, int w, int h, int color);
+                                                 filled rectangle
+void gfx_circle(int cx, int cy, int r, int color);
+                                                 circle outline
+void gfx_fill_circle(int cx, int cy, int r, int color);
+                                                 filled circle
+void gfx_text(int x, int y, int color, const char *s);
+                                                 8x8 bitmap text,
+                                                 8 px advance per glyph
+
+Raw mouse state (the core already routes clicks through events; these
+read the current pointer position/buttons directly):
+int mouse_x(void);             pointer x in [0,319]
+int mouse_y(void);             pointer y in [0,199]
+int mouse_buttons(void);       held button mask (LEFT 1 / RIGHT 2 / MIDDLE 4)
+
+Minimal GUI program (full examples: extapp/cde_demo.c, extapp/gfxdemo.c):
+
+    #include "cde.h"
+    catos_api_t *__ce_api __attribute__((section(".ce_api"))) =
+        (catos_api_t *)0;
+
+    __attribute__((section(".text.ce_entry")))
+    int ce_main(int argc, char **argv) {
+        (void)argc; (void)argv;
+        cde_enter("My App");
+        int quit = cde_button(20, 150, 120, 28, "Quit", 1);
+        cde_event_t ev;
+        for (;;) {
+            if (!cde_poll_event(&ev)) continue;
+            if (ev.type == CDE_EVT_QUIT) break;
+            if (ev.type == CDE_EVT_CLICK && ev.widget == quit) break;
+        }
+        cde_exit();
+        return 0;
+    }
+
+Shell command: `desktop` launches the built-in widget demo
+(/bin/cde_demo.ce); `run /bin/gfxdemo.ce` opens the primitive demo.
+Esc always exits the desktop and returns to the text shell.
+
+Error codes (filesystem calls):
+    0  ok
+   -1  path / file not found
+   -2  expected a directory
+   -3  bad name
+   -4  disk / entry pool full
+   -5  already exists
+
+Limits:
+   image size   <= 256 KiB (bss up to 512 KiB extra)
+   file writes  no fixed size cap: save() writes files of any size to the
+                  FAT32 volume (the cluster chain grows as needed).  Only
+                  the shell nano editor's RAM view holds up to 128 KiB at a
+                  time; CE programs and the in-guest compiler are unaffected.
+   heap         512 KiB static pool; all blocks an exec() child allocates
+                  are recycled when the child returns (caller blocks survive)
+   stack        128 KiB for the main program; 64 KiB per nested exec()
+                  child (one stack allocated on the heap per level)
+
+Built-in apps:
+   After `format` (and at every boot as a fallback) the kernel installs
+   the CE apps embedded in the ISO image onto the FAT32 volume:
+     /bin/hello.ce   first program: strings, time, alloc/free
+     /bin/calc.ce    calculator: run /bin/calc.ce, or one-shot with
+                     arguments: run /bin/calc.ce 10 + 5  (print 15)
+     /bin/sysinfo.ce system information + directory browser
+     /bin/demo.ce    API demo: print_int/hex, strings, atoi, colors,
+                     getch, delay
+     /bin/curl.ce    tiny HTTP client; URL as argument:
+                     run /bin/curl.ce http://10.0.2.2:8080/API.txt
+                     (with no argument it asks for an URL)
+     /bin/netinfo.ce one-shot network report: own IP, DNS lookup,
+                     ping, UDP echo (see the networking section above)
+     /bin/add.ce     helper: run /bin/add.ce 30 12 -> exits with 42
+                     (used by execdemo to demo return values)
+     /bin/execdemo.ce  demo of exec(): calls add.ce twice, then
+                     calc.ce, then a missing file, printing each child's
+                     exit code; itself exits with 7
+     /bin/middle.ce  nested-exec middle layer: calls add.ce with its own
+                     arguments and returns add's code + 100
+     /bin/nestdemo.ce  two-level nested exec demo: nestdemo -> middle -> add;
+                     also checks caller argv survival and heap isolation
+     /bin/bigwrite.ce  writes an 8 KiB file and reads its size back, proving
+                     file writes are no longer capped at 512 bytes
+     /bin/stacktest.ce  large local array plus deep recursion; proves the
+                     per-program stack is no longer capped at 8 KiB
+     /bin/cde_demo.ce  CDE widget demo: three buttons + a list box, click
+                     handling and selection events (type `desktop`)
+     /bin/gfxdemo.ce  graphics primitive demo: lines, outline/filled
+                     rectangles, outline/filled circles, pixel row, text
+                     and a live mouse position readout
+   Source code for all of them lives in extapp/ (host side).
+
+--- API 2.4 additions ------------------------------------------------
+The table is append-only: a .ce built against an older header still finds
+every call it knows at the same offset, and new programs get the extra
+calls at the end.
+
+int  mouse_dx(void);           horizontal movement since the last pump
+int  mouse_dy(void);           vertical movement, positive = down
+int  mouse_left_clicked(void); 1 exactly once per left press (edge,
+                               consumed by the call)
+int  gfx_text_width(const char *s);
+                               pixel width of s in the active font
+int  gfx_text_height(void);    8, or 16 with the VGA text font
+void gfx_hline(int x,int y,int w,int c);
+void gfx_vline(int x,int y,int h,int c);
+int  cde_label(int x,int y,const char *text,int color);
+                               static text widget; not clickable, does not
+                               steal hover from the widgets below it
+int  cde_checkbox(int x,int y,int w,int h,
+                  const char *label,int checked,int tag);
+                               checkbox.  Its CDE_EVT_CLICK event carries
+                               the new state in ev.index (0/1), so no
+                               second query is needed.
+int  cde_checked(int id);      read a checkbox's current state
+void cde_progress(int x,int y,int w,int h,int pct);
+                               progress bar, pct clamped to 0..100
+int  append(const char *path,const char *data,int size);
+                               append bytes to a file (created when
+                               absent); 0 = ok
+int  random(int max);          pseudo-random 0..max-1 (seeded from the RTC)
+void reboot(void);             reset the machine
+
+Example: a settings panel with a checkbox and a progress bar
+
+    int c1 = cde_checkbox(20, 40, 200, 20, "Sound enabled", 1, 10);
+    cde_progress(20, 70, 200, 12, 40);
+    ...
+    if (ev.type == CDE_EVT_CLICK && ev.widget == c1)
+        sound_on = ev.index;              /* new state */
+
+Program lookup (shell):
+   Every command is resolved in this order:
+     1. shell builtin (dir, cd, mkdir, touch, cat, cp, mv, rm, df,
+        edit, format, run, curl, ping, dns, udp, netdiag, nettest,
+        ifconfig, help, clear, echo, about, uname, date, mem, reboot,
+        hang, color, desktop)
+     2. a .ce program in the current directory
+     3. a .ce program in /bin (the PATH directory)
+     4. otherwise: "catos: unknown command: <cmd>"
+   So from anywhere you can just type `calc`, `hello` or `netinfo`.
+
+Examples:
+   sh build_ce.sh calc.c      (see extapp/build_ce.sh)
+   run /bin/calc.ce           (from the CatOS shell)
+   run /bin/calc.ce 7 * 6     (print 42)
+   run /bin/curl.ce http://10.0.2.2:8080/API.txt
+
+================================================================
+API 2.5 - TCP sockets and monotonic time
+================================================================
+
+These entries were appended to the end of catos_api_t, so older .ce files
+keep working unchanged (the table only grew).
+
+  int fd = api->sock_open();
+      Allocate one of four connection slots. Returns 0..3 or -1.
+
+  int rc = api->sock_connect(fd, host, port);
+      Resolve `host` (dotted quad or DNS name), ARP the peer and run the
+      SYN handshake. 0 = established, -1 = failure or 5 s timeout.
+      Connect is blocking; the PIT keeps other tasks running meanwhile.
+
+  int n = api->sock_send(fd, buf, len);
+      Send up to 1460 bytes. The call waits (briefly) until the previous
+      segment is acknowledged; unacknowledged data is retransmitted by the
+      kernel with exponential backoff. Returns len or -1.
+
+  int n = api->sock_recv(fd, buf, max);
+      Drain the receive buffer. >0 = bytes copied, 0 = nothing yet (call
+      again), -1 = the peer closed the connection.
+
+  int rc = api->sock_close(fd);
+      Send FIN and release the slot.
+
+  uint32_t t = api->ticks();
+      Milliseconds / 10 since boot (PIT at 100 Hz). Use it for timeouts:
+
+          uint32_t t0 = api->ticks();
+          while (api->ticks() - t0 < 300) {     /* 3 seconds */
+              int n = api->sock_recv(fd, buf, sizeof(buf));
+              if (n > 0) { ... }
+              if (n < 0) break;
+          }
+
+A complete HTTP client:
+
+    int fd = api->sock_open();
+    if (fd < 0) return 1;
+    if (api->sock_connect(fd, "10.0.2.2", 8000) != 0) { api->sock_close(fd); return 1; }
+    const char *req = "GET / HTTP/1.0\r\nHost: test\r\n\r\n";
+    api->sock_send(fd, req, api->strlen(req));
+    char buf[512];
+    int n;
+    while ((n = api->sock_recv(fd, buf, sizeof(buf) - 1)) >= 0) {
+        if (n == 0) continue;
+        buf[n] = 0;
+        api->write(buf);
+    }
+    api->sock_close(fd);
+
+Ring-3 rules (v0.7):
+  * port I/O (in/out) raises #GP and kills the process -- use api->ticks()
+    instead of reading the PIT directly;
+  * writing outside your own 4 MiB window (image, heap, stack) raises #PF
+    and kills only that process, the shell survives;
+  * api->alloc() comes from a per-process bump allocator that is released
+    when the process exits, so api->free() is a no-op.
+
+
+=====================================================================
+API 2.8 - desktop shell (CDE 0.11, Win95-style desktop)
+=====================================================================
+
+The CDE core now owns the wallpaper, desktop icons, the Start button/menu
+and clickable taskbar buttons.  A GUI app only registers objects and
+handles events; extapp/desktop.c is the full sample shell.
+
+  void cde_desktop_color(int color);        wallpaper palette index
+  int  cde_desk_icon(int x, int y, int kind, const char *label, int tag);
+       kind: CDE_ICON_COMPUTER / FOLDER / TERMINAL / EDITOR / APP
+       single click -> CDE_EVT_CLICK (widget = icon id, tag = your tag)
+       double click -> CDE_EVT_ICON_OPEN
+  int  cde_start_button(const char *label);    labels the taskbar button
+  void cde_start_clear(void);
+  int  cde_start_item(const char *label, int tag, int flags);
+       flags: CDE_MENU_SEP / CDE_MENU_DISABLED / CDE_MENU_CHECKED
+       choosing an item -> CDE_EVT_MENU with your tag; the popup supports
+       Up/Down, Enter, Esc.  Clicking the button -> CDE_EVT_START.
+  int  cde_focused_win(void);                 window with keyboard focus
+  void cde_focus_widget(int id);              give a control the focus
+  void cde_list_select(int id, int idx);      select + scroll into view
+  void cde_list_scroll(int id, int top);      scroll without selecting
+
+New events: CDE_EVT_ICON_OPEN(15), CDE_EVT_TASKBAR(16), CDE_EVT_START(17).
+Taskbar buttons are now clickable: clicking the active window's button
+minimises it, clicking any other restores it (CDE_EVT_TASKBAR carries the
+window id in ev.widget and the minimised flag in ev.index).  Up to
+CDE_MAX_WINS = 4 windows may be open.
+
+Keyboard focus is per window: a control in a background window no longer
+swallows keys meant for the focused window.
+
+
+=====================================================================
+API 2.9 - filesystem operations for the desktop terminal
+=====================================================================
+
+  int  fs_rm(const char *path, int recursive);   fs_remove(), 0 = ok
+  int  fs_cp(const char *src, const char *dst);  fs_copy(),   0 = ok
+  void fs_statfs(uint32_t *total_kb, uint32_t *free_kb);
+  void fs_pwd(char *out, int max);               absolute cwd string
+
+These are ordinary fs_* wrappers; /dev paths are handled transparently by
+devfs before the FAT32 layer is touched:
+
+  ls /dev                null zero random full console tty0
+                         version hostname uptime meminfo
+  cat /dev/version       kernel build information
+  cat /dev/meminfo       MemTotal / MemUsed / MemFree / KHeap
+  cat /dev/uptime        PIT ticks and seconds
+  echo x > /dev/null     succeeds, data discarded
+  echo x > /dev/full     always fails
+  echo x > /dev/console  echoed to the console and COM1
+  cat /dev/null          empty (0 bytes), NOT an error
+
+/dev itself is a real FAT32 directory, so `cd /dev`, `ls /` and the file
+manager all work; only its children are virtual.  Creating/removing/copying
+inside /dev is rejected.  The default login directory is /home/user.
+
+
+=====================================================================
+API 2.10 - full shell inside the GUI terminal
+=====================================================================
+
+  int sys_shell(const char *cwd, const char *line, char *out, int max);
+
+Runs ONE command line through the very same shell_exec_line() the text
+console uses.  cwd is chdir'd first (the GUI terminal keeps its own cwd);
+console output is captured into out (NUL-terminated) and the return value
+is its length.  The pager is disabled during capture, so no command can
+block waiting for a keypress.  Interactive / video-mode-switching commands
+(edit, desktop, gfxtest, format, hang, fault, memtest, pagesweep, spawn)
+are refused in this nested mode and simply print a hint.
+
+Any command the GUI does not implement itself is forwarded here, so
+ps / mem / mount / ping / curl / color / ifconfig / nettest / bare program
+names all behave exactly as at the text console.  `run FILE.ce [args]`
+starts the child in a SEPARATE ring-3 address space (ce_run_nested ->
+proc_spawn + proc_wait) and prints [exit code: N].
+
+  int ce_run_nested(const char *path, int argc, char **argv);
+      kernel-only helper; never use ce_exec_nested() from a GUI app:
+      CE_LOAD_BASE is the caller's own USER_BASE window, and the nested
+      loader would overwrite the caller's code.
+
+The desktop terminal also offers: reboot (8042 reset), shutdown (leave
+CDE), edit FILE (open the GUI Editor), cls, help, cmd aliases (type/more/
+md/rd/ren/move/del/copy/dir), Up/Down command history and ^A/^U to clear
+the input line.  Output is word-wrapped to the list width.

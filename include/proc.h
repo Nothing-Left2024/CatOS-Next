@@ -1,0 +1,67 @@
+#ifndef PROC_H
+#define PROC_H
+
+#include <stdint.h>
+#include "idt.h"
+
+/* CatOS tasks.
+ *
+ * Slot 0 is the kernel shell: it runs on the boot stack in ring 0 and is
+ * scheduled like any other task, so typing a command while a user program
+ * spins in the background keeps the shell responsive.
+ *
+ * Slots 1..PROC_MAX-1 are ring-3 processes: each has its own page
+ * directory, its own 8 KiB kernel stack (TSS.esp0) and a CE image mapped
+ * into its private 4 MiB window.  A page fault inside user code kills only
+ * that process; the shell survives and reports the exit status.
+ */
+
+#define PROC_MAX        8
+#define PROC_KSTACK     8192u
+#define PROC_SLICE      3            /* PIT ticks per time slice (30 ms) */
+
+#define PROC_FREE       0
+#define PROC_READY      1
+#define PROC_RUNNING    2
+#define PROC_ZOMBIE     3
+
+/* Tagged exit status for a process killed by a fault/signal: the high 24
+ * bits are this tag, the low byte is the signal number.  Exit codes are
+ * otherwise passed through untouched (a program may legitimately return
+ * 200, 350, ...), so the shell must not use a `>= 128` heuristic. */
+#define PROC_EXIT_KILLED 0x4B4C0000u
+
+void     proc_init(void);
+int      proc_ready(void);
+int      proc_count(void);
+int      proc_current_pid(void);
+uint32_t proc_ticks(void);
+
+/* Load a .ce into a fresh address space and make it runnable.
+ * Returns the pid (>0) or a negative error code. */
+int      proc_spawn(const char *path, int argc, char **argv);
+
+/* Wait for `pid` to exit, reap it and return its exit code. */
+int      proc_wait(int pid);
+
+/* Non-blocking probe used by the job layer (a windowed terminal must never
+ * sit inside proc_wait(): that freezes the desktop it belongs to).
+ *   0 = still running, 1 = zombied (its code is written to *code if given),
+ *  -1 = no such pid.  Nothing is reaped here. */
+int      proc_peek(int pid, int *code);
+
+/* Release a pid that proc_peek() reported as zombied. */
+void     proc_reap_pid(int pid);
+
+/* Terminate a process (0 = the running ring-3 process). */
+int      proc_kill(int pid);
+
+/* Print the process table. */
+void     proc_list(void);
+
+/* ---- called from the interrupt/syscall front end ------------------ */
+frame_t *proc_tick(frame_t *f);                       /* PIT */
+frame_t *proc_exit_current(frame_t *f, int code);     /* exit() syscall */
+frame_t *proc_kill_current(frame_t *f, const char *why, uint32_t detail);
+
+#endif

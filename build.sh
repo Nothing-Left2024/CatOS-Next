@@ -1,0 +1,182 @@
+#!/bin/sh
+# build.sh - build CatOS on Windows MinGW (no make required)
+#
+#   sh build.sh          -> build/kernel.bin + catos.iso
+#   sh build.sh kernel   -> build/kernel.bin only
+#   sh build.sh iso      -> kernel.bin + catos.iso
+#
+# ISO: if grub-mkrescue + xorriso are available they are used (standard
+# GRUB ISO); otherwise a built-in Python generator makes a minimal
+# ISO9660 image with the El Torito no-emulation boot sector from
+# boot/bootsec.s (no external tools needed).
+#
+# Run the result with:
+#   qemu-system-i386 -kernel build/kernel.bin -m 256
+#   qemu-system-i386 -cdrom catos.iso -m 256
+set -e
+
+# Windows gcc needs a writable TMP/TEMP for its intermediate files.  Some
+# parent shells start us with TMP/TEMP/TMPDIR empty, which makes mingw gcc
+# fall back to C:\Windows and die with
+#   "Cannot create temporary file in C:\Windows\: Permission denied".
+# Keep the temp files inside the project so the build never depends on the
+# caller's environment.
+BUILD_TMP="$( (pwd -W 2>/dev/null || pwd) )/build/tmp"
+mkdir -p "$BUILD_TMP"
+TMPDIR="$BUILD_TMP"; TMP="$BUILD_TMP"; TEMP="$BUILD_TMP"
+export TMPDIR TMP TEMP
+
+# Resolve the host i386 PE toolchain the same way the CE-app builds do.
+# Hardcoding `gcc/ld/objcopy` off PATH was fragile: a shell whose PATH does
+# not include the MinGW bin dir, or whose first `gcc` is a broken -m32 build
+# (the F: MSYS2 gcc 16.2.0 cc1 crash documented in GCC_CRASH_FIX_NOTES.md),
+# made the whole build fail with a bare "gcc: command not found" or a silent
+# empty .o.  resolve_toolchain() smoke-tests -m32, honours TOOLCHAIN_BIN,
+# and caches the winner, so build.sh works regardless of the caller's PATH.
+CEBASE="$( (pwd -W 2>/dev/null || pwd) )"
+. "$CEBASE/extapp/toolchain.sh"
+TC_BIN="$(resolve_toolchain || true)"
+if [ -n "$TC_BIN" ]; then
+    CC="$TC_BIN/gcc"
+    LD="$TC_BIN/ld"
+    OBJCOPY="$TC_BIN/objcopy"
+    # Helper scripts (gen_ksym.py -> nm, and any objdump/nm use) still call
+    # the tools by bare name.  Put the resolved bin dir first on PATH so a
+    # stripped caller PATH cannot leave those subprocesses broken (which
+    # silently produced an empty ksym table and an unusable kernel.bin).
+    PATH="$TC_BIN:$PATH"
+    export PATH
+else
+    echo "ERROR: no working i386 PE toolchain found (set TOOLCHAIN_BIN=/path/bin)" >&2
+    exit 1
+fi
+CFLAGS="-m32 -ffreestanding -fno-pic -fno-stack-protector -mno-red-zone -mno-sse -mno-sse2 -mno-mmx -mno-3dnow -mno-80387 -Wall -O2 -std=c99 -Iinclude"
+
+# find a working python (needed for the built-in ISO generator and for
+# embedding the CE apps into the kernel image)
+PY=""
+if [ -n "$PYTHON" ] && command -v "$PYTHON" >/dev/null 2>&1; then
+    PY="$PYTHON"
+fi
+if [ -z "$PY" ] && [ -x /f/Tools/Python312/python.exe ]; then
+    PY=/f/Tools/Python312/python.exe
+fi
+if [ -z "$PY" ]; then
+    for c in python3 py python; do
+        if command -v "$c" >/dev/null 2>&1; then PY="$c"; break; fi
+    done
+fi
+
+mkdir -p build
+
+echo "== building CE apps (extapp) =="
+for app in hello calc sysinfo demo curl netinfo add execdemo middle nestdemo bigwrite stacktest cde_demo gfxdemo snake crashtest spin exitcode win_demo sh; do
+    sh extapp/build_ce.sh extapp/$app.c
+done
+# the desktop shell is six modules sharing desktop.h, not one file
+sh extapp/build_desktop.sh
+echo "== building in-guest toolchain (nasm/gcc/ld) =="
+# tool/*.c changes rarely.  SKIP_TOOL=1 reuses the existing bin/tool.ce
+# (and its nasm/gcc/ld copies) when only the kernel sources changed, which
+# saves a full rebuild of the in-guest toolchain.
+if [ -n "$SKIP_TOOL" ] && [ -f extapp/bin/tool.ce ]; then
+    echo "   skipped (SKIP_TOOL=1, extapp/bin/tool.ce kept)"
+else
+    sh extapp/build_tool.sh
+fi
+
+echo "== generating built-in app blobs =="
+if [ -n "$PY" ]; then
+    "$PY" build/gen_builtin.py
+else
+    echo "ERROR: no python found for gen_builtin.py" >&2
+    exit 1
+fi
+
+# The fault-backtrace table is regenerated from the linked kernel; a stub
+# keeps the very first build (before any kernel.pe exists) compilable.
+if [ ! -f src/ksym_tab.inc ]; then
+    printf '/* placeholder - build.sh regenerates this */\nstatic const ksym_ent_t ksym_tab[] = { { 0x00000000u, "" }, };\nstatic const int ksym_count = 1;\n' > src/ksym_tab.inc
+fi
+
+echo "== compiling boot.s =="
+$CC -m32 -c boot/boot.s -o build/boot.o
+
+echo "== compiling idt.s (interrupt stubs) =="
+$CC -m32 -c src/idt.s -o build/idt_stub.o
+
+echo "== compiling gdt.s / syscall.s (ring-3 helpers) =="
+$CC -m32 -c src/gdt.s -o build/gdt_stub.o
+$CC -m32 -c src/syscall.s -o build/syscall_stub.o
+
+echo "== compiling bootsec.s (El Torito boot sector) =="
+$CC -m32 -c boot/bootsec.s -o build/bootsec.o
+$OBJCOPY -O binary -j .text build/bootsec.o build/bootsec.bin
+
+# AP trampoline: assembled, linked flat at 0x8000, then embedded in the
+# kernel image so smp_init() can copy it to 0x8000 (see src/smp.c).
+echo "== building AP trampoline (0x8000) =="
+$CC -m32 -c boot/smp_tramp.s -o build/smp_tramp.o
+$LD -m i386pe -T boot/smp_tramp.ld -o build/smp_tramp.pe build/smp_tramp.o 2>/dev/null
+$OBJCOPY -O binary build/smp_tramp.pe build/smp_tramp.bin
+$CC -m32 -c boot/smp_tramp_blob.s -o build/smp_tramp_blob.o
+
+if [ -z "$LINK_ONLY" ]; then
+for src in src/kernel.c src/vga.c src/keyboard.c src/rtc.c src/shell.c src/fs.c src/devfs.c src/ata.c src/atapi.c src/fat.c src/iso.c src/vfs.c src/ce.c src/net.c src/builtin_apps.c src/idt.c src/bsod.c src/gdt.c src/paging.c src/proc.c src/job.c src/syscall.c src/gfx_font.c src/mouse.c src/cde.c src/mm.c src/ksym.c src/pci.c src/ahci.c src/block.c src/part.c src/hwinfo.c src/smp.c src/usb.c src/vol.c src/install.c; do
+    obj="build/$(basename $src .c).o"
+    echo "== compiling $src =="
+    $CC $CFLAGS -c $src -o $obj
+done
+
+# gfx.c: tight per-pixel loops are compiled at -O0 so the optimizer cannot
+# inline/restructure/stride-pack the drawing primitives (the -O2 builds were
+# mis-generating the line/rectangle/circle loops).
+echo "== compiling src/gfx.c (O0) =="
+$CC ${CFLAGS/-O2/-O0} -c src/gfx.c -o build/gfx.o
+else
+    echo "== LINK_ONLY=1: reusing existing object files =="
+fi
+
+echo "== linking (PE/COFF) =="
+# NOTE: ld warns "section below image base" because our segments sit at
+# 0x100000 (the i386 kernel load address) while PE's default image base
+# is 0x400000.  Harmless: we only objcopy the flat image below.
+# Do NOT add --image-base 0x100000: it makes objcopy emit a 1 MB zero
+# gap at the start of kernel.bin, which breaks the multiboot image.
+LINK_OBJS="build/boot.o build/idt_stub.o build/gdt_stub.o build/syscall_stub.o build/idt.o build/bsod.o build/gdt.o build/kernel.o build/vga.o build/keyboard.o build/rtc.o build/shell.o build/fs.o build/devfs.o build/ata.o build/atapi.o build/fat.o build/iso.o build/vfs.o build/ce.o build/net.o build/builtin_apps.o build/gfx.o build/gfx_font.o build/mouse.o build/cde.o build/mm.o build/ksym.o build/paging.o build/proc.o build/job.o build/syscall.o build/pci.o build/ahci.o build/block.o build/part.o build/hwinfo.o build/smp.o build/usb.o build/vol.o build/install.o build/smp_tramp_blob.o"
+$LD -m i386pe -T pe.ld -o build/kernel.pe $LINK_OBJS
+
+# Regenerate the fault-backtrace symbol table from the linked image and
+# relink once so the table matches this exact kernel.
+if [ -n "$PY" ]; then
+    "$PY" build/gen_ksym.py build/kernel.pe src/ksym_tab.inc
+    echo "== recompiling ksym.c with the fresh table =="
+    $CC $CFLAGS -c src/ksym.c -o build/ksym.o
+    $LD -m i386pe -T pe.ld -o build/kernel.pe $LINK_OBJS
+fi
+
+echo "== extracting flat binary =="
+$OBJCOPY -O binary build/kernel.pe build/kernel.bin
+echo "OK -> build/kernel.bin"
+
+build_iso() {
+    echo "== building catos.iso =="
+    # patch_work_iso.py appends kernel.bin to the proven bootable GRUB
+    # template build/catos_work.iso.  make_iso.py (sgd_eltorito.img)
+    # produces an incomplete GRUB core image -> rescue mode, so it is
+    # not used here.
+    if [ -n "$PY" ]; then
+        echo "using patch_work_iso.py (proven GRUB template)"
+        "$PY" build/patch_work_iso.py
+    else
+        echo "ERROR: no python found. Set PYTHON=/path/to/python.exe or install python." >&2
+        exit 1
+    fi
+    echo "OK -> catos.iso"
+}
+
+case "$1" in
+    kernel) : ;;
+    iso)     build_iso ;;
+    *)       build_iso ;;
+esac
