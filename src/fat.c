@@ -960,6 +960,69 @@ static int oem_is(const uint8_t *dbr, const char *tag) {
     return 1;
 }
 
+/* Does this sector look like an FSInfo record ("RRaA" ... "rrAa")? */
+static int fsinfo_at(uint32_t lba) {
+    uint8_t t[512];
+    if (block_read(lba, 1, t) != 0) return 0;
+    return t[0] == 0x52 && t[1] == 0x52 && t[2] == 0x61 && t[3] == 0x41 &&
+           t[484] == 0x72 && t[485] == 0x72 && t[486] == 0x61 && t[487] == 0x41;
+}
+
+/* Volumes formatted by CatOS before the extended-BPB fix are readable by
+ * CatOS but invisible to every other FAT32 driver: the whole extended BPB
+ * was written 0x18 bytes too high, so there is no 0x29 boot signature, no
+ * "FAT32" type string and no FSInfo pointer where a standard driver looks.
+ * Rewrite just those bytes in place (boot code, BPB core 0x00..0x27 and the
+ * 0xAA55 signature are preserved) so an already-installed disk becomes
+ * usable again without a reformat.  Failures are ignored so a read-only
+ * volume still mounts for us. */
+static void bpb_repair(uint32_t part) {
+    uint8_t b[512];
+    int need = 0;
+    uint32_t rsvd;
+
+    if (block_read(part, 1, b) != 0) return;
+    if (!(b[510] == 0x55 && b[511] == 0xAA)) return;
+    if (b[0x42] != 0x29) need = 1;
+    if (!(b[0x52] == 'F' && b[0x53] == 'A' && b[0x54] == 'T' &&
+          b[0x55] == '3' && b[0x56] == '2')) need = 1;
+    if (b[0x2C] != (uint8_t)(root_clus & 0xFF) ||
+        b[0x2D] != (uint8_t)((root_clus >> 8) & 0xFF)) need = 1;
+    if (!need) return;                        /* already standard */
+
+    b[0x28] = 0x00; b[0x29] = 0x00;           /* ext_flags */
+    b[0x2A] = 0x00; b[0x2B] = 0x00;           /* fs_version */
+    b[0x2C] = (uint8_t)(root_clus & 0xFF);    /* root_cluster */
+    b[0x2D] = (uint8_t)((root_clus >> 8) & 0xFF);
+    b[0x2E] = (uint8_t)((root_clus >> 16) & 0xFF);
+    b[0x2F] = (uint8_t)((root_clus >> 24) & 0xFF);
+    rsvd = (uint32_t)b[0x0E] | ((uint32_t)b[0x0F] << 8);
+    /* Point FSInfo at whichever reserved sector really holds one. */
+    if (!fsinfo_at(part + 1)) {
+        if (fsinfo_at(part + 2)) { b[0x30] = 0x02; b[0x31] = 0x00; }
+        else { b[0x30] = 0x01; b[0x31] = 0x00; }
+    } else { b[0x30] = 0x01; b[0x31] = 0x00; }
+    if (rsvd > 6) { b[0x32] = 0x06; b[0x33] = 0x00; }
+    b[0x40] = 0x80; b[0x41] = 0x00;           /* drive number */
+    b[0x42] = 0x29;                           /* extended boot signature */
+    b[0x43] = 0x12; b[0x44] = 0x34; b[0x45] = 0x56; b[0x46] = 0x78;
+    {
+        const char *vol = "CATOSVOL   ";
+        const char *ft  = "FAT32   ";
+        for (int i = 0; i < 11; i++) b[0x47 + i] = (uint8_t)vol[i];
+        for (int i = 0; i < 8; i++)  b[0x52 + i] = (uint8_t)ft[i];
+    }
+    block_write(part, 1, b);
+
+    /* Backup boot sector: the old mkfs wrote it and then zeroed it again. */
+    if (rsvd > 6) {
+        uint8_t bk[512];
+        if (block_read(part + 6, 1, bk) == 0 &&
+            !(bk[510] == 0x55 && bk[511] == 0xAA))
+            block_write(part + 6, 1, b);
+    }
+}
+
 /* Mount the FAT32 volume whose boot sector sits at absolute LBA `part`.
  * Split out of fat_probe() so the shell can switch between the partitions
  * that part.c discovered (/dev/hda1, /dev/hda2, ...) at run time. */
@@ -1013,18 +1076,22 @@ int fat_mount_at(uint32_t part) {
                      | ((uint32_t)dbr[0x21] << 8)
                      | ((uint32_t)dbr[0x22] << 16)
                      | ((uint32_t)dbr[0x23] << 24);
-    /* Root cluster: standard FAT32 keeps it at 0x44.  Old CatOS volumes
-     * put it at 0x2C, so prefer 0x44 and fall back when it looks invalid. */
-    uint32_t root = (uint32_t)dbr[0x44]
-                  | ((uint32_t)dbr[0x45] << 8)
-                  | ((uint32_t)dbr[0x46] << 16)
-                  | ((uint32_t)dbr[0x47] << 24);
+    /* Root cluster lives at 0x2C in every standard FAT32 volume, so read
+     * that first: a Windows/ Linux formatted disk must mount.  Volumes
+     * written by CatOS before the extended-BPB fix carry a second copy at
+     * 0x44 (they had the whole extended BPB shifted by 0x18), so fall back
+     * to it when 0x2C does not describe a plausible cluster. */
+    uint32_t root = (uint32_t)dbr[0x2C]
+                  | ((uint32_t)dbr[0x2D] << 8)
+                  | ((uint32_t)dbr[0x2E] << 16)
+                  | ((uint32_t)dbr[0x2F] << 24);
     if (root < 2 || root >= (total32 - (rsvd + nfats * fatsz)) / s + 2) {
-        root = (uint32_t)dbr[0x2C]
-             | ((uint32_t)dbr[0x2D] << 8)
-             | ((uint32_t)dbr[0x2E] << 16)
-             | ((uint32_t)dbr[0x2F] << 24);
+        root = (uint32_t)dbr[0x44]
+             | ((uint32_t)dbr[0x45] << 8)
+             | ((uint32_t)dbr[0x46] << 16)
+             | ((uint32_t)dbr[0x47] << 24);
     }
+    if (root < 2) return mfail("invalid root cluster in the BPB");
 
     part_start = part;
     spc = s;
@@ -1037,6 +1104,14 @@ int fat_mount_at(uint32_t part) {
 
     if (read_fat_region() != 0)
         return mfail("cannot read the FAT table");
+
+    /* A volume formatted by an older CatOS is readable here (we know our own
+     * shifted layout) but not by Windows / Linux / 7-Zip / GRUB: the
+     * extended BPB they look for was never written at the canonical offsets.
+     * Repair those bytes in place so an already-installed disk becomes
+     * readable again without a reformat.  Failures are ignored: a read-only
+     * volume still mounts for us. */
+    bpb_repair(part);
 
     /* find first free cluster as allocation hint */
     next_free = 3;
@@ -1186,32 +1261,39 @@ int fat_mkfs(void) {
     sec[0x25] = (uint8_t)((fat_sz >> 8) & 0xFF);
     sec[0x26] = (uint8_t)((fat_sz >> 16) & 0xFF);
     sec[0x27] = (uint8_t)((fat_sz >> 24) & 0xFF);    /* fatsz32 */
-    /* Standard FAT32 extended BPB (offsets per GRUB/Linux/mkfs.fat):
-     *   0x24 fat_size32 (written above), 0x40 flags, 0x42 fs_version,
-     *   0x44 root_cluster, 0x48 FSInfo, 0x4A backup boot,
-     *   0x58 drive, 0x5B boot_sig, 0x5C serial, 0x60 label, 0x6B fstype.
-     * The old CatOS layout put root_cluster at 0x2C and boot_sig at 0x42,
-     * which GRUB reads as fs_version!=0 -> "unknown filesystem".  Keep the
-     * legacy copies at 0x2C/0x30/0x32 for CatOS itself, but write the
-     * canonical fields as well so any standard FAT32 driver can mount us. */
-    sec[0x2C] = ROOT_CLUS & 0xFF; sec[0x2D] = 0; sec[0x2E] = 0; sec[0x2F] = 0;
-    sec[0x30] = 0x02; sec[0x31] = 0x00;
-    sec[0x32] = 0x06; sec[0x33] = 0x00;
-    sec[0x40] = 0x00; sec[0x41] = 0x00;           /* extended flags = 0 */
-    sec[0x42] = 0x00; sec[0x43] = 0x00;           /* fs_version = 0 (required) */
-    sec[0x44] = ROOT_CLUS & 0xFF; sec[0x45] = 0; sec[0x46] = 0; sec[0x47] = 0;
-    sec[0x48] = 0x02; sec[0x49] = 0x00;           /* FSInfo sector = 2 */
-    sec[0x4A] = 0x06; sec[0x4B] = 0x00;           /* backup boot = 6 */
-    sec[0x58] = 0x80;                             /* physical drive number */
-    sec[0x5B] = 0x29;                             /* extended boot signature */
-    sec[0x5C] = 0x12; sec[0x5D] = 0x34; sec[0x5E] = 0x56; sec[0x5F] = 0x78;
-    const char *vol = "CATOSVOL   ";              /* 11 chars, standard 0x60 */
-    for (i = 0; i < 11; i++) sec[0x60 + i] = (uint8_t)vol[i];
-    const char *ft = "FAT32   ";                  /* 8 chars, standard 0x6B */
-    for (i = 0; i < 8; i++) sec[0x6B + i] = (uint8_t)ft[i];
+    /* FAT32 extended BPB.  These are the offsets every standard driver uses
+     * (mkfs.fat / Linux vfat / Windows / GRUB / 7-Zip):
+     *   0x28 ext_flags, 0x2A fs_version, 0x2C root_cluster,
+     *   0x30 FSInfo sector, 0x32 backup boot sector,
+     *   0x40 drive number, 0x42 boot signature 0x29,
+     *   0x43 volume serial, 0x47 volume label, 0x52 file-system type.
+     *
+     * An earlier revision wrote the same fields 0x18 bytes higher (0x40
+     * ext_flags, 0x42 fs_version, 0x44 root_cluster, 0x48 FSInfo, 0x4A
+     * backup, label at 0x60, type at 0x6B).  CatOS read its own layout so
+     * the volume looked healthy from inside, but a standard driver found
+     * root_cluster = 0, no 0x29 boot signature and no "FAT32" type string,
+     * and refused to mount it.  That is exactly why an installed partition
+     * was unreadable to ls / 7-Zip / Windows.  Keep exactly one copy of
+     * each field, at the canonical offset. */
+    sec[0x28] = 0x00; sec[0x29] = 0x00;           /* ext_flags: mirror FAT */
+    sec[0x2A] = 0x00; sec[0x2B] = 0x00;           /* fs_version = 0 */
+    sec[0x2C] = (uint8_t)(ROOT_CLUS & 0xFF);      /* root_cluster */
+    sec[0x2D] = (uint8_t)((ROOT_CLUS >> 8) & 0xFF);
+    sec[0x2E] = (uint8_t)((ROOT_CLUS >> 16) & 0xFF);
+    sec[0x2F] = (uint8_t)((ROOT_CLUS >> 24) & 0xFF);
+    sec[0x30] = 0x01; sec[0x31] = 0x00;           /* FSInfo at sector 1 */
+    sec[0x32] = 0x06; sec[0x33] = 0x00;           /* backup boot at sector 6 */
+    sec[0x40] = 0x80;                             /* physical drive number */
+    sec[0x41] = 0x00;
+    sec[0x42] = 0x29;                             /* extended boot signature */
+    sec[0x43] = 0x12; sec[0x44] = 0x34; sec[0x45] = 0x56; sec[0x46] = 0x78;
+    const char *vol = "CATOSVOL   ";              /* 11 bytes at 0x47 */
+    for (i = 0; i < 11; i++) sec[0x47 + i] = (uint8_t)vol[i];
+    const char *ft = "FAT32   ";                  /* 8 bytes at 0x52 */
+    for (i = 0; i < 8; i++) sec[0x52 + i] = (uint8_t)ft[i];
     sec[510] = 0x55; sec[511] = 0xAA;
-    if (mwrite(PART_START, 1, sec) != 0) return -1;        /* DBR at LBA 1 */
-    if (mwrite(PART_START + 6, 1, sec) != 0) return -1;    /* backup DBR at LBA 7 */
+    if (mwrite(PART_START, 1, sec) != 0) return -1;        /* primary DBR */
 
     /* Read the DBR straight back: if the disk silently drops writes (frozen
      * snapshot, wrong reported geometry, write cache that never flushes) the
@@ -1223,21 +1305,39 @@ int fat_mkfs(void) {
         if (chk[510] != 0x55 || chk[511] != 0xAA || chk[0x0D] != (uint8_t)spc ||
             chk[0x24] != (uint8_t)(fat_sz & 0xFF) || chk[0x25] != (uint8_t)((fat_sz >> 8) & 0xFF))
             return mfail("disk does not store what was written (read-only?)");
+        /* The extended BPB must be where standard drivers look for it.
+         * root_cluster = 0 or a missing 0x29 signature is what made the
+         * volume unreadable outside CatOS, so fail the format loudly
+         * instead of producing another half-standard volume. */
+        if (chk[0x2C] != (uint8_t)(ROOT_CLUS & 0xFF) || chk[0x2D] != 0 ||
+            chk[0x42] != 0x29 || chk[0x52] != 'F' || chk[0x53] != 'A' ||
+            chk[0x54] != 'T' || chk[0x55] != '3' || chk[0x56] != '2')
+            return mfail("boot sector is not a standard FAT32 BPB "
+                         "(extended fields not stored)");
     }
 
-    /* 3) FSInfo */
-    memz(sec, sizeof(sec));
-    sec[0] = 0x52; sec[1] = 0x52; sec[2] = 0x61; sec[3] = 0x41;   /* "RRaA" */
-    sec[0x1E4] = 0x72; sec[0x1E5] = 0x72; sec[0x1E6] = 0x61; sec[0x1E7] = 0x41; /* "rrAa" */
-    sec[0x1FC] = 0x00; sec[0x1FD] = 0x00; sec[0x1FE] = 0x55; sec[0x1FF] = 0xAA;
-    if (mwrite(PART_START + 1, 1, sec) != 0) return -1;    /* FSInfo at LBA 2 */
-
-    /* 4) reserved sectors 3..31 = 0 */
+    /* 3) reserved sectors 3..31 = 0.  This runs *before* the backup copies
+     * are written: the zero fill used to land on sector 6 right after the
+     * backup boot sector had been put there, leaving a volume whose backup
+     * copy was all zeros. */
     memz(sec, sizeof(sec));
     for (i = 3; i < RESERVED; i++)
         if (mwrite(PART_START + i, 1, sec) != 0) return -1;
 
-    /* 5) FAT tables: cluster 0 = 0x0FFFFFF8, cluster 1 = EOC, cluster 2
+    /* 4) FSInfo at sector 1 (and its backup at 7, per the usual layout) */
+    memz(sec, sizeof(sec));
+    sec[0] = 0x52; sec[1] = 0x52; sec[2] = 0x61; sec[3] = 0x41;   /* "RRaA" */
+    sec[0x1E4] = 0x72; sec[0x1E5] = 0x72; sec[0x1E6] = 0x61; sec[0x1E7] = 0x41; /* "rrAa" */
+    sec[0x1FC] = 0x00; sec[0x1FD] = 0x00; sec[0x1FE] = 0x55; sec[0x1FF] = 0xAA;
+    if (mwrite(PART_START + 1, 1, sec) != 0) return -1;
+    if (mwrite(PART_START + 7, 1, sec) != 0) return -1;
+
+    /* 5) backup boot sector at 6: an exact copy of the primary DBR */
+    if (block_read(PART_START, 1, sec) != 0)
+        return mfail("cannot read back the new boot sector");
+    if (mwrite(PART_START + 6, 1, sec) != 0) return -1;
+
+    /* 6) FAT tables: cluster 0 = 0x0FFFFFF8, cluster 1 = EOC, cluster 2
      * (root) = EOC, the rest free */
     memz(fat_cache, FAT_CACHE_MAX);
     fat_cache[0] = 0xF8; fat_cache[1] = 0xFF; fat_cache[2] = 0xFF; fat_cache[3] = 0x0F;

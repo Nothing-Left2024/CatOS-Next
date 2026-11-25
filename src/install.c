@@ -24,7 +24,7 @@
 #include "ce.h"
 #include "vga.h"
 #include <stdint.h>
-/* stage1/stage2 byte arrays, generated from boot/*.s by
+/* stage1/stage2 byte arrays, generated from the boot assembly sources by
  * build/gen_bootblob.py during the build (see build.sh). */
 #include "bootblob.inc"
 
@@ -384,11 +384,32 @@ static void do_install(void) {
     fs_mkdir("/dev");
     fs_mkdir("/home");
     fs_mkdir("/home/user");
-    if (st_mark) fs_write_raw("/SYSTEM.TXT",
-        "CatOS system volume\r\n"
-        "Installed by the CatOS setup panel.\r\n"
-        "This disk is tagged as the boot resource disk: CatOS mounts it as /\r\n"
-        "when the tag is found at boot.\r\n", 0);
+    if (st_mark) {
+        /* The fourth argument is the byte count: passing 0 here created
+         * SYSTEM.TXT as an empty file, so a freshly installed disk had a
+         * "system" file that could not be read. */
+        static const char sys_txt[] =
+            "CatOS system volume\r\n"
+            "Installed by the CatOS setup panel.\r\n"
+            "This disk is tagged as the boot resource disk: CatOS mounts it as /\r\n"
+            "when the tag is found at boot.\r\n";
+        fs_write_raw("/SYSTEM.TXT", sys_txt, sizeof(sys_txt) - 1);
+    }
+    /* Give the login directory something to show: a fresh install used to
+     * drop you in an empty /home/user, which reads as "the volume is empty /
+     * unusable" even when every app is present in /bin. */
+    {
+        static const char home_txt[] =
+            "Welcome to CatOS.\r\n"
+            "\r\n"
+            "This is your home directory.  Things to try:\r\n"
+            "  ls /        list the volume root (bin, etc, home, ...)\r\n"
+            "  ls /bin     list the installed applications\r\n"
+            "  run hello   start a bundled program\r\n"
+            "  help        list every shell command\r\n"
+            "  df          show volume size and free space\r\n";
+        fs_write_raw("/home/user/README.TXT", home_txt, sizeof(home_txt) - 1);
+    }
 
     st_pct = 100;
     st_busy = 0;
