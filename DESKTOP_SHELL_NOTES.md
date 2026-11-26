@@ -331,3 +331,38 @@ SVGA 下 `gfx_scale()==2`，`gfx_set_base(guest_fb, 320, 200)` 会把所有坐�
 File/Save 保留为手动确认。实测：点 Blue → `cat ~/.cdeconf` 得 `wall=1` →
 下次启动 desktop 壁纸为蓝色。
 
+
+---
+
+## 10. 0.18：图形程序窗口化后键盘跟随高亮窗口
+
+### 10.1 根因
+
+guest 模式和桌面分别在两个进程里，却共用内核同一份 CDE 状态。原来只看
+「guest 进程还活着」决定谁处理输入，而且 guest 期间桌面的事件循环整个停摆：
+
+- 点任务栏把终端切到高亮后，方向键仍被 snake 吃掉（guest 在收键）；
+- 终端根本收不到 `↑` 历史，普通字符也进不了输入行；
+- guest 没退出前，桌面的任务栏/菜单一律不响应。
+
+### 10.2 修法
+
+- `cde_guest_begin()` 记下宿主进程的 PID；`cde_poll_event()` 按 PID 区分调用方，
+  再按 `wins[guest_host].focused`（或 guest 自建窗口的 focused）决定输入归属：
+  **高亮属于哪边，哪边才 poll 输入**，另一边直接返回 0。
+- 桌面主循环不再 `continue` 空转，guest 运行时照常轮询退出状态；仅当 guest
+  高亮时跳过 `term_pump()` 和 CDE 控件写入，避免两个进程同时改共享窗口表。
+- guest 高亮时点击其它窗口的**标题栏**也可以切焦点（只处理边框，不碰对方客户区
+  控件）；切过去后下一帧输入自动归桌面。任务栏按钮原本就能切焦点。
+- `cde_win_focus()` 在焦点控件为空时，优先把该窗口的 **edit 控件**设为焦点。
+  终端的输出 list 比输入行先创建，若取「第一个控件」会把 `↑` 送给列表而输入
+  行毫无反应——这是过程中实测抓到的一个回归。
+- 新 API 2.15 `cde_guest_owns_input()`（追加在 API 表末尾，不影响旧偏移），
+  三份头文件同步：`include/ce.h`、`extapp/ce_abi.h`、`src/ce.c`。
+
+### 10.3 验证
+
+- `build/guest_test.py`：gfxdemo / cde_demo 的画面完整缩放进窗口，窗口按钮、
+  widget 点击、关闭窗口后终端恢复、串口无 fault。
+- `build/guest_kbd_probe.py`：snake 高亮时方向键生效；点任务栏或点终端标题栏
+  切焦点后，`↑` 从终端历史里调出 `/bin/snake.ce`，字符也能进输入行。

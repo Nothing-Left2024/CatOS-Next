@@ -255,6 +255,11 @@ typedef struct catos_api {
     void     (*cde_widget_style)(int id, int style);
     void     (*cde_set_prompt)(int id, const char *text);
     void     (*poweroff)(void);                                   /* never returns */
+
+    /* ---- API 2.15: guest input ownership ---------------------------
+     * 1 while a hosted program's window is highlighted.  The desktop must
+     * stay off the shared CDE widgets in that frame. */
+    int      (*cde_guest_owns_input)(void);
 } catos_api_t;
 
 /* the kernel overwrites this slot before entry; declare it in each app */

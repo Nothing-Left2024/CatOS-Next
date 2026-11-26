@@ -396,9 +396,15 @@ int ce_main(int argc, char **argv) {
          * table, event queue, drawing surface).  Touching any of it from
          * here would race with the guest process, so just wait for it. */
         if (guest_job > 0) {
+            /* Keep polling for the guest's exit, but stay off the shared CDE
+             * state while its window is highlighted -- the guest process owns
+             * the window table and widgets in that frame.  As soon as another
+             * window is highlighted the desktop takes over again. */
             guest_pump();
-            api->delay(20);
-            continue;
+            if (guest_job > 0 && api->cde_guest_owns_input()) {
+                api->delay(10);
+                continue;
+            }
         }
 
         /* Programs and shell commands run as background jobs; their output

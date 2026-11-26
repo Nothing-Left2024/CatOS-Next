@@ -261,6 +261,7 @@ int  cde_guest_begin(int cw, int ch, const char *title);  /* host win id */
 void cde_win_title(int id, const char *title);
 void cde_guest_end(void);
 int  cde_guest_active(void);
+int  cde_guest_owns_input(void);   /* 1 while a guest window is highlighted */
 void cde_guest_pan(int dx, int dy);
 
 /* ---- user preferences / wheel (API 2.11) ---- */

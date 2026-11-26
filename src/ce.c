@@ -548,6 +548,7 @@ static void api_set_text(int id, const char *t) { cde_set_text(id, t); }
 static void api_widget_style(int id, int style) { cde_widget_style(id, style); }
 static void api_set_prompt(int id, const char *t) { cde_set_prompt(id, t); }
 static void api_poweroff(void) { power_off(); }
+static int api_guest_owns_input(void) { return cde_guest_owns_input(); }
 static int api_focused_widget(void) { return cde_focused_widget(); }
 static int api_win_resize(int id, int cw, int ch) { return cde_win_resize(id, cw, ch); }
 static int api_win_maximize(int id) { return cde_win_maximize(id); }
@@ -743,7 +744,9 @@ static catos_api_t ce_api = {
     api_job_start, api_job_shell, api_job_read, api_job_write,
     api_job_state, api_job_exit, api_job_close,
     /* API 2.14: widget look + real power off */
-    api_widget_style, api_set_prompt, api_poweroff
+    api_widget_style, api_set_prompt, api_poweroff,
+    /* API 2.15: guest input ownership */
+    api_guest_owns_input
 };
 
 /* Runtime view of the table for the ring-3 trampoline builder.  Every

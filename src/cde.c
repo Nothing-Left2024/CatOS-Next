@@ -300,6 +300,10 @@ static void focus_topmost(int exclude) {
 
 static int      guest_mode;
 static int      guest_host = -1;
+/* PID of the process that opened the host window (the desktop shell).
+ * A hosted program is a different process, but both poll the same CDE
+ * state, so input must be routed by PID *and* window focus. */
+static int      guest_host_pid;
 static int      guest_quit;             /* host window gone: guest must stop */
 static int      guest_saved_focus;      /* desktop control focused before the guest */
 static uint8_t *guest_fb;               /* program pixels (320x200 surface) */
@@ -1037,6 +1041,7 @@ int cde_guest_begin(int cw, int ch, const char *title) {
     guest_saved_focus = focus_widget;
     guest_mode = 1;
     guest_host = id;
+    guest_host_pid = proc_current_pid();
     guest_quit = 0;
     guest_win_depth = 0;
     guest_layer_depth = 0;
@@ -1054,6 +1059,7 @@ void cde_guest_end(void) {
     guest_reap();
     if (guest_host >= 0 && wins[guest_host].used) cde_win_close(guest_host);
     guest_host = -1;
+    guest_host_pid = 0;
     if (guest_fb) { kfree(guest_fb); guest_fb = 0; }
     if (guest_ovl) { kfree(guest_ovl); guest_ovl = 0; }
     /* the guest cleared the focus when it started; give it back so the
@@ -1070,6 +1076,20 @@ void cde_guest_end(void) {
 }
 
 int  cde_guest_active(void) { return guest_mode; }
+
+/* 1 while the highlighted window belongs to a hosted program.  The desktop
+ * shell uses this to stay off the shared CDE widgets while the guest runs:
+ * both processes call into the same kernel CDE state, so only the side that
+ * owns the keyboard/mouse may mutate it in a given frame. */
+int cde_guest_owns_input(void) {
+    if (!guest_mode || guest_host < 0 || !wins[guest_host].used ||
+        !wins[guest_host].focused) {
+        for (int i = 0; i < CDE_MAX_WINS; i++)
+            if (wins[i].used && wins[i].guest && wins[i].focused) return 1;
+        return 0;
+    }
+    return 1;
+}
 
 void cde_win_title(int id, const char *title) {
     if (id < 0 || id >= CDE_MAX_WINS || !wins[id].used) return;
@@ -1869,6 +1889,23 @@ void cde_win_focus(int id) {
                 break;
             }
     }
+    /* A guest clears the widget focus while it owns the highlight.  When
+     * the user highlights this window again the first control should take
+     * keys straight away (a terminal's input line, an editor's text area),
+     * otherwise typing appears to do nothing until the control is clicked. */
+    if (!focus_widget) {
+        /* Edit boxes first: a terminal's output list is created before its
+         * input line, so picking the first control would send arrows to the
+         * list and typing would appear to do nothing. */
+        for (int pass = 0; pass < 2 && !focus_widget; pass++)
+            for (int i = 0; i < widget_n; i++) {
+                cde_widget_t *w = &widgets[i];
+                if (w->win != id || !w->kind) continue;
+                if ((pass == 0) != (w->kind == CDE_W_EDIT)) continue;
+                focus_widget = w->id;
+                break;
+            }
+    }
     screen_dirty = 1;
 }
 
@@ -2403,6 +2440,24 @@ int cde_poll_event(cde_event_t *ev) {
         return 1;
     }
 
+    /* Input ownership follows the highlighted window, not merely the fact
+     * that a guest process is alive.  The host window and its guest live in
+     * two processes but share this CDE state, so exactly one side may poll
+     * input per frame: the guest while its window is highlighted, the desktop
+     * as soon as the user focuses any other window (taskbar, title bar).
+     * Without this the guest kept swallowing arrow keys after the terminal
+     * was highlighted and the desktop's own key handling never ran. */
+    int caller_guest = guest_mode && guest_host_pid > 0 &&
+                       proc_current_pid() != guest_host_pid;
+    if (guest_mode) {
+        int guest_focused = (guest_host >= 0 && wins[guest_host].used &&
+                             wins[guest_host].focused);
+        for (int i = 0; !guest_focused && i < CDE_MAX_WINS; i++)
+            if (wins[i].used && wins[i].guest && wins[i].focused)
+                guest_focused = 1;
+        if (caller_guest != guest_focused) return 0;
+    }
+
     guest_tgt_screen();
     mouse_poll();
     if (win_used() == 0) cursor_hide();
@@ -2456,6 +2511,32 @@ int cde_poll_event(cde_event_t *ev) {
         }
     }
 
+    /* A click on another window's caption moves the highlight there, so the
+     * keyboard follows the window the user actually picked.  Only the frame
+     * is handled here: that window's client widgets belong to the host
+     * process and must not be touched by the guest.  The next poll hands
+     * input over to the desktop automatically. */
+    if (caller_guest && click && hit_skip_guest) {
+        int other = -1;
+        for (int i = 0; i < CDE_MAX_WINS; i++) {
+            cde_win_t *w = &wins[i];
+            if (!w->used || w->minimized || w->guest || i == guest_host) continue;
+            int fw = win_fw(w);
+            if (mx >= w->x && mx < w->x + fw &&
+                my >= w->y && my < w->y + 1 + TITLE_H) { other = i; break; }
+        }
+        if (other >= 0) {
+            cde_win_focus(other);
+            prev_buttons = bt;
+            screen_dirty = 1;
+            compose();
+            cursor_show();
+            gfx_flush();
+            guest_tgt_base();
+            return 0;
+        }
+    }
+
     /* An open context menu is modal for the mouse: it sees the click before
      * the window under it, and a click anywhere else just dismisses it. */
     if (popm.open) {
@@ -2503,7 +2584,10 @@ int cde_poll_event(cde_event_t *ev) {
              * which are unmapped here.  Hit-testing them from the guest's
              * context used to page-fault the guest the moment the pointer
              * left the program window. */
-            if (guest_mode && i != guest_host && !wins[i].guest) continue;
+            /* Only the guest process must treat the desktop's windows as
+             * untouchable pictures.  The desktop itself has to hit-test its
+             * own windows again once the user gives them the focus. */
+            if (caller_guest && i != guest_host && !wins[i].guest) continue;
             if (wins[i].used && !wins[i].minimized && wins[i].z == z) {
                 int fw = win_fw(&wins[i]), fh = win_fh(&wins[i]);
                 if (mx >= wins[i].x && mx < wins[i].x + fw &&
