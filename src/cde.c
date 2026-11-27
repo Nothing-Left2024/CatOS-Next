@@ -219,6 +219,8 @@ static int  focus_widget = 0;
 static int  g_hover_widget = 0;
 static int  g_hover_taskbtn = -1;
 static int  scroll_drag = -1;      /* list id whose scroll bar is being dragged */
+static int  last_title_win = -1;   /* double-click on caption -> maximize */
+static uint32_t last_title_t;
 static int  table_x[CDE_MAX_WINS], table_w[CDE_MAX_WINS];
 static int  cur_visible;        /* software cursor is currently saved/visible */
 static int  screen_dirty = 1;   /* a full recomposite is required */
@@ -272,6 +274,31 @@ static int focused_win(void) {
     return -1;
 }
 
+/* Give a window's first edit control the keyboard focus when nothing else
+ * owns it.  Kept as a helper so every path that changes the active window
+ * (click, taskbar restore, close/minimise -> focus_topmost) behaves the same:
+ * without this, closing a window left the next terminal highlighted but
+ * typing went nowhere until the user clicked its input line.  Edit boxes are
+ * preferred over lists because a terminal's output list is created first. */
+static void autofocus_edit(int id) {
+    if (focus_widget) {
+        cde_widget_t *f = 0;
+        for (int i = 0; i < widget_n; i++)
+            if (widgets[i].id == focus_widget) f = &widgets[i];
+        /* a control in another (dead or unfocused) window must not keep it */
+        if (!f || !f->kind || (f->win >= 0 && f->win != id)) focus_widget = 0;
+    }
+    if (focus_widget || id < 0) return;
+    for (int pass = 0; pass < 2 && !focus_widget; pass++)
+        for (int i = 0; i < widget_n; i++) {
+            cde_widget_t *w = &widgets[i];
+            if (w->win != id || !w->kind) continue;
+            if ((pass == 0) != (w->kind == CDE_W_EDIT)) continue;
+            focus_widget = w->id;
+            break;
+        }
+}
+
 /* Move keyboard/window focus to the topmost remaining window (Windows
  * behaviour when the active window is minimised or closed). */
 static void focus_topmost(int exclude) {
@@ -282,6 +309,8 @@ static void focus_topmost(int exclude) {
     }
     for (int i = 0; i < CDE_MAX_WINS; i++)
         wins[i].focused = (i == best);
+    autofocus_edit(best);
+    screen_dirty = 1;
 }
 
 /* ---- widget painting ------------------------------------------------ */
@@ -1359,14 +1388,19 @@ static void paint_taskbar(void) {
         table_w[i] = 0;
         if (wins[i].used) nwin++;
     }
-    int remain = nwin;
-    for (int i = 0; i < CDE_MAX_WINS && remain > 0; i++) {
+    /* One equal-width button per window.  The old code divided the free
+     * space by the *remaining* count and skipped buttons narrower than 24;
+     * because the count fell each iteration, later windows got wide buttons
+     * while early ones (including a minimised window the user needs to
+     * restore) got none at all.  A shared width clamped to a clickable
+     * minimum keeps every window reachable; taskbar_label() + text_clip()
+     * abbreviate the caption to fit. */
+    int space = clock_x - 4 - bx;
+    int bw = nwin > 0 ? space / nwin - 2 : 0;
+    if (bw > 72) bw = 72;
+    if (bw < 18) bw = 18;               /* always clickable (a few glyphs) */
+    for (int i = 0; i < CDE_MAX_WINS; i++) {
         if (!wins[i].used) continue;
-        int left = clock_x - 4 - bx;
-        int bw = left / remain - 2;
-        remain--;
-        if (bw > 72) bw = 72;
-        if (bw < 24) continue;          /* no room left: no button */
         table_x[i] = bx;
         table_w[i] = bw;
         int active = wins[i].focused && !wins[i].minimized;
@@ -1374,7 +1408,7 @@ static void paint_taskbar(void) {
         box_rect(bx, y + 2, bw, 12, fill, !active);
         char lbl[32];
         taskbar_label(&wins[i], lbl, sizeof(lbl));
-        text_clip(bx + 5, y + 2, bw - 8, GFX_BLACK, lbl);
+        text_clip(bx + 4, y + 2, bw - 6, GFX_BLACK, lbl);
         bx += bw + 2;
     }
 
@@ -1840,6 +1874,24 @@ void cde_win_close(int id) {
     for (int i = 0; i < widget_n; i++)
         if (widgets[i].win == id) widgets[i].kind = 0;
     if (drag_win == id) { drag_mode = DRAG_NONE; drag_win = -1; }
+    /* A window can be closed while a button is held down or a list scroll
+     * bar is being dragged (e.g. the app closes itself from MOUSE_DOWN).
+     * Those two latches hold widget ids; if left set, the release branch in
+     * cde_poll_event finds the now-dead widget (kind==0), dereferences its
+     * win through win_by_id() -> NULL and passes it to win_cx(), a kernel
+     * NULL-pointer fault.  Clear them whenever their owner is gone. */
+    if (press_widget >= 0) {
+        cde_widget_t *pw = 0;
+        for (int i = 0; i < widget_n; i++)
+            if (widgets[i].id == press_widget) pw = &widgets[i];
+        if (!pw || pw->kind == 0 || pw->win == id) press_widget = -1;
+    }
+    if (scroll_drag >= 0) {
+        cde_widget_t *sd = 0;
+        for (int i = 0; i < widget_n; i++)
+            if (widgets[i].id == scroll_drag) sd = &widgets[i];
+        if (!sd || sd->kind == 0 || sd->win == id) scroll_drag = -1;
+    }
     screen_dirty = 1;
     if (focus_widget) {
         cde_widget_t *f = 0;
@@ -1880,32 +1932,10 @@ void cde_win_focus(int id) {
     if (w->z != win_topz) w->z = ++win_topz;
     for (int i = 0; i < CDE_MAX_WINS; i++)
         wins[i].focused = (i == id);
-    /* a control in another window must not keep the keyboard focus */
-    if (focus_widget) {
-        for (int i = 0; i < widget_n; i++)
-            if (widgets[i].id == focus_widget &&
-                widgets[i].win >= 0 && widgets[i].win != id) {
-                focus_widget = 0;
-                break;
-            }
-    }
-    /* A guest clears the widget focus while it owns the highlight.  When
-     * the user highlights this window again the first control should take
-     * keys straight away (a terminal's input line, an editor's text area),
-     * otherwise typing appears to do nothing until the control is clicked. */
-    if (!focus_widget) {
-        /* Edit boxes first: a terminal's output list is created before its
-         * input line, so picking the first control would send arrows to the
-         * list and typing would appear to do nothing. */
-        for (int pass = 0; pass < 2 && !focus_widget; pass++)
-            for (int i = 0; i < widget_n; i++) {
-                cde_widget_t *w = &widgets[i];
-                if (w->win != id || !w->kind) continue;
-                if ((pass == 0) != (w->kind == CDE_W_EDIT)) continue;
-                focus_widget = w->id;
-                break;
-            }
-    }
+    /* A guest clears the widget focus while it owns the highlight.  Give
+     * this window's edit control the keys straight away (terminal input,
+     * editor text area), otherwise typing appears dead until a click. */
+    autofocus_edit(id);
     screen_dirty = 1;
 }
 
@@ -1982,8 +2012,11 @@ int cde_win_maximize(int id) {
     cde_win_t *w = win_by_id(id);
     if (!w) return 0;
     if (w->maximized) {
-        w->maximized = 0;
+        /* Restore only after the old-size buffer is secured: if realloc
+         * fails (out of memory) keep the maximized state intact so a second
+         * attempt can retry instead of leaving a half-restored window. */
         if (!win_realloc(w, w->rcw, w->rch)) return 0;
+        w->maximized = 0;
         w->x = w->rx; w->y = w->ry;
     } else {
         w->rx = w->x; w->ry = w->y; w->rcw = w->cw; w->rch = w->ch;
@@ -2767,18 +2800,43 @@ int cde_poll_event(cde_event_t *ev) {
                 cde_win_maximize(win_id);
             } else if (part == PART_TITLE) {
                 cde_win_focus(win_id);
-                drag_mode = DRAG_MOVE;
-                drag_win = win_id;
-                drag_dx = mx - w->x;
-                drag_dy = my - w->y;
+                /* Win95: double-click the caption to toggle maximise/restore.
+                 * Same 50-tick window as the file manager / editor double
+                 * click, scoped to one window so fast clicks on two different
+                 * captions do not count.  A longer window made a held/repeated
+                 * click toggle maximise several times in one gesture. */
+                uint32_t now = proc_ticks();
+                int dbl = (win_id == last_title_win &&
+                           (uint32_t)(now - last_title_t) < 50);
+                if (dbl) {
+                    cde_win_maximize(win_id);
+                    /* Disarm both fields: leaving last_title_t set let a
+                     * trailing click re-trigger maximise repeatedly. */
+                    last_title_win = -1;
+                    last_title_t = 0;
+                } else {
+                    last_title_win = win_id;
+                    last_title_t = now;
+                }
+                /* A maximized window, or the second click of a double-click,
+                 * must not start a move drag (Win95). */
+                if (!dbl && !w->maximized) {
+                    drag_mode = DRAG_MOVE;
+                    drag_win = win_id;
+                    drag_dx = mx - w->x;
+                    drag_dy = my - w->y;
+                }
             } else if (part == PART_GRIP) {
                 cde_win_focus(win_id);
-                drag_mode = DRAG_RESIZE;
-                drag_win = win_id;
-                drag_dx = mx;
-                drag_dy = my;
-                drag_cw = w->cw;
-                drag_ch = w->ch;
+                /* A maximized window has no resize grip. */
+                if (!w->maximized) {
+                    drag_mode = DRAG_RESIZE;
+                    drag_win = win_id;
+                    drag_dx = mx;
+                    drag_dy = my;
+                    drag_cw = w->cw;
+                    drag_ch = w->ch;
+                }
             } else if (part == PART_MENUBAR && menu_idx >= 0) {
                 cde_win_focus(win_id);
                 w->open_menu = (w->open_menu == menu_idx) ? -1 : menu_idx;
@@ -2898,9 +2956,9 @@ int cde_poll_event(cde_event_t *ev) {
         cde_widget_t *wd = 0;
         for (int i = 0; i < widget_n; i++)
             if (widgets[i].id == scroll_drag) wd = &widgets[i];
-        if (!wd || !(bt & CDE_BTN_LEFT)) {
+        if (!wd || !wd->kind || !(bt & CDE_BTN_LEFT)) {
             scroll_drag = -1;
-        } else if (win_id >= 0) {
+        } else if (win_id == wd->win && win_id >= 0) {
             cde_win_t *w = &wins[win_id];
             list_scroll_drag(wd, my - win_cy(w));
         }
@@ -2911,12 +2969,13 @@ int cde_poll_event(cde_event_t *ev) {
         cde_widget_t *wd = 0;
         for (int i = 0; i < widget_n; i++)
             if (widgets[i].id == press_widget) wd = &widgets[i];
-        if (wd) {
+        if (wd && wd->kind) {
             wd->pressed = 0;
             paint_widget(wd);
             int cx, cy;
             if (wd->win >= 0) {
                 cde_win_t *w = win_by_id(wd->win);
+                if (!w) { press_widget = -1; goto after_release; }
                 cx = mx - win_cx(w); cy = my - win_cy(w);
             } else { cx = mx; cy = my; }
             if (cx >= wd->x && cx < wd->x + wd->w &&
@@ -2927,6 +2986,7 @@ int cde_poll_event(cde_event_t *ev) {
         }
         press_widget = -1;
     }
+after_release:
 
     /* hover: caption buttons and menu items */
     for (int i = 0; i < CDE_MAX_WINS; i++) {

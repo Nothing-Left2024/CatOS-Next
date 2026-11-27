@@ -1,59 +1,57 @@
-# 桌面外壳 0.17 —— 分文件、重命名、右键菜单、窗口化运行程序、异步作业、GUI 缩放
-
-本文记录这一轮对 `desktop.ce` 的改造：把单个 `desktop.c` 拆成 6 个模块，
-补上文件管理器重命名、桌面/文件管理器右键菜单，以及“双击 .ce 就能运行”。
 
 ---
 
-## 1. 为什么拆，怎么拆
+## 11. 0.19：窗口管理器审查 —— 修 3 个真 bug，补 Win95 交互
 
-原来 `desktop.c` 有 1900 行，把字符串小工具、文件管理器、终端、编辑器、
-设置窗口、开始菜单和事件循环全塞在一起。现在按“谁在做什么”切开：
+用户要求「完善桌面、检查 bug、测试 GUI 程序，至少达到 Win95 标准」。
+先让子代理通读 `src/cde.c` / `dmain.c` / 各窗口程序做代码审查，再逐项修。
 
-| 文件 | 职责 | 大约行数 |
-|---|---|---|
-| `extapp/desktop.h` | 共享类型（`app_t` / `ls_buf`）、标签常量、跨模块函数声明 | 250 |
-| `extapp/dui.c` | 字符串、路径规范化/拼接、目录列举回调与排序、弹出菜单封装 | 260 |
-| `extapp/dfm.c` | My Computer：导航、新建、重命名对话框、删除、上下文菜单 | 470 |
-| `extapp/dterm.c` | 终端：GUI 命令 + 真 shell 转发 + “运行程序”窗口 | 560 |
-| `extapp/dedit.c` | 编辑器 + Save As 对话框 | 470 |
-| `extapp/dset.c` | 设置窗口 + `~/.cdeconf` | 260 |
-| `extapp/dmain.c` | `ce_main()`、桌面图标、开始菜单、右键路由、事件循环、启动程序 | 430 |
+### 11.1 修掉的三个真 bug
 
-会话模型不变：**每个窗口一个 `app_t`**，`cur` 指向“当前事件属于哪个会话”，
-各模块用 `#define fm_path (cur->path)` 这类宏保留原来的写法。这样两个文件管理器
-各自记路径、两个编辑器各自一份缓冲区，而代码读起来还是单实例的样子。
+1. **关窗时的空指针崩溃（critical）**：`cde_win_close()` 清了 `drag_win` 和
+   `focus_widget`，却漏了 `press_widget` / `scroll_drag`。如果程序在
+   `MOUSE_DOWN` 回调里把自己关掉，松开鼠标时 `cde_poll_event()` 的 release 分支
+   找到的是已死控件（`kind==0`），`win_by_id()` 返回 NULL 后传给 `win_cx()` →
+  内核崩溃。修法：关窗时清掉这两个锁存器；release/scroll-drag 分支再加
+   `wd->kind` 与 `win_by_id()!=NULL` 双重防御。
+2. **关窗/最小化后打字丢失（major）**：`focus_topmost()` 只置 `w->focused`，
+   不像 `cde_win_focus()` 那样把 edit 控件设为焦点。关掉当前窗口后，下一个
+   终端虽然高亮，但打字没反应，必须再点一下输入框。抽 `autofocus_edit()` 给
+   两条路径共用，优先选 edit 控件（终端的输出 list 先创建，取第一个会吃方向键）。
+3. **任务栏按钮倒挂缺失（major）**：`paint_taskbar()` 用「剩余窗口数」分摊
+   宽度并 `if (bw<24) continue`。因为计数逐次递减，靠后的窗口反而分到宽按钮，
+   靠前的（含最小化的）一个按钮都没有，无法从任务栏恢复。改成等宽按钮、
+   下限 18px，保证每个窗口都可达。
 
-构建也拆了：`extapp/build_desktop.sh` 按 `MODULES="dui dfm dterm dedit dset dmain"`
-逐个编译再一起链接（`ce.ld` 保证 `.text.ce_entry` 在最前，`__ce_api` 槽位在
-`dmain.c` 里只定义一次），最后仍由 `mkce.py` 打包成 `bin/desktop.ce`。
-`build.sh` 里原来那一项 `desktop` 改为调用这个脚本。
+### 11.2 补齐的 Win95 交互
 
-> 踩坑：改完 `desktop.ce` 必须**重新编译内核**再测。内核用 `gen_builtin.py` 把
-> `extapp/bin/*.ce` 嵌进镜像并在开机时安装到 `/bin`，只跑 `build_desktop.sh`
-> 看到的还是上一版（表现为“代码明明改了，画面没变”）。
+- **双击标题栏切换最大化/还原**（50 tick，与文件管理器双击一致）。触发后
+  `last_title_win` / `last_title_t` 一起失效——留着时间戳会让一次长按/连击
+  在一个手势里反复 toggle（实测探针序列 `MRRRMRRR...` 就是这个症状）。
+- **最大化窗口禁止拖动/缩放**：Win95 里最大化窗口没有 move/resize grip。
+- **最大化还原的原子性**：`win_realloc()` 成功后再清 `maximized`，内存不足时
+  保持最大化状态可重试，不留半还原窗口。
 
----
+### 11.3 有意不做（高风险，避免引入 bug）
 
-## 2. 重命名
+- Alt+Tab 全局切换：guest 与桌面两进程共享 CDE 状态，输入归属刚在 0.18 修好；
+  动焦点/输入路由容易回归。
+- Esc 语义：现在无菜单时 Esc 退出桌面，是唯一的键盘关机途径；Win95 里 Esc
+  只关菜单/对话框，但改动会牵动桌面事件循环与 `poweroff()`，本轮不碰。
 
-- 入口：文件管理器 `File → &Rename…`，或右键菜单 `Rename...`。
-- 弹出 `Rename` 小窗口（复用会话机制，`AK_RN`）：一个编辑框 + `File/OK`、`File/Cancel`。
-  **Enter = OK，Esc = Cancel**，标题栏下显示当前目录。
-- 编辑框预填旧名字，并带“首次输入替换默认值”的行为（内核 `cde_win_edit` 的 `fresh`
-  标志）：直接打字就是新名字，按退格/方向键才是在旧名字上编辑，类似 Win95 的选中态。
-- 落盘用**新的 `fs_rename()`**（API 2.12），不是“复制 + 删除”：
-  FAT32 没有原子 rename，所以实现是「在目标目录建同名新条目 → 把它的首簇/大小指向
-  原簇链 → 删掉旧条目」；目录走同一条路（新目录条目指向旧簇，再把 `fat_create()`
-  临时分配的簇释放），因此**整个子目录树跟着改名**，不复制数据。
-- 拒绝覆盖、拒绝 `/`、拒绝把当前 shell 的 cwd 或它的祖先改名。
-- 顺带把 shell 的 `mv` 也换成 `fs_rename()`：以前 `mv` 是 cp+rm，目录根本移不动。
+### 11.4 验证
 
----
-
-## 3. 右键菜单
-
-内核 CDE 新增两个事件和一套弹出菜单 API（API 2.12）：
+- 新增 `build/wm2_test.py`：Start→终端，最小化→任务栏恢复→单击最大化→还原→
+  双击最大化→双击还原→拖动越界→抓回→关闭，每步 screendump。
+  截图 `w2_minimized`（窗口消失）、`w3_restored`（恢复）、`w4_maximized`、
+  `w5_restored2`、`w6_dbl_max`（双击最大化）、`w7_dbl_restore`（双击还原）
+  均符合预期；串口无 `[exc]`/`[kill]`。
+- `build/guest_test.py` 回归：gfxdemo / cde_demo 缩放、widget 点击、关窗恢复
+  全部通过，串口无 fault。
+- `build/desk_full.py`：文件管理器、编辑器保存、终端 cat、任务栏 6 项 PASS。
+  关机步骤后脚本 `read_screen` 报连接拒绝——`poweroff()` 经 ACPI 端口让 QEMU
+  直接退出、monitor 随之关闭，是脚本对该步骤的时序假设问题，非产品 bug。
+�单 API（API 2.12）：
 
 ```
 CDE_EVT_RCLICK       右键按下：widget = 指针下的控件，tag = 窗口 id（-1 = 桌面），
