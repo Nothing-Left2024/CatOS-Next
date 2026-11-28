@@ -25,6 +25,7 @@
 #include "install.h"
 #include "sync.h"
 #include "ipc.h"
+#include "auth.h"
 
 /* ---------- tiny libc ---------- */
 static void dbg(const char *s) {
@@ -113,6 +114,10 @@ static const help_cmd_t help_cmds[] = {
     { "pagesweep",       "map/unmap every page frame once",             1 },
     { "synctest",        "mutex/spinlock/lockdep self test (Phase 1)",   1 },
     { "iptest",          "fd table / pipe / signal self test (Phase 2)", 1 },
+    { "whoami",          "show current uid/gid (Phase 4)",                1 },
+    { "login USER [PW]", "switch identity (login user, root via password)",1 },
+    { "su USER",         "switch user (root only)",                       1 },
+    { "audit",           "dump the security audit ring",                  1 },
     { "ps",              "list processes (pid, state, pages)",          1 },
     { "kill PID",        "terminate a background process",              1 },
     { "color NUM",       "set the text colour (0-15)",                  1 },
@@ -550,6 +555,54 @@ static void cmd_iptest(void) {
     vga_write(rc == 0 ? "iptest: PASS\n" : "iptest: FAIL\n");
 }
 
+/* ---- Phase 4: identity / audit ------------------------------------ */
+static void cmd_whoami(void) {
+    vga_write(auth_name());
+    vga_write(" (uid ");
+    vga_write(auth_uid() == 0 ? "0" : "1");
+    vga_write(", gid ");
+    vga_write(auth_gid() == 0 ? "0" : "1");
+    vga_write(")\n");
+}
+
+static void cmd_login(const char *arg) {
+    while (*arg == ' ') arg++;
+    char user[32], pass[32];
+    int i = 0;
+    while (arg[i] && arg[i] != ' ' && i < 31) { user[i] = arg[i]; i++; }
+    user[i] = 0;
+    while (arg[i] == ' ') i++;
+    int k = 0;
+    while (arg[i] && k < 31) { pass[k++] = arg[i++]; }
+    pass[k] = 0;
+    if (!*user) { vga_write("usage: login USER [PASSWORD]\n"); return; }
+    if (auth_login(user, pass) != 0) {
+        vga_write("login: invalid credentials\n");
+        audit_log("deny login", user);
+        return;
+    }
+    vga_write("logged in as ");
+    vga_write(auth_name());
+    vga_write("\n");
+}
+
+static void cmd_su(const char *arg) {
+    while (*arg == ' ') arg++;
+    if (!*arg) { vga_write("usage: su USER\n"); return; }
+    if (auth_su(arg) != 0) {
+        vga_write("su: permission denied\n");
+        audit_log("deny su", arg);
+        return;
+    }
+    vga_write("now ");
+    vga_write(auth_name());
+    vga_write("\n");
+}
+
+static void cmd_audit(void) {
+    audit_dump();
+}
+
 static void cmd_reboot(void) {
     if (fs_fs_ready()) fat_sync();     /* do not lose cached FAT sectors */
     vga_write("Rebooting...\n");
@@ -749,6 +802,14 @@ static void cmd_cat(const char *arg) {
     int i = 0;
     while (arg[i] && arg[i] != ' ' && i < (int)sizeof(path) - 1) { path[i] = arg[i]; i++; }
     path[i] = 0;
+    /* Phase 4: protected files are unreadable by non-root */
+    if (auth_file_denied(path)) {
+        vga_write("cat: ");
+        vga_write(path);
+        vga_write(": permission denied\n");
+        audit_log("deny cat", path);
+        return;
+    }
     if (vfs_cat(path) == FS_ERR_NOENT) {
         vga_write("cat: ");
         vga_write(path);
@@ -2043,6 +2104,21 @@ int shell_exec_line(const char *line, int nested) {
                 }
         }
 
+        /* Phase 4: privileged commands require uid 0.  `mount` with an
+         * argument switches volumes; bare `mount` (read-only ISO) is safe. */
+        {
+            int privileged = !strcmp_(cmd, "format") || !strcmp_(cmd, "install") ||
+                             !strcmp_(cmd, "su");
+            if (!strcmp_(cmd, "mount") && *arg) privileged = 1;
+            if (!strcmp_(cmd, "kill")) privileged = 1;
+            if (privileged && auth_uid() != UID_ROOT) {
+                vga_write(cmd);
+                vga_write(": permission denied (root only)\n");
+                audit_log("deny cmd", cmd);
+                return 0;
+            }
+        }
+
         if (!strcmp_(cmd, "help"))          { vga_page_begin(); cmd_help(arg); vga_page_end(); }
         else if (!strcmp_(cmd, "clear"))      vga_clear();
         else if (!strcmp_(cmd, "echo"))      { vga_write(arg); vga_write("\n"); }
@@ -2062,6 +2138,10 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "pagesweep"))  cmd_pagesweep();
         else if (!strcmp_(cmd, "synctest"))   cmd_synctest();
         else if (!strcmp_(cmd, "iptest"))     cmd_iptest();
+        else if (!strcmp_(cmd, "whoami") || !strcmp_(cmd, "id")) cmd_whoami();
+        else if (!strcmp_(cmd, "login"))      cmd_login(arg);
+        else if (!strcmp_(cmd, "su"))         cmd_su(arg);
+        else if (!strcmp_(cmd, "audit"))      cmd_audit();
         else if (!strcmp_(cmd, "ps"))         { vga_page_begin(); proc_list(); vga_page_end(); }
         else if (!strcmp_(cmd, "kill"))        cmd_kill(arg);
         else if (!strcmp_(cmd, "spawn"))       cmd_spawn(arg);

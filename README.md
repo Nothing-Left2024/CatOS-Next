@@ -12,6 +12,9 @@
 - **fd 表 + 多开文件 + pipe + 信号（Phase 2）**：每进程 8 个 fd（0/1/2 = stdio），
   文件缓冲池 4 槽（多个编辑器不再互相踩数据），`ipc_pipe` 环形管道、`dup2`、`kill`/`signal`
   基础信号；`iptest` 命令验证管道往返 + 双文件隔离 + 信号 handler 投递
+- **多用户与权限（Phase 4）**：root/user 双身份（`whoami`/`login`/`su`），
+  `format`/`install`/`mount N`/`kill` 需 root，`/etc/shadow` 对普通用户拒绝，
+  32 条审计环（`audit` 命令）；注意这是教学模型，口令为固定哈希、非真实安全
 - **VFS**：`/` 为 FAT32，`/cd` 挂载启动光盘的 ISO9660（只读，ATAPI 驱动）
 - VGA 文本控制台 80x25 / 16 色；图形层支持 320x200x8（VGA 与 VMware SVGA 两条路径）
 - PS/2 键盘（含 Shift/CapsLock、方向键、命令历史）与 PS/2 鼠标
@@ -102,7 +105,7 @@
 ## Shell 命令
 | 类别 | 命令 |
 |---|---|
-| 系统 | `help [CMD]` `clear` `echo TEXT` `about` `uname` `date` `mem` `hwinfo`（别名 `hw`，CPU/内存/SATA/PCI/网卡） `disk` `cpu` `memtest` `pagesweep` `synctest`（锁/线程自检） `iptest`（fd/pipe/信号自检） `color N` `reboot` `hang` `bsod`（蓝屏演示） |
+| 系统 | `help [CMD]` `clear` `echo TEXT` `about` `uname` `date` `mem` `hwinfo`（别名 `hw`，CPU/内存/SATA/PCI/网卡） `disk` `cpu` `memtest` `pagesweep` `synctest`（锁/线程自检） `iptest`（fd/pipe/信号自检） `whoami` `login USER [PW]` `su USER` `audit` `color N` `reboot` `hang` `bsod`（蓝屏演示） |
 | 进程 | `run FILE.ce [args..]`（ring3 隔离） `spawn FILE.ce` `ps` `kill PID` |
 | 文件 | `ls [PATH]`（别名 `dir`） `cd [PATH]` `pwd` `mkdir PATH` `touch FILE` `cat FILE` `cp SRC DST` `mv SRC DST` `rm [-r] PATH` `df` `edit FILE` `format` |
 | VFS | `mount`（挂载 /cd） `umount` `ls /cd` `cat /cd/...` |

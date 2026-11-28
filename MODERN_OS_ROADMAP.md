@@ -9,8 +9,10 @@
 > 2b：CE ABI 2.16 尾部追加 fd/pipe/signal，`iptest_ce.ce` ring3 侧 7/7，旧 ABI 槽位不变）。
 > shell 的 `>` 重定向与消息队列/命名管道仍待后续。
 > Phase 3a ✅（用户栈 guard page：栈溢出诊断 STACK OVERFLOW 而非踩堆，`t_phase3.py` 5/5；
-> fork/COW/按需分页/mmap 风险高，留待 3b）。下方评分卡保留最初盘点值作基线，
-> 已落地项在状态列加 ✅。
+> fork/COW/按需分页/mmap 风险高，留待 3b）。
+> Phase 4 ✅（root/user uid 模型 + login/su/whoami + 敏感命令门控 + /etc/shadow 保护 +
+> audit 审计环，`t_phase4.py` 13/13）—— **里程碑 M4 达成，初期至中期完成**。
+> 下方评分卡保留最初盘点值作基线，已落地项在状态列加 ✅。
 >
 > 本文对照一份"现代操作系统应具备的能力"清单，逐项核查 CatOS 的**真实实现程度**，
 > 给出差距、分期路线、验收标准与风险。所有结论都落到具体文件或函数；
@@ -63,14 +65,14 @@ GUI 与网络功能已经领先于底层地基，继续堆功能只会放大架�
 | | 命令行 | ● | 完整 shell：历史/分页/重定向/PATH/多类命令 |
 | | 图形界面 | ◐ | CDE 0.19 Win95 风格：窗口/任务栏/菜单/多进程 guest |
 | | 多任务 | ◐ | 8 进程抢占；无线程、无优先级 |
-| | 多用户 | ○ | 无登录、无用户切换，固定 `/home/user` |
+| | 多用户 | ◐ ✅ | Phase 4：root/user uid、login/su/whoami、敏感命令门控（教学版，密码为固定哈希） |
 | | 多处理器 | ○ | AP 已唤醒并计核（`src/smp.c`），但**不参与调度** |
-| **3 安全与保护** | 身份认证 | ○ | 无登录/密码 |
-| | 授权与权限控制 | ○ | 无 uid/gid/权限检查 |
+| **3 安全与保护** | 身份认证 | ◐ ✅ | Phase 4：login root/user，固定 FNV-1a 哈希口令（教学版，非真安全） |
+| | 授权与权限控制 | ◐ ✅ | Phase 4：uid/gid + format/install/mount N/kill 门控；文件 rwx 位未做 |
 | | 进程隔离 | ◐ | ring3 + 独立页目录，用户态野指针只杀自己（已验证） |
 | | 内存保护 | ◐ | 页级 supervisor/user位；无 COW、无栈保护 |
-| | 文件权限 | ○ | 无 |
-| | 审计/最小权限 | ○ | 无审计日志；所有 syscall 对 ring3 开放 |
+| | 文件权限 | ◐ ✅ | Phase 4：/etc/shadow 对非 root 拒绝；完整 rwx 位未做 |
+| | 审计/最小权限 | ◐ ✅ | Phase 4：32 条审计环 + `audit` 命令；syscall 仍对 ring3 全开 |
 | **4 可靠性** | CPU 异常处理 | ● | 0–31 向量全分发，BSOD 符号化 + COM1 镜像 |
 | | 用户态异常隔离 | ● ✅ | 用户态 fault 只杀进程，shell 存活（`crashtest`）；Phase 3a 加栈溢出 STACK OVERFLOW 诊断 |
 | | 内核异常恢复 | ○ | 内核 fault 即蓝屏停机，无恢复 |
