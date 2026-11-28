@@ -210,6 +210,7 @@ frame_t *proc_tick(frame_t *f) {
     /* Always save the interrupted context: a task may block mid-slice and
      * must still resume from the exact instruction after proc_block(). */
     procs[current].esp = (uint32_t)f;
+    ipc_poll_signals();           /* Phase 2: deliver pending signals */
 
     int must_yield = (procs[current].state != PROC_RUNNING);
     if (!must_yield && ++slice < PROC_SLICE) return f;

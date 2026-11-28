@@ -83,6 +83,9 @@ void     kthread_exit_current(int code);
 void     proc_set_wait_target(int pid, int owner_pid);
 int      proc_get_wait_target(int pid);
 
+/* Phase 2: signal polling lives in ipc.c, called from the PIT tick. */
+void     ipc_poll_signals(void);
+
 /* ---- called from the interrupt/syscall front end ------------------ */
 frame_t *proc_tick(frame_t *f);                       /* PIT */
 frame_t *proc_exit_current(frame_t *f, int code);     /* exit() syscall */

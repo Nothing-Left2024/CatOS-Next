@@ -9,6 +9,7 @@
 #include "gdt.h"
 #include "paging.h"
 #include "proc.h"
+#include "ipc.h"
 #include "block.h"
 #include "part.h"
 #include "fat.h"
@@ -165,6 +166,7 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
     kb_init();
     paging_init();       /* identity-map the kernel, add CR3/CR0.PG */
     proc_init();         /* PIC + PIT 100 Hz, shell becomes task 0 */
+    ipc_init();          /* Phase 2: per-process fd tables, pipes, signals */
 
     /* Storage stack: pick AHCI (SATA) or legacy ATA, then parse the
      * partition table so that /dev/hdaN nodes exist before the shell

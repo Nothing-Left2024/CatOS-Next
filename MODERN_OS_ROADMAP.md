@@ -4,7 +4,10 @@
 >
 > **实施进度**：Phase 0 ✅（文档校准 + `make test` 冒烟底座 + 极简断言框架）；
 > Phase 1 ✅（atomic CAS / spinlock / mutex / semaphore / waitqueue / kthread / lockdep，
-> `synctest` 内核自检全绿）。下方评分卡保留最初盘点值作基线，已落地项在状态列加 ✅。
+> `synctest` 内核自检全绿）；
+> Phase 2a ✅（每进程 fd 表 + 4 槽文件缓冲区 + pipe + dup2 + 信号基础，`iptest` 11/11 全绿；
+> CE ABI 2.16 追加与 shell 重定向改 dup2 留待 2b）。下方评分卡保留最初盘点值作基线，
+> 已落地项在状态列加 ✅。
 >
 > 本文对照一份"现代操作系统应具备的能力"清单，逐项核查 CatOS 的**真实实现程度**，
 > 给出差距、分期路线、验收标准与风险。所有结论都落到具体文件或函数；
@@ -38,13 +41,13 @@ GUI 与网络功能已经领先于底层地基，继续堆功能只会放大架�
 | **1 核心资源管理** | 进程创建/退出 | ◐ | `proc_spawn/wait/kill`，8 槽固定（`include/proc.h:19`） |
 | | 调度/切换 | ◐ | PIT 100 Hz 轮询，`PROC_SLICE=3`（30ms）`include/proc.h:21`，抢占式 |
 | | 线程 | ◐ ✅ | Phase 1：内核线程 `kthread_create` 与进程统一调度（ring0）；仍无用户线程/`clone`/TLS |
-| | 进程间通信 | ○ | 无通用 IPC；`job.c` 是单向输出管道，非双向消息 |
+| | 进程间通信 | ◐ ✅ | Phase 2a：双向 pipe + 信号基础（SIGKILL/TERM/INT）；消息队列/命名管道待 2b |
 | | 同步/互斥 | ◐ ✅ | Phase 1：`atomic_cas`/`spinlock`/`mutex`/`semaphore`/`waitqueue`（`src/sync.c`） |
 | | 死锁处理 | ◐ ✅ | Phase 1：lockdep 式等待图，能报 AB-BA；无自动恢复 |
 | | 物理/虚拟内存 | ◐ | `mm.c` 页框位图 + 堆；`paging.c` 恒等映射 + 每进程 4 MiB 私有窗口 |
 | | 换页/按需分页/COW | ○ | 全量预分配，物理内存耗尽即 `kmalloc` 失败 |
 | | 文件/目录抽象 | ◐ | FAT32 LFN/读写/删除/重命名，脏扇区写回 |
-| | 文件描述符 / 多开文件 | ○ | 全局单缓冲 `g_ent`（`src/fs.c:22`），无 fd 表 |
+| | 文件描述符 / 多开文件 | ◐ ✅ | Phase 2a：每进程 8 fd 表 + 4 槽文件缓冲池（原 `g_ent` 单缓冲已拆）；CE ABI 重定向待 2b |
 | | 文件权限 | ○ | 无 uid/gid/权限位，只有 FAT 只读属性未用 |
 | | 空间管理 | ◐ | `df` 准确；无碎片整理、无配额 |
 | | 一致性/崩溃恢复 | ○ | 无 journal/fsck；断电可能留下半更新 FAT |

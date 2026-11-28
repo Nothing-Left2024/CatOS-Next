@@ -24,8 +24,11 @@
 #define FS_FILE 1
 
 /* open-file handle: a memory view of one file that can be edited and
- * written back to the FAT32 volume with fs_save().  data points at the
- * shared static kernel buffer in fs.c; only one file is open at a time. */
+ * written back to the FAT32 volume with fs_save().  Phase 2 replaced the
+ * old single global buffer with a small pool: each fs_open_file() gets its
+ * own slot+entry, so two editor windows no longer clobber each other.
+ * Release a handle with fs_close_file() when done. */
+#define FS_MAX_OPEN 4
 typedef struct fs_entry {
     char     name[FS_NAME_MAX];
     uint8_t  type;             /* FS_DIR / FS_FILE */
@@ -83,6 +86,8 @@ void       fs_pwd(char *out, int outlen); /* absolute path of cwd */
 /* editor helpers: operate on a resolved file entry */
 fs_entry_t *fs_open_file(const char *path); /* resolves; NULL if absent/not file */
 fs_entry_t *fs_create_file(const char *path);/* touch + resolve; NULL on failure */
+void       fs_close_file(fs_entry_t *f);   /* release the handle's pool slot */
+int        fs_open_count(void);            /* number of live handles (diagnostics) */
 int        fs_file_size(const fs_entry_t *f);
 int        fs_append_line(fs_entry_t *f, const char *line); /* 0 ok, -1 if full */
 int        fs_line_count(const fs_entry_t *f);

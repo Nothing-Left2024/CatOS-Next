@@ -15,11 +15,16 @@ static char     cwd_path[FS_PATH_MAX];  /* absolute path, e.g. "/etc" */
 static int      fs_vol_disk = -1;       /* disk the mounted volume lives on */
 static char     fs_vol_name[16] = "";   /* "hd0p1" / "hd1" */
 
-/* shared static in-memory view for the single open file (nano editor).
- * The FAT32 layer supports arbitrary-size multi-cluster files; this buffer
- * only caps what the shell editor holds in RAM at one time. */
-static char     fs_buf[FS_BUFFER_MAX + 1];
-static fs_entry_t g_ent;                /* single open-file buffer */
+/* Phase 2: a small pool of independent in-memory file views.  The old code
+ * had one global `g_ent` + `fs_buf`, so opening a second file silently
+ * clobbered the first editor's unsaved buffer.  Each slot owns its buffer
+ * and fs_entry_t; handles stay valid until fs_close_file(). */
+typedef struct {
+    fs_entry_t ent;
+    char       data[FS_BUFFER_MAX + 1];
+} fs_slot_t;
+static fs_slot_t fs_slots[FS_MAX_OPEN];
+static int       fs_slot_used[FS_MAX_OPEN];
 
 /* ---------- tiny string helpers ---------- */
 static int slen(const char *s) { int n = 0; while (s && s[n]) n++; return n; }
@@ -194,9 +199,7 @@ void fs_init(void) {
     fs_ensure_mounted();
     g_cwd = fat_root();
     scpy(cwd_path, "/");
-    memz(&g_ent, sizeof(g_ent));
-    g_ent.data = fs_buf;
-    fs_buf[0] = 0;
+    for (int i = 0; i < FS_MAX_OPEN; i++) fs_slot_used[i] = 0;
 }
 
 const char *fs_last_error(void) { return fat_last_error(); }
@@ -222,9 +225,7 @@ void fs_mount_done(void) {
     }
     g_cwd = fat_root();
     scpy(cwd_path, "/");
-    memz(&g_ent, sizeof(g_ent));
-    g_ent.data = fs_buf;
-    fs_buf[0] = 0;
+    for (int i = 0; i < FS_MAX_OPEN; i++) fs_slot_used[i] = 0;
 }
 
 void fs_unmount(void) {
@@ -612,26 +613,49 @@ fs_entry_t *fs_open_file(const char *path) {
     if (fat_lookup_name(pclus, leaf, &e) != 0) return 0;
     if (e.attr & FAT_ATTR_DIR) return 0;
 
-    memz(&g_ent, sizeof(g_ent));
-    g_ent.data = fs_buf;
-    g_ent.type = FS_FILE;
-    g_ent.used = 1;
-    g_ent.cluster = e.cluster;
-    g_ent.parent_cluster = pclus;
-    memcpy_(g_ent.name83, e.name83, 11);
-    i = 0;
-    while (leaf[i] && i < FS_NAME_MAX - 1) { g_ent.name[i] = leaf[i]; i++; }
-    g_ent.name[i] = 0;
-
     /* The editor works on a RAM copy.  Opening a file larger than that
      * view would silently truncate it on the next save, so refuse instead
      * (the file itself stays intact on disk; cat/cp handle any size). */
     if (e.size > FS_BUFFER_MAX) return 0;
+
+    /* Reserve a private slot BEFORE reading into it: a failed read must
+     * release the slot, otherwise handles leak after a few bad opens. */
+    int slot = -1;
+    for (int k = 0; k < FS_MAX_OPEN; k++)
+        if (!fs_slot_used[k]) { slot = k; break; }
+    if (slot < 0) return 0;                   /* all handles in use */
+
+    fs_slot_t *s = &fs_slots[slot];
+    fs_entry_t *f = &s->ent;
+    memz(f, sizeof(*f));
+    f->data = s->data;
+    f->type = FS_FILE;
+    f->used = 1;
+    f->cluster = e.cluster;
+    f->parent_cluster = pclus;
+    memcpy_(f->name83, e.name83, 11);
+    i = 0;
+    while (leaf[i] && i < FS_NAME_MAX - 1) { f->name[i] = leaf[i]; i++; }
+    f->name[i] = 0;
+
     uint32_t sz = e.size;
-    g_ent.size = sz;
-    if (fat_read_file(e.cluster, sz, g_ent.data) != 0) return 0;
-    g_ent.data[sz] = 0;
-    return &g_ent;
+    f->size = sz;
+    if (fat_read_file(e.cluster, sz, f->data) != 0) return 0;
+    f->data[sz] = 0;
+    fs_slot_used[slot] = 1;
+    return f;
+}
+
+void fs_close_file(fs_entry_t *f) {
+    if (!f) return;
+    for (int k = 0; k < FS_MAX_OPEN; k++)
+        if (&fs_slots[k].ent == f) { fs_slot_used[k] = 0; return; }
+}
+
+int fs_open_count(void) {
+    int n = 0;
+    for (int k = 0; k < FS_MAX_OPEN; k++) if (fs_slot_used[k]) n++;
+    return n;
 }
 
 fs_entry_t *fs_create_file(const char *path) {
