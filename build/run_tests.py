@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""run_tests.py - CatOS smoke suite (Phase 0 test底座).
+
+Boots the REAL catos.iso via El Torito (not -kernel) and runs five
+independent scenarios.  Each scenario starts a fresh QEMU, so a fault in
+one cannot contaminate the next.
+
+Scenarios:
+    boot   - ISO boots to shell prompt, COM1 clean
+    shell  - echo / exitcode / crash isolation (user fault kills only CE)
+    fat    - write / read / copy / move / remove on the FAT32 volume
+    net    - NIC probe + IP configuration
+    gui    - CDE launches into graphics mode and returns to text shell
+
+Usage:
+    python build/run_tests.py                # all five
+    python build/run_tests.py boot shell     # selected
+    python build/run_tests.py --list
+"""
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+
+os.environ['QRUN_ISO'] = '1'  # force the El Torito path, like a real machine
+
+import qrun                                        # noqa: E402
+from testlib import Results, fail_fast              # noqa: E402
+
+ALL = ('boot', 'shell', 'fat', 'net', 'gui')
+
+
+# ---------------------------------------------------------------- helpers
+def serial_text():
+    try:
+        with open(qrun.SERIAL, 'r', errors='replace') as fh:
+            return fh.read()
+    except OSError:
+        return ''
+
+
+def faults(log):
+    return [ln for ln in log.splitlines()
+            if '[exc]' in ln or '[kill]' in ln or 'triple fault' in ln.lower()]
+
+
+def is_prompt(screen):
+    """The prompt is '<volume>:<cwd>$ ' - the volume name is configurable,
+    so match on the '$ ' terminator rather than a literal 'catos:'."""
+    s = screen or ''
+    return '$ ' in s or s.rstrip().endswith('$')
+
+
+def dir_entries(screen):
+    """Parse file names from the LAST `Directory of ...` listing only.
+    Matching raw screen text is wrong: the typed command line itself
+    (`rm /p0dir/a.txt`) and older scrolled-off rows still contain the name.
+    """
+    lines = (screen or '').splitlines()
+    start = -1
+    for i, line in enumerate(lines):
+        if line.startswith('Directory of'):
+            start = i
+    if start < 0:
+        return []
+    entries = []
+    for line in lines[start + 1:]:
+        s = line.strip()
+        if s.startswith('- '):
+            parts = s[2:].split()
+            if parts:
+                entries.append(parts[0])
+    return entries
+
+
+def cmd(q, line, wait=1.0):
+    q.type_cmd(line)
+    time.sleep(wait)
+    return q.read_screen()
+
+
+def fresh_boot(timeout=75):
+    qrun.stop()
+    try:
+        os.remove(qrun.SERIAL)
+    except OSError:
+        pass
+    qrun.start()
+    return qrun.wait_prompt(timeout)
+
+
+# ---------------------------------------------------------------- scenarios
+def s_boot(q, r):
+    ok = fresh_boot()
+    r.check('iso boots to shell prompt', ok)
+    if not ok:
+        return
+    scr = q.read_screen()
+    r.check('shell prompt on VGA', is_prompt(scr), scr[:120])
+    r.check('COM1 clean at boot', not faults(serial_text()),
+            str(faults(serial_text())[:3]))
+    scr = cmd(q, 'uname', 1.2)
+    r.check('uname responds', 'i386' in scr.lower() or 'catos' in scr.lower(),
+            scr[:160])
+
+
+def s_shell(q, r):
+    if not fresh_boot():
+        r.check('shell scenario boot', False)
+        return
+    scr = cmd(q, 'echo phase0echo', 1.0)
+    r.contains(scr, 'phase0echo', 'echo prints its argument')
+    scr = cmd(q, 'exitcode 42', 1.6)
+    r.contains(scr, '[exit code: 42]', 'CE exit code propagated')
+    scr = cmd(q, 'run /bin/crashtest.ce', 2.5)
+    r.check('user fault isolated on COM1', '[kill]' in serial_text(),
+            'expected [kill] from crashtest')
+    r.check('shell survives user fault', is_prompt(scr), scr[:120])
+
+
+def s_fat(q, r):
+    if not fresh_boot():
+        r.check('fat scenario boot', False)
+        return
+    # The text shell has no `>` redirection (that lives in the GUI terminal
+    # via sh.ce).  Exercise the FAT directory lifecycle with touch/cp/mv/rm
+    # and verify with `ls`, then use bigwrite.ce for real data round-trip.
+    cmd(q, 'mkdir /p0dir', 1.0)
+    cmd(q, 'touch /p0dir/a.txt', 1.2)
+    scr = cmd(q, 'ls /p0dir', 1.2)
+    r.contains(scr, 'a.txt', 'touch creates the directory entry')
+    cmd(q, 'cp /p0dir/a.txt /p0dir/b.txt', 1.5)
+    scr = cmd(q, 'ls /p0dir', 1.2)
+    r.contains(scr, 'b.txt', 'cp creates a second entry')
+    cmd(q, 'mv /p0dir/b.txt /p0dir/c.txt', 1.5)
+    scr = cmd(q, 'ls /p0dir', 1.2)
+    ents = dir_entries(scr)
+    r.check('mv renames the entry',
+            'c.txt' in ents and 'b.txt' not in ents, str(ents))
+    cmd(q, 'rm /p0dir/a.txt', 1.2)
+    scr = cmd(q, 'ls /p0dir', 1.2)
+    ents = dir_entries(scr)
+    r.check('rm removes the entry', 'a.txt' not in ents, str(ents))
+    cmd(q, 'rm /p0dir/c.txt', 1.0)
+    cmd(q, 'rmdir /p0dir', 1.0)
+    # Real 8 KiB write/read-back through the CE save() API.
+    scr = cmd(q, 'run /bin/bigwrite.ce', 2.5)
+    r.contains(scr, 'bigwrite: wrote 8192', 'bigwrite data round-trip')
+    r.contains(scr, 'OK', 'bigwrite size verified')
+
+
+def s_net(q, r):
+    if not fresh_boot():
+        r.check('net scenario boot', False)
+        return
+    # netdiag writes to VGA, not COM1.  The probe result lives in its
+    # "adapter :" / "probe   :" lines on screen.
+    scr = cmd(q, 'netdiag', 2.5)
+    r.contains(scr, 'adapter', 'netdiag reports the adapter')
+    r.contains(scr, 'ip/gw/dns', 'netdiag reports IP configuration')
+    r.check('netdiag runs without fault', not faults(serial_text()),
+            str(faults(serial_text())[:2]))
+    scr = cmd(q, 'ifconfig', 1.5)
+    r.check('ifconfig shows an IPv4 address',
+            any(ch.isdigit() for ch in scr) and '.' in scr, scr[:160])
+
+
+def s_gui(q, r):
+    if not fresh_boot():
+        r.check('gui scenario boot', False)
+        return
+    q.type_cmd('desktop')
+    time.sleep(4.0)
+    ppm = os.path.join(HERE, 'test_desktop.ppm')
+    qrun.mon(['screendump ' + ppm.replace('\\', '/')], 1.2)
+    try:
+        size = os.path.getsize(ppm)
+    except OSError:
+        size = 0
+    r.check('desktop enters graphics mode', size > 1000, 'ppm bytes=%d' % size)
+    qrun.mon(['sendkey esc'], 0.6)
+    time.sleep(2.0)
+    scr = q.read_screen()
+    r.check('desktop exits back to text shell', is_prompt(scr), scr[:120])
+    r.check('GUI left no faults', not faults(serial_text()),
+            str(faults(serial_text())[:3]))
+
+
+SCENARIOS = {
+    'boot': s_boot,
+    'shell': s_shell,
+    'fat': s_fat,
+    'net': s_net,
+    'gui': s_gui,
+}
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    if '--list' in sys.argv:
+        print('\n'.join(ALL))
+        return 0
+    if not os.path.isfile(os.path.join(ROOT, 'catos.iso')):
+        fail_fast('catos.iso missing - run `sh build.sh iso` first')
+    if not os.path.isfile(qrun.QEMU):
+        fail_fast('QEMU not found at ' + qrun.QEMU)
+    chosen = args or list(ALL)
+    bad = [s for s in chosen if s not in SCENARIOS]
+    if bad:
+        fail_fast('unknown scenario(s): ' + ', '.join(bad))
+
+    exit_code = 0
+    for name in chosen:
+        print('\n=== scenario: %s ===' % name, flush=True)
+        r = Results(name)
+        try:
+            SCENARIOS[name](qrun, r)
+        except Exception as exc:  # one broken scenario must not hide the rest
+            r.check('scenario crashed', False, '%s: %s' % (type(exc).__name__, exc))
+        finally:
+            qrun.stop()
+        r.report()
+        exit_code |= r.exit_code()
+    return exit_code
+
+
+if __name__ == '__main__':
+    sys.exit(main())

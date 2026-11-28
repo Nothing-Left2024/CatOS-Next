@@ -24,6 +24,7 @@
 #define PROC_READY      1
 #define PROC_RUNNING    2
 #define PROC_ZOMBIE     3
+#define PROC_BLOCKED    4       /* waiting on a mutex/semaphore (Phase 1) */
 
 /* Tagged exit status for a process killed by a fault/signal: the high 24
  * bits are this tag, the low byte is the signal number.  Exit codes are
@@ -58,6 +59,29 @@ int      proc_kill(int pid);
 
 /* Print the process table. */
 void     proc_list(void);
+
+/* ---- Phase 1: kernel threads + blocking --------------------------- */
+
+/* Create a ring-0 kernel thread.  It shares the kernel page directory and
+ * is scheduled exactly like a user process; when fn() returns the thread
+ * exits with code 0 and can be reaped by proc_wait().  Returns pid > 0. */
+int      kthread_create(void (*fn)(void *), void *arg, const char *name);
+
+/* Mark the running task BLOCKED and yield until proc_unblock() wakes it.
+ * Only legal from task context with interrupts enabled. */
+void     proc_block_current(void);
+void     proc_unblock(int pid);
+
+/* Exit a kernel thread from ordinary C context (NOT the interrupt frame
+ * path).  proc_exit_current() returns the next frame for idt.s to resume;
+ * a C caller discards that return value, which desynchronises `current`
+ * from the CPU and wedges the scheduler.  This variant just marks ZOMBIE
+ * and halts: the next PIT tick sees state != RUNNING and switches away. */
+void     kthread_exit_current(int code);
+
+/* Wait-for-graph edge for the lockdep checker (0 = not waiting). */
+void     proc_set_wait_target(int pid, int owner_pid);
+int      proc_get_wait_target(int pid);
 
 /* ---- called from the interrupt/syscall front end ------------------ */
 frame_t *proc_tick(frame_t *f);                       /* PIT */

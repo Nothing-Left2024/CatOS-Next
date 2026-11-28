@@ -6,6 +6,9 @@
 - **物理页框分配器 + 内核堆**：解析 multiboot mmap，4 KiB 位图，`kmalloc/kfree`（first-fit + 合并），`mem`/`memtest` 可视化与自检
 - **分页 + ring 3 隔离**：内核恒等映射，每个 CE 进程独立页目录/私有窗口；用户态野指针只会杀掉该进程，shell 存活
 - **抢占式调度**：PIT 100 Hz 时间片轮转，`run`（前台）/`spawn`（后台）/`ps`/`kill`，支持并行跑多个 CE 程序
+- **同步原语 + 内核线程（Phase 1）**：`atomic_cas` / `spinlock` / `mutex` / `semaphore` / `waitqueue`，
+  `kthread_create` 内核线程与进程统一调度，`synctest` 命令验证 20 万次原子计数精确 +
+  mutex 真争用 + lockdep 报出故意构造的 AB-BA 死锁
 - **VFS**：`/` 为 FAT32，`/cd` 挂载启动光盘的 ISO9660（只读，ATAPI 驱动）
 - VGA 文本控制台 80x25 / 16 色；图形层支持 320x200x8（VGA 与 VMware SVGA 两条路径）
 - PS/2 键盘（含 Shift/CapsLock、方向键、命令历史）与 PS/2 鼠标
@@ -50,12 +53,13 @@
   VMware/VirtualBox/QEMU 默认）、Realtek RTL8139（I/O + 8 KiB CBR/CAPR 环）、
   AMD PCnet-PCI（I/O + 32 位描述符 style 2）、NE2000/RTL8029（I/O + 远程 DMA，不依赖 guest DMA）；
   探测顺序 e1000 → rtl8139 → pcnet → ne2000，`netdiag` / `net_probe_log()` 显示每步结果
-- 自写 ARP/IPv4/ICMP/UDP/DNS/DHCP/TCP 协议栈（`src/netstack.c`）：**DHCP 可真正拿到租约**
+- 自写 ARP/IPv4/ICMP/UDP/DNS/DHCP/TCP 协议栈（`src/net.c`）：**DHCP 可真正拿到租约**
   （广播目标地址不再被丢），QEMU/VirtualBox/VMware NAT 与真实 DHCP 网络都能自动配置
-- **TCP 多连接 + socket API**：4 条并发连接、超时重传（指数退避）、RST/窗口更新处理、`sock_open/connect/send/recv/close`
+- **TCP 最小实现 + socket API**：全局单例 `tcp_state`（停止-等待 + 指数退避重传、RST/窗口更新处理），
+  `sock_open/connect/send/recv/close` 是单连接包装；**多连接是 Phase 6 目标，当前不支持**
 - **curl 支持公网与裸主机名**：`curl www.baidu.com` / `curl 10.0.2.2:8080/x`；路由按 /24 自动选直连或网关，
   任何可解析的 HTTP 状态（200/301/404…）都返回正文（同 curl 不带 `-f`）
-- CE 应用容器：可执行文件格式 + 系统调用表（API 2.13），支持 `exec()` 嵌套调用；
+- CE 应用容器：可执行文件格式 + 系统调用表（API 2.15），支持 `exec()` 嵌套调用；
   `.ce` 头里记录程序类型（0 = 控制台 / 1 = 图形），文件管理器据此决定给终端还是给窗口
 - **CDE 桌面环境 v0.12（Win95 风格）**：`desktop` 启动完整桌面外壳 —— 蓝绿壁纸、
   四个可双击图标、四色旗 **Start** 按钮 + 弹出菜单（↑↓ / Enter / Esc）、每窗口一个
@@ -95,7 +99,7 @@
 ## Shell 命令
 | 类别 | 命令 |
 |---|---|
-| 系统 | `help [CMD]` `clear` `echo TEXT` `about` `uname` `date` `mem` `hwinfo`（别名 `hw`，CPU/内存/SATA/PCI/网卡） `disk` `cpu` `memtest` `pagesweep` `color N` `reboot` `hang` `bsod`（蓝屏演示） |
+| 系统 | `help [CMD]` `clear` `echo TEXT` `about` `uname` `date` `mem` `hwinfo`（别名 `hw`，CPU/内存/SATA/PCI/网卡） `disk` `cpu` `memtest` `pagesweep` `synctest`（锁/线程自检） `color N` `reboot` `hang` `bsod`（蓝屏演示） |
 | 进程 | `run FILE.ce [args..]`（ring3 隔离） `spawn FILE.ce` `ps` `kill PID` |
 | 文件 | `ls [PATH]`（别名 `dir`） `cd [PATH]` `pwd` `mkdir PATH` `touch FILE` `cat FILE` `cp SRC DST` `mv SRC DST` `rm [-r] PATH` `df` `edit FILE` `format` |
 | VFS | `mount`（挂载 /cd） `umount` `ls /cd` `cat /cd/...` |
@@ -146,8 +150,8 @@ catos/
 │   ├── atapi.c / iso.c    # ATAPI CD-ROM + ISO9660 只读驱动
 │   ├── vfs.c              # 挂载表与路径路由（/ 与 /cd）
 │   ├── fs.c               # 路径解析 / 文件 API / 编辑器缓冲
-│   ├── ce.c               # CE 可执行文件加载器 + 系统调用表（API 2.5）
-│   ├── net.c / netstack.c # 四款网卡驱动 + TCP/IP 协议栈 + socket API
+│   ├── ce.c               # CE 可执行文件加载器 + 系统调用表（API 2.15）
+│   ├── net.c              # 四款网卡驱动 + TCP/IP 协议栈 + socket API
 │   ├── ksym.c             # 异常地址符号化（build/gen_ksym.py 生成表）
 │   ├── shell.c            # Shell 命令解释器
 │   ├── rtc.c / idt.c      # RTC / 中断与异常分发
@@ -259,6 +263,6 @@ catos:/$ desktop                   # Win95 风格桌面：双击图标 / Start �
 ## 已知限制
 - 无 `fork()`：`spawn` 只能执行 FAT32 上的 `.ce` 文件；进程固定 8 个槽
 - 无换页/交换，物理内存用尽时 `kmalloc` 直接失败
-- TCP 为停止-等待（无滑动窗口/拥塞控制），最多 4 条并发连接
+- TCP 为全局单连接（停止-等待，无滑动窗口/拥塞控制/多连接表）
 - 图形层为双缓冲 + 脏矩形合成；窗口可重叠、可部分出屏，但任务栏永远置顶
 - LFN 最长 255 字符，但 shell 的路径组件限制 47 字符

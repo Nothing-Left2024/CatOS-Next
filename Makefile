@@ -5,6 +5,7 @@
 # build.sh so the two do not drift again.
 CC      := gcc
 LD      := ld
+PY      ?= python
 CFLAGS  := -m32 -ffreestanding -fno-pic -fno-stack-protector -mno-red-zone -Wall -O2 -std=c99 -Iinclude
 LDFLAGS := -m elf_i386 -T linker.ld
 
@@ -13,14 +14,14 @@ ISO   := catos.iso
 
 SRCS_C := src/kernel.c src/vga.c src/keyboard.c src/rtc.c src/shell.c src/fs.c \
           src/ata.c src/atapi.c src/fat.c src/iso.c src/vfs.c \
-          src/ce.c src/net.c src/netstack.c src/builtin_apps.c \
-          src/idt.c src/gdt.c src/paging.c src/proc.c src/syscall.c \
+          src/ce.c src/net.c src/builtin_apps.c \
+          src/idt.c src/gdt.c src/paging.c src/proc.c src/sync.c src/syscall.c \
           src/gfx.c src/gfx_font.c src/mouse.c src/cde.c src/mm.c src/ksym.c \
           src/usb.c src/vol.c src/install.c
 OBJS   := $(patsubst src/%.c,$(BUILD)/%.o,$(SRCS_C))
 BOOT   := $(BUILD)/boot.o
 
-.PHONY: all iso clean run run-graphic
+.PHONY: all iso clean run run-graphic test test-boot test-shell test-fat test-net test-gui
 
 all: $(ISO)
 
@@ -49,3 +50,11 @@ run-graphic: $(ISO)
 
 clean:
 	rm -rf $(BUILD) $(ISO) isofiles/boot/kernel.bin
+
+# Phase 0 regression entry: boots the real ISO and runs the smoke suite.
+# The authoritative image build is `sh build.sh iso`; `test` never rebuilds.
+test:
+	$(PY) build/run_tests.py
+
+test-boot test-shell test-fat test-net test-gui:
+	$(PY) build/run_tests.py $(subst test-,,$@)

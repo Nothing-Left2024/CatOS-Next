@@ -37,6 +37,8 @@ typedef struct {
     uint32_t heap_end;
     uint32_t user_entry;
     uint32_t user_esp;
+    int      is_thread;          /* Phase 1: ring-0 kernel thread */
+    int      wait_target;        /* lockdep: pid whose lock we wait on */
 } proc_t;
 
 static proc_t   procs[PROC_MAX];
@@ -45,6 +47,12 @@ static int      current;
 static int      slice;
 static volatile uint32_t ticks;
 static int      started;
+
+/* Kernel-thread entry points.  Kept in a side table so the trampoline can
+ * stay a plain C function (arguments arrive via the saved frame, not via
+ * the cdecl stack). */
+static void (*kth_fn[PROC_MAX])(void *);
+static void *kth_arg[PROC_MAX];
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                            */
@@ -193,19 +201,28 @@ static void switch_to(int n) {
     procs[n].state = PROC_RUNNING;
     current = n;
     gdt_set_kernel_stack(procs[n].kstack_top);
-    paging_switch(procs[n].pd);
+    /* kernel threads share the boot page directory */
+    paging_switch(procs[n].pd ? procs[n].pd : paging_kernel_pd());
 }
 
 frame_t *proc_tick(frame_t *f) {
     ticks++;
-    if (++slice < PROC_SLICE) return f;
-    slice = 0;
-
-    /* save the interrupted context of the running task */
+    /* Always save the interrupted context: a task may block mid-slice and
+     * must still resume from the exact instruction after proc_block(). */
     procs[current].esp = (uint32_t)f;
 
+    int must_yield = (procs[current].state != PROC_RUNNING);
+    if (!must_yield && ++slice < PROC_SLICE) return f;
+    slice = 0;
+
     int n = pick_next();
-    if (n < 0) return f;                   /* nothing else runnable */
+    if (n < 0) {
+        /* No other task is READY.  If the current one is BLOCKED there is
+         * nobody to run at all (the shell is normally always READY), so
+         * resume it rather than hanging the machine. */
+        if (must_yield) procs[current].state = PROC_RUNNING;
+        return f;
+    }
 
     switch_to(n);
     return (frame_t *)procs[n].esp;
@@ -215,12 +232,16 @@ static void proc_reap(int slot) {
     proc_t *p = &procs[slot];
     for (int i = 0; i < p->npages; i++) pfa_free((void *)p->pages[i]);
     p->npages = 0;
-    if (p->pd) paging_free_pd(p->pd);
+    if (p->pd && !p->is_thread) paging_free_pd(p->pd);
     p->pd = 0;
     p->state = PROC_FREE;
     p->esp = 0;
     p->kstack_top = 0;
     p->pid = 0;
+    p->is_thread = 0;
+    p->wait_target = 0;
+    kth_fn[slot] = 0;
+    kth_arg[slot] = 0;
 }
 
 /* build the frame a fresh ring-3 task starts from */
@@ -245,6 +266,96 @@ static void build_user_frame(proc_t *p, uint32_t entry, uint32_t user_esp) {
     *--sp = USER_DS;                 /* es */
     p->esp = (uint32_t)sp;
     p->kstack_top = (uint32_t)kstacks[p->pid] + PROC_KSTACK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Phase 1: kernel threads and blocking                               */
+/* ------------------------------------------------------------------ */
+
+static int free_slot(void);          /* defined in the spawning section */
+
+void kthread_exit_current(int code) {
+    procs[current].state = PROC_ZOMBIE;
+    procs[current].exit_code = code;
+    /* The next PIT tick sees state != RUNNING, saves this frame and picks
+     * another READY task.  We cannot use proc_exit_current() here: that
+     * function returns the next frame for idt.s, but a C caller discards
+     * the return value, leaving `current` out of sync with the CPU. */
+    __asm__ volatile ("sti; hlt; cli");
+    for (;;) __asm__ volatile ("hlt");
+}
+
+static void kthread_trampoline(void) {
+    int pid = proc_current_pid();
+    void (*fn)(void *) = kth_fn[pid];
+    void *arg = kth_arg[pid];
+    if (fn) fn(arg);
+    kthread_exit_current(0);
+}
+
+int kthread_create(void (*fn)(void *), void *arg, const char *name) {
+    if (!fn || !started) return -1;
+    int slot = free_slot();
+    if (slot < 0) return -2;
+
+    proc_t *p = &procs[slot];
+    mem_zero(p, sizeof(*p));
+    p->pid = slot;
+    p->state = PROC_RUNNING;   /* not READY until the frame is complete */
+    p->parent = current;
+    p->is_thread = 1;          /* shares the kernel PD, never frees it */
+    p->pd = 0;
+    p->kstack_top = (uint32_t)kstacks[slot] + PROC_KSTACK;
+    {
+        int i = 0;
+        if (name) while (name[i] && i < (int)sizeof(p->name) - 1) {
+            p->name[i] = name[i]; i++;
+        }
+        p->name[i] = 0;
+    }
+
+    /* A ring-0 frame has the same 17-dword layout as a user frame; the
+     * useresp/ss slots are unused placeholders for iret. */
+    uint32_t *sp = (uint32_t *)p->kstack_top;
+    *--sp = KERNEL_DS;                       /* ss  (placeholder) */
+    *--sp = 0;                               /* useresp (placeholder) */
+    *--sp = 0x00000202u;                     /* eflags: IF=1 */
+    *--sp = KERNEL_CS;                       /* cs */
+    *--sp = (uint32_t)kthread_trampoline;    /* eip */
+    *--sp = 0; *--sp = 0;                    /* err, vector */
+    *--sp = 0; *--sp = 0; *--sp = 0; *--sp = 0;  /* eax ecx edx ebx */
+    *--sp = 0; *--sp = 0; *--sp = 0;         /* esp_org ebp esi */
+    *--sp = 0;                               /* edi */
+    *--sp = KERNEL_DS; *--sp = KERNEL_DS;    /* ds, es */
+    p->esp = (uint32_t)sp;
+
+    kth_fn[slot] = fn;
+    kth_arg[slot] = arg;
+    p->state = PROC_READY;
+    dbg("[kt] created pid="); dbg_dec((uint32_t)slot); dbg("\n");
+    return slot;
+}
+
+void proc_block_current(void) {
+    procs[current].state = PROC_BLOCKED;
+    /* The PIT will see BLOCKED and switch away on the very next tick.
+     * When another task calls proc_unblock() we become READY, get picked
+     * by pick_next(), and resume right after this hlt. */
+    __asm__ volatile ("sti; hlt; cli");
+}
+
+void proc_unblock(int pid) {
+    if (pid <= 0 || pid >= PROC_MAX) return;
+    if (procs[pid].state == PROC_BLOCKED) procs[pid].state = PROC_READY;
+}
+
+void proc_set_wait_target(int pid, int owner_pid) {
+    if (pid >= 0 && pid < PROC_MAX) procs[pid].wait_target = owner_pid;
+}
+
+int proc_get_wait_target(int pid) {
+    if (pid >= 0 && pid < PROC_MAX) return procs[pid].wait_target;
+    return 0;
 }
 
 frame_t *proc_exit_current(frame_t *f, int code) {
@@ -512,7 +623,7 @@ int proc_kill(int pid) {
 }
 
 void proc_list(void) {
-    static const char *st[] = { "free", "ready", "run", "zombie" };
+    static const char *st[] = { "free", "ready", "run", "zombie", "block" };
     vga_write(" PID  NAME              STATE    PAGES\n");
     for (int i = 0; i < PROC_MAX; i++) {
         if (procs[i].state == PROC_FREE) continue;

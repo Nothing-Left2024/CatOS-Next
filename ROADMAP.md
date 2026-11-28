@@ -1,7 +1,12 @@
-# CatOS 发展方向与技术路线
+# CatOS 发展方向与技术路线（历史摘要）
 
-> 本文基于当前代码库（v0.5：FAT32 完整化 + 文件操作 + 长文件名）盘点能力、诊断瓶颈，
-> 给出可执行的分期路线。所有结论都对应到具体文件与当前实现，不是泛泛而谈。
+> **本文是 v0.5 时期的历史盘点，已由 [`MODERN_OS_ROADMAP.md`](MODERN_OS_ROADMAP.md) 取代。**
+> 当前唯一路线入口是 `MODERN_OS_ROADMAP.md`，以代码实测为准（commit `0f3057a`）。
+> 本文保留作设计沿革参考；§1 表格描述的是 **v0.5 当时**的状态，多项已被后续版本实现，
+> 每行已就地标注当前进度。要继续开发请直接看 `MODERN_OS_ROADMAP.md`。
+
+> 原文基于 v0.5（FAT32 完整化 + 文件操作 + 长文件名）盘点能力、诊断瓶颈，
+> 给出可执行的分期路线。所有结论都对应到具体文件与当时实现。
 
 ---
 
@@ -9,17 +14,17 @@
 
 | 子系统 | 已有 | 关键缺口 |
 |---|---|---|
-| 启动 | GRUB Multiboot 1，32 位保护模式，64 KiB 内核栈 | 无 multiboot2、无 EFI |
-| 内存 | multiboot 内存图仅用于 `mem` 显示 | **无物理页分配器、无内核堆、无分页** |
-| 任务 | 单线程，`for(;;)` 轮询 | 无调度器、无中断驱动 I/O |
-| 中断 | IDT + 256 个异常/IRQ 门，异常打印现场 | PIC 已重映射但 IRQ 未启用（轮询） |
-| 存储 | ATA PIO + FAT32（8.3 + LFN、删除、复制、多级目录） | 无 VFS 抽象、无写回缓存、无 ISO9660、无 rename 原子性 |
-| 文件 API | 路径解析、编辑器缓冲、任意大小读写 | 单打开文件（`g_ent`）、无 fd 表、无权限/时间戳 |
-| 网络 | PCnet 驱动 + ARP/IPv4/ICMP/UDP/DNS/TCP(最小) | TCP 无重传/窗口/多连接；无 socket API |
-| 图形 | mode13h + VMware SVGA 8bpp 线性帧缓冲，双缓冲 + 脏矩形 + 3 窗口合成 | 窗口无 resize/滚动条，无位图文件解码 |
-| 应用 | CE 格式 + 60+ 系统调用 + `exec()` 嵌套 | 全部跑在 ring0，一个野指针可毁内核 |
+| 启动 | GRUB Multiboot 1，32 位保护模式，64 KiB 内核栈 | 无 multiboot2、无 EFI；硬盘已走自研 stage1/stage2 |
+| 内存 | multiboot 内存图仅用于 `mem` 显示 | ~~无物理页分配器、无内核堆、无分页~~ **v0.6 已实现页框位图 + 堆，v0.7 已实现分页** |
+| 任务 | 单线程，`for(;;)` 轮询 | ~~无调度器~~ **v0.7 已实现 8 进程 PIT 抢占调度**；仍无线程 |
+| 中断 | IDT + 256 个异常/IRQ 门，异常打印现场 | PIC 已重映射；**IRQ0/IRQ1/IRQ12 已启用**（PIT/键鼠），网卡仍轮询 |
+| 存储 | ATA PIO + FAT32（8.3 + LFN、删除、复制、多级目录） | ~~无 VFS / 写回缓存 / ISO9660~~ **v0.8 已实现**；AHCI/SMP 后续加入 |
+| 文件 API | 路径解析、编辑器缓冲、任意大小读写 | 仍是单打开文件（`g_ent`）、无 fd 表、无权限/时间戳（Phase 2/4 目标） |
+| 网络 | PCnet 驱动 + ARP/IPv4/ICMP/UDP/DNS/TCP(最小) | 已加停止-等待重传 + `sock_*` 单连接包装；**仍无多连接**，协议栈在 `src/net.c`（`netstack.c` 从未存在） |
+| 图形 | mode13h + VMware SVGA 8bpp 线性帧缓冲，双缓冲 + 脏矩形 + 3 窗口合成 | ~~窗口无 resize/滚动条~~ **v0.9/0.16 已实现拖动/缩放/滚动条**；无位图文件解码 |
+| 应用 | CE 格式 + 60+ 系统调用 + `exec()` 嵌套 | ~~全部跑在 ring0~~ **v0.7 已改 ring3 + 独立页目录** |
 | 工具链 | 内置 `gcc.ce`/`nasm.ce`/`ld.ce` + 宿主机 `extapp/build_ce.sh` | 无版本管理、无依赖、无包格式 |
-| 测试 | `build/screen.py`（注入按键）、`shot.py`（截图）、`fat_verify.py`（离线校验 FAT） | 无统一回归入口、无断言框架 |
+| 测试 | `build/screen.py`（注入按键）、`shot.py`（截图）、`fat_verify.py`（离线校验 FAT） | ~~无统一回归入口~~ **Phase 0 建立 `make test`**；仍无 CI |
 
 **一句话诊断**：功能面已经像一个"能用的 DOS"，但架构上仍是一个"带文件系统的大号裸机程序"。
 下一步的瓶颈不是再加命令，而是**内存管理 → 隔离 → 并发**这条主线。
@@ -91,7 +96,7 @@
 | **v0.5** | 文件系统完整化 | LFN 读写、`rm/-r`、`cp`、`mv`、`cat`、`df`、命令历史、64 KiB 栈、路径溢出修复 | 已通过 QEMU + 离线 FAT 校验 |
 | **v0.6（已完成）** | 内存与可诊断性 | 页框分配器、内核堆、`kmalloc/kfree`、异常符号回溯、`mem` 显示堆用量 | 连续分配/释放 10 万次无泄漏；异常能打印函数名 |
 | **v0.7（已完成）** | 隔离与并发 | 分页、ring3、`int 0x80`、PIT 调度、`spawn/wait/kill` | 野指针程序被杀、shell 存活；两进程并发 |
-| **v0.8（已完成）** | VFS 与网络 | VFS + ISO9660 + 写回缓存；TCP 重传 + socket API | 读 ISO；4 连接并发；写大文件不再全表刷盘 |
+| **v0.8（已完成）** | VFS 与网络 | VFS + ISO9660 + 写回缓存；TCP 重传 + socket API | 读 ISO；单连接 + 重传可用；写大文件不再全表刷盘 |
 | **v0.9（本轮）** | 图形 | 双缓冲 + 脏矩形 + 窗口管理器（拖动/焦点/关闭）+ 位图 | `win_demo` 重叠窗口拖动，下层像素级恢复（QEMU 断言 PASS） |
 | **v1.0** | 自举 | 包格式 + 内置工具链编译自身源码 | 在 CatOS 内 `cc` 出一个能跑的 `.ce` |
 
@@ -135,7 +140,7 @@
 | `src/iso.c` | PVD → 根目录 extent，目录记录遍历（长度 0 = 扇区填充），名字去 `;1` 并转小写，路径逐级解析 |
 | `src/vfs.c` | 挂载表 + 前缀路由：`/cd` → ISO，其余 → FAT32；`dir/cat/exists` 统一入口 |
 | `src/fat.c` | FAT 缓存改为**脏扇区写回**：每个被修改的 512 B 扇区打位，flush 只写连续脏段（两份 FAT），累计 64 扇区强制刷 |
-| `src/netstack.c` | TCP 重写：4 连接表（四元组匹配）、接收缓冲、停止-等待 + 未确认段重传（1 s 起指数退避，5 次放弃）、SYN 重试；`sock_*` API；`net_http_get` 改用 socket |
+| `src/net.c` | TCP：全局单例 `tcp_state`、接收缓冲、停止-等待 + 未确认段重传（1 s 起指数退避，5 次放弃）、SYN 重试；`sock_*` 单连接包装；`net_http_get` 改用 socket |
 | `include/ce.h` / `extapp/ce_abi.h` | API 2.5 追加 `sock_open/connect/send/recv/close` 与 `ticks()` |
 
 **验收**：`mount; dir /cd/boot/grub` 列出 7 项；`cat /cd/boot/grub/grub.cfg` 输出 93 字节；`socktest` → `fd 0..3: 96 bytes` 全部成功；`curl http://10.0.2.2:8000/` → `hello catos`。

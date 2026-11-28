@@ -2,6 +2,10 @@
 
 > 版本：2026-11-28 · 基于当前代码库实测盘点（commit `0f3057a`，CDE 0.19）
 >
+> **实施进度**：Phase 0 ✅（文档校准 + `make test` 冒烟底座 + 极简断言框架）；
+> Phase 1 ✅（atomic CAS / spinlock / mutex / semaphore / waitqueue / kthread / lockdep，
+> `synctest` 内核自检全绿）。下方评分卡保留最初盘点值作基线，已落地项在状态列加 ✅。
+>
 > 本文对照一份"现代操作系统应具备的能力"清单，逐项核查 CatOS 的**真实实现程度**，
 > 给出差距、分期路线、验收标准与风险。所有结论都落到具体文件或函数；
 > **以代码为准**，README/ROADMAP 中与代码不符的宣传在 §2.3 单独勘误。
@@ -33,10 +37,10 @@ GUI 与网络功能已经领先于底层地基，继续堆功能只会放大架�
 |---|---|---|---|
 | **1 核心资源管理** | 进程创建/退出 | ◐ | `proc_spawn/wait/kill`，8 槽固定（`include/proc.h:19`） |
 | | 调度/切换 | ◐ | PIT 100 Hz 轮询，`PROC_SLICE=3`（30ms）`include/proc.h:21`，抢占式 |
-| | 线程 | ○ | 无；一个进程一个执行流，无 `clone`/TLS |
+| | 线程 | ◐ ✅ | Phase 1：内核线程 `kthread_create` 与进程统一调度（ring0）；仍无用户线程/`clone`/TLS |
 | | 进程间通信 | ○ | 无通用 IPC；`job.c` 是单向输出管道，非双向消息 |
-| | 同步/互斥 | ○ | 无信号量/互斥/条件变量；SMP 只有 `atomic_inc`（`src/smp.c:69`） |
-| | 死锁处理 | ○ | 无锁，故无死锁；引入锁后必须同步设计 |
+| | 同步/互斥 | ◐ ✅ | Phase 1：`atomic_cas`/`spinlock`/`mutex`/`semaphore`/`waitqueue`（`src/sync.c`） |
+| | 死锁处理 | ◐ ✅ | Phase 1：lockdep 式等待图，能报 AB-BA；无自动恢复 |
 | | 物理/虚拟内存 | ◐ | `mm.c` 页框位图 + 堆；`paging.c` 恒等映射 + 每进程 4 MiB 私有窗口 |
 | | 换页/按需分页/COW | ○ | 全量预分配，物理内存耗尽即 `kmalloc` 失败 |
 | | 文件/目录抽象 | ◐ | FAT32 LFN/读写/删除/重命名，脏扇区写回 |
@@ -72,7 +76,7 @@ GUI 与网络功能已经领先于底层地基，继续堆功能只会放大架�
 | | 可扩展性 | ◐ | VFS 薄路由 + API 表末尾追加，扩展成本低 |
 | | 配置系统 | ◐ | 桌面 `.cdeconf`；内核无统一配置 |
 | | 诊断命令 | ● | `hwinfo`/`netdiag`/`mem`/`ps`/`cpu`/BSOD/符号回溯 |
-| | 测试体系 | ◐ | 153 个 `build/*.py`，无统一入口/断言框架/CI |
+| | 测试体系 | ◐ ✅ | Phase 0：`make test` + `build/run_tests.py`（5 场景）+ `build/testlib.py`（PASS/FAIL + JSON）；CI 仍未接 |
 
 **统计**（42 个能力项）：完整 5 项、部分 17 项、缺失 20 项。
 **短板集中在**：并发模型、权限安全、持久化一致性、测试工程化。

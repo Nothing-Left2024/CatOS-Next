@@ -23,6 +23,7 @@
 #include "usb.h"
 #include "vol.h"
 #include "install.h"
+#include "sync.h"
 
 /* ---------- tiny libc ---------- */
 static void dbg(const char *s) {
@@ -109,6 +110,7 @@ static const help_cmd_t help_cmds[] = {
     { "cpu",             "CPUs detected and APs online",                1 },
     { "memtest",         "allocator self test",                         1 },
     { "pagesweep",       "map/unmap every page frame once",             1 },
+    { "synctest",        "mutex/spinlock/lockdep self test (Phase 1)",   1 },
     { "ps",              "list processes (pid, state, pages)",          1 },
     { "kill PID",        "terminate a background process",              1 },
     { "color NUM",       "set the text colour (0-15)",                  1 },
@@ -534,6 +536,11 @@ static void cmd_memtest(void) {
     vga_write("memtest: ");
     if (errors == 0) vga_write("PASS\n");
     else { print_int(errors); vga_write(" error(s)\n"); }
+}
+
+static void cmd_synctest(void) {
+    int rc = sync_selftest();
+    vga_write(rc == 0 ? "synctest: PASS\n" : "synctest: FAIL\n");
 }
 
 static void cmd_reboot(void) {
@@ -2019,7 +2026,7 @@ int shell_exec_line(const char *line, int nested) {
             }
             static const char *blocked[] = {
                 "desktop", "gfxtest", "format", "install", "hang", "fault",
-                "memtest", "pagesweep", "spawn", 0
+                "memtest", "pagesweep", "synctest", "spawn", 0
             };
             for (int i = 0; blocked[i]; i++)
                 if (!strcmp_(cmd, blocked[i])) {
@@ -2046,6 +2053,7 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "cpu"))        cmd_cpu();
         else if (!strcmp_(cmd, "memtest"))    cmd_memtest();
         else if (!strcmp_(cmd, "pagesweep"))  cmd_pagesweep();
+        else if (!strcmp_(cmd, "synctest"))   cmd_synctest();
         else if (!strcmp_(cmd, "ps"))         { vga_page_begin(); proc_list(); vga_page_end(); }
         else if (!strcmp_(cmd, "kill"))        cmd_kill(arg);
         else if (!strcmp_(cmd, "spawn"))       cmd_spawn(arg);
