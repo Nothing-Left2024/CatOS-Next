@@ -19,6 +19,7 @@
 #include "gdt.h"
 #include "vga.h"
 #include "io.h"
+#include "klog.h"
 
 /* PROC_EXIT_KILLED lives in proc.h so the shell can decode it. */
 
@@ -401,6 +402,7 @@ int proc_fork(frame_t *f) {
     child->state = PROC_READY;
     dbg("[fork] parent="); dbg_dec((uint32_t)current);
     dbg(" child="); dbg_dec((uint32_t)slot); dbg("\n");
+    klog_add("FORK", child->name);
     return slot;
 }
 
@@ -462,6 +464,7 @@ frame_t *proc_kill_current(frame_t *f, const char *why, uint32_t detail) {
     int pid = procs[current].pid;
     uint32_t cr2;
     __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+    klog_add("FAULT", why ? why : "kill");
     dbg("[kill] pid="); dbg_dec((uint32_t)pid);
     dbg(" vec="); dbg_dec(f->vector);
     dbg(" err="); dbg_hex(detail);
@@ -636,6 +639,7 @@ int proc_spawn(const char *path, int argc, char **argv) {
     p->user_entry = USER_BASE + (h->entry & 0x00FFFFFFu);
     build_user_frame(p, p->user_entry, p->user_esp);
     p->state = PROC_READY;              /* now it is safe to schedule */
+    klog_add("PROC", p->name);
     kfree(tmp);
     return slot;
 

@@ -26,6 +26,9 @@
 #include "sync.h"
 #include "ipc.h"
 #include "auth.h"
+#include "klog.h"
+#include "fsck.h"
+#include "recovery.h"
 
 /* ---------- tiny libc ---------- */
 static void dbg(const char *s) {
@@ -115,6 +118,8 @@ static const help_cmd_t help_cmds[] = {
     { "synctest",        "mutex/spinlock/lockdep self test (Phase 1)",   1 },
     { "iptest",          "fd table / pipe / signal self test (Phase 2)", 1 },
     { "whoami",          "show current uid/gid (Phase 4)",                1 },
+    { "dmesg [-p]",      "kernel log (Phase 5); -p = previous boot",      1 },
+    { "fsck",            "read-only FAT32 consistency check (Phase 5)",   1 },
     { "login USER [PW]", "switch identity (login user, root via password)",1 },
     { "su USER",         "switch user (root only)",                       1 },
     { "audit",           "dump the security audit ring",                  1 },
@@ -603,7 +608,37 @@ static void cmd_audit(void) {
     audit_dump();
 }
 
+/* Phase 5b: FAT32 consistency checker (read-only). */
+static void cmd_fsck(const char *arg) {
+    while (*arg == ' ') arg++;
+    int repair = (arg[0] == '-' && (arg[1] == 'r' || arg[1] == 'R'));
+    fsck_stats_t st;
+    vga_write(repair ? "fsck: scanning (repair mode)...\n" : "fsck: scanning (read-only)...\n");
+    int rc = fsck_run(&st, repair);
+    vga_write("  files="); print_int(st.files);
+    vga_write(" dirs=");   print_int(st.dirs);
+    vga_write(" used_clusters="); print_int((int)st.used_clusters);
+    vga_write("\n  lost=");   print_int((int)st.lost_clusters);
+    vga_write(" cross_link="); print_int((int)st.cross_links);
+    vga_write(" bad_chain=");  print_int((int)st.bad_chains);
+    vga_write(" loop=");       print_int((int)st.loops);
+    vga_write(" repaired=");   print_int((int)st.repaired);
+    vga_write("\n");
+    vga_write(rc == 0 ? "fsck: clean\n" : "fsck: problems found\n");
+}
+/* Phase 5: kernel log.  `dmesg` shows this boot, `dmesg -p` the saved one. */
+static void cmd_dmesg(const char *arg) {
+    while (*arg == ' ') arg++;
+    int prev = (arg[0] == '-' && (arg[1] == 'p' || arg[1] == 'P'));
+    vga_page_begin();
+    klog_dump(prev);
+    vga_page_end();
+}
+
 static void cmd_reboot(void) {
+    klog_add("SHUT", "reboot requested");
+    recovery_mark_clean();             /* Phase 5c: volume is consistent */
+    klog_save();                       /* Phase 5: preserve this boot's log */
     if (fs_fs_ready()) fat_sync();     /* do not lose cached FAT sectors */
     vga_write("Rebooting...\n");
     outb(0x64, 0xFE);
@@ -630,6 +665,9 @@ void power_off(void) {
 }
 
 static void cmd_shutdown(void) {
+    klog_add("SHUT", "power off requested");
+    recovery_mark_clean();             /* Phase 5c: volume is consistent */
+    klog_save();                       /* Phase 5: preserve this boot's log */
     vga_write("Saving filesystem...\n");
     power_off();
 }
@@ -2033,6 +2071,16 @@ void shell_run(void) {
     net_boot_status();
     dbg("[sh] netstat\n");
     storage_boot_status();
+    /* Phase 5: now that a volume is mounted, pull in the log saved by the
+     * previous boot so `dmesg -p` can show how that session ended. */
+    klog_load_prev();
+    /* Phase 5c: if the marker still says dirty, the last session died
+     * without unmounting -- tell the user to check the volume. */
+    if (recovery_was_dirty()) {
+        vga_write("recovery: previous shutdown was UNCLEAN - run fsck -r\n");
+        klog_add("RECOVERY", "previous shutdown was UNCLEAN");
+    }
+    recovery_mark_dirty();      /* until a clean shutdown clears it */
     if (autofmt) {
         vga_write("storage: blank disk -> FAT32 created automatically (/dev/");
         vga_write(block_is_ramdisk() ? "ram0p1" : part_dev_name(0));
@@ -2111,6 +2159,8 @@ int shell_exec_line(const char *line, int nested) {
                              !strcmp_(cmd, "su");
             if (!strcmp_(cmd, "mount") && *arg) privileged = 1;
             if (!strcmp_(cmd, "kill")) privileged = 1;
+            /* fsck -r writes to the FAT: root only */
+            if (!strcmp_(cmd, "fsck") && *arg) privileged = 1;
             if (privileged && auth_uid() != UID_ROOT) {
                 vga_write(cmd);
                 vga_write(": permission denied (root only)\n");
@@ -2142,6 +2192,8 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "login"))      cmd_login(arg);
         else if (!strcmp_(cmd, "su"))         cmd_su(arg);
         else if (!strcmp_(cmd, "audit"))      cmd_audit();
+        else if (!strcmp_(cmd, "dmesg"))      cmd_dmesg(arg);
+        else if (!strcmp_(cmd, "fsck"))       cmd_fsck(arg);
         else if (!strcmp_(cmd, "ps"))         { vga_page_begin(); proc_list(); vga_page_end(); }
         else if (!strcmp_(cmd, "kill"))        cmd_kill(arg);
         else if (!strcmp_(cmd, "spawn"))       cmd_spawn(arg);

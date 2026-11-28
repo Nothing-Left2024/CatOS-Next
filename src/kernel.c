@@ -11,6 +11,7 @@
 #include "proc.h"
 #include "ipc.h"
 #include "auth.h"
+#include "klog.h"
 #include "block.h"
 #include "part.h"
 #include "fat.h"
@@ -159,14 +160,19 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
 
     vga_init();
     serial_init();       /* COM1 115200 8N1 before any diagnostic */
+    klog_init();         /* Phase 5: dmesg ring (before anything logs) */
+    klog_add("BOOT", "CatOS kernel_main entered");
     mm_init(mb_info);    /* page allocator over the multiboot memory map */
+    klog_add("MM", "page allocator ready");
     kheap_init();        /* kernel heap: reserved 16 MiB arena at 64 MiB */
     gdt_init();          /* flat GDT + TSS (user segments, kernel stack) */
     idt_init();          /* catch CPU exceptions instead of triple-faulting */
     idt_enable_syscall_gate();   /* int 0x80 reachable from ring 3 */
     kb_init();
     paging_init();       /* identity-map the kernel, add CR3/CR0.PG */
+    klog_add("PAGING", "identity map + CR0.PG/WP enabled");
     proc_init();         /* PIC + PIT 100 Hz, shell becomes task 0 */
+    klog_add("PROC", "scheduler up (PIT 100 Hz)");
     ipc_init();          /* Phase 2: per-process fd tables, pipes, signals */
     auth_init();         /* Phase 4: uid model + audit ring */
 
@@ -237,6 +243,7 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
     }
 
     if (net_init() < 0) {
+        klog_add("NET", "no supported NIC");
         vga_write("net: no supported NIC (e1000 / pcnet / ne2000)\n");
         vga_write("probe: ");
         vga_write(net_probe_log());
@@ -245,6 +252,7 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
     } else {
         /* net_init() has already applied the default IPv4 configuration */
         vga_write("net: ");
+        klog_add("NET", net_adapter_name());
         vga_write(net_adapter_name());
         vga_write(" up (");
         for (int i = 0; i < 4; i++) {
@@ -263,5 +271,6 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
 #ifdef STORAGE_SELFTEST
     storage_selftest();
 #endif
+    klog_add("BOOT", "handing over to shell");
     shell_run();
 }

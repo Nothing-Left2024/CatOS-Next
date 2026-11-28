@@ -111,6 +111,11 @@ static void dirty_clear_all(void) {
     fat_dirty_count = 0;
 }
 
+static void fat_set(uint32_t c, uint32_t v);
+
+/* Public wrapper for fsck: clear one cluster slot in the cache. */
+void fat_release(uint32_t c) { fat_set(c, 0); }
+
 static void fat_set(uint32_t c, uint32_t v) {
     if (c < 2 || c >= max_clus) return;
     uint32_t off = c * 4;

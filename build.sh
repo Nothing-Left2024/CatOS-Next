@@ -135,7 +135,7 @@ $OBJCOPY -O binary build/smp_tramp.pe build/smp_tramp.bin
 $CC -m32 -c boot/smp_tramp_blob.s -o build/smp_tramp_blob.o
 
 if [ -z "$LINK_ONLY" ]; then
-for src in src/kernel.c src/vga.c src/keyboard.c src/rtc.c src/shell.c src/fs.c src/devfs.c src/ata.c src/atapi.c src/fat.c src/iso.c src/vfs.c src/ce.c src/net.c src/builtin_apps.c src/idt.c src/bsod.c src/gdt.c src/paging.c src/proc.c src/job.c src/sync.c src/ipc.c src/auth.c src/syscall.c src/gfx_font.c src/mouse.c src/cde.c src/mm.c src/ksym.c src/pci.c src/ahci.c src/block.c src/part.c src/hwinfo.c src/smp.c src/usb.c src/vol.c src/install.c; do
+for src in src/kernel.c src/vga.c src/keyboard.c src/rtc.c src/shell.c src/fs.c src/devfs.c src/ata.c src/atapi.c src/fat.c src/iso.c src/vfs.c src/ce.c src/net.c src/builtin_apps.c src/idt.c src/bsod.c src/gdt.c src/paging.c src/proc.c src/job.c src/sync.c src/ipc.c src/auth.c src/klog.c src/fsck.c src/recovery.c src/syscall.c src/gfx_font.c src/mouse.c src/cde.c src/mm.c src/ksym.c src/pci.c src/ahci.c src/block.c src/part.c src/hwinfo.c src/smp.c src/usb.c src/vol.c src/install.c; do
     obj="build/$(basename $src .c).o"
     echo "== compiling $src =="
     $CC $CFLAGS -c $src -o $obj
@@ -156,7 +156,7 @@ echo "== linking (PE/COFF) =="
 # is 0x400000.  Harmless: we only objcopy the flat image below.
 # Do NOT add --image-base 0x100000: it makes objcopy emit a 1 MB zero
 # gap at the start of kernel.bin, which breaks the multiboot image.
-LINK_OBJS="build/boot.o build/idt_stub.o build/gdt_stub.o build/syscall_stub.o build/idt.o build/bsod.o build/gdt.o build/kernel.o build/vga.o build/keyboard.o build/rtc.o build/shell.o build/fs.o build/devfs.o build/ata.o build/atapi.o build/fat.o build/iso.o build/vfs.o build/ce.o build/net.o build/builtin_apps.o build/gfx.o build/gfx_font.o build/mouse.o build/cde.o build/mm.o build/ksym.o build/paging.o build/proc.o build/job.o build/sync.o build/ipc.o build/auth.o build/syscall.o build/pci.o build/ahci.o build/block.o build/part.o build/hwinfo.o build/smp.o build/usb.o build/vol.o build/install.o build/smp_tramp_blob.o"
+LINK_OBJS="build/boot.o build/idt_stub.o build/gdt_stub.o build/syscall_stub.o build/idt.o build/bsod.o build/gdt.o build/kernel.o build/vga.o build/keyboard.o build/rtc.o build/shell.o build/fs.o build/devfs.o build/ata.o build/atapi.o build/fat.o build/iso.o build/vfs.o build/ce.o build/net.o build/builtin_apps.o build/gfx.o build/gfx_font.o build/mouse.o build/cde.o build/mm.o build/ksym.o build/paging.o build/proc.o build/job.o build/sync.o build/ipc.o build/auth.o build/klog.o build/fsck.o build/recovery.o build/syscall.o build/pci.o build/ahci.o build/block.o build/part.o build/hwinfo.o build/smp.o build/usb.o build/vol.o build/install.o build/smp_tramp_blob.o"
 $LD -m i386pe -T pe.ld -o build/kernel.pe $LINK_OBJS
 
 # Regenerate the fault-backtrace symbol table from the linked image and

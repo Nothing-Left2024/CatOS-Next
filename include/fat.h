@@ -118,6 +118,9 @@ void fat_sync(void);                        /* flush the cached FAT */
 /* cluster / FAT access (also used for directory walking) */
 uint32_t fat_get(uint32_t clus);
 uint32_t fat_alloc(void);
+/* Free one FAT slot in the cached table (fsck repair).  The caller must
+ * fat_sync() to push it to disk. */
+void     fat_release(uint32_t clus);
 int  fat_read_cluster(uint32_t clus, uint8_t *out);
 int  fat_write_cluster(uint32_t clus, const uint8_t *buf);
 

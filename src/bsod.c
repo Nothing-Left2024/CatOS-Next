@@ -11,6 +11,7 @@
 #include "vga.h"
 #include "ksym.h"
 #include "io.h"
+#include "klog.h"
 #include <stdint.h>
 
 /* ---- serial mirror (headless debugging) ---------------------------- */
@@ -74,6 +75,10 @@ static void bsod_footer(void) {
 void bsod_fault(uint32_t vector, uint32_t err, uint32_t eip, uint32_t cs,
                 uint32_t cr2, uint32_t eax, uint32_t ebx, uint32_t ecx,
                 uint32_t edx, const char *name) {
+    /* Phase 5: record the panic in the persistent log while the filesystem
+     * is still intact, then keep going with the screen dump. */
+    klog_add("PANIC", name ? name : "kernel fault");
+    klog_save();
     ser("\n[BSOD] *** STOP: ");
     { char hb[12]; ser_hex(hb, sizeof(hb), vector); ser(hb); }
     ser("  "); ser(name); ser("\n");
@@ -125,6 +130,8 @@ void bsod_fault(uint32_t vector, uint32_t err, uint32_t eip, uint32_t cs,
 }
 
 void kernel_panic(const char *msg) {
+    klog_add("PANIC", msg ? msg : "(null)");
+    klog_save();
     ser("\n[BSOD] kernel_panic: "); ser(msg ? msg : "(null)"); ser("\n");
     bsod_background("  *** STOP: CatOS kernel panic  ***  ");
     int y = 6;
