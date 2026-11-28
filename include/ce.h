@@ -304,6 +304,9 @@ typedef struct catos_api {
     int      (*fd_pipe)(int out[2]);                /* 0 = ok */
     int      (*fd_kill)(int pid, int sig);
     int      (*fd_signal)(int sig, void *handler);  /* returns old handler */
+
+    /* API 2.17: fork (Phase 3b).  0 in the child, child pid in the parent. */
+    int      (*fork)(void);
 } catos_api_t;
 
 /* install the API table (called once at boot) */

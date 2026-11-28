@@ -5,7 +5,8 @@
 - **完全 32 位**：进入保护模式后不再返回实模式（VGA 模式切换直接编程寄存器）
 - **物理页框分配器 + 内核堆**：解析 multiboot mmap，4 KiB 位图，`kmalloc/kfree`（first-fit + 合并），`mem`/`memtest` 可视化与自检
 - **分页 + ring 3 隔离**：内核恒等映射，每个 CE 进程独立页目录/私有窗口；用户态野指针只会杀掉该进程，shell 存活
-- **抢占式调度**：PIT 100 Hz 时间片轮转，`run`（前台）/`spawn`（后台）/`ps`/`kill`，支持并行跑多个 CE 程序
+- **抢占式调度**：PIT 100 Hz 时间片轮转，`run`（前台）/`spawn`（后台）/`ps`/`kill`，支持并行跑多个 CE 程序；32 进程槽（Phase 3b）
+- **fork()（Phase 3b）**：CE 应用可调 `fork()`，父子获得独立地址空间（深拷贝物理页，写隔离）；`forktest.ce` 验证互不影响。真 COW/按需分页/mmap 尚未实现
 - **同步原语 + 内核线程（Phase 1）**：`atomic_cas` / `spinlock` / `mutex` / `semaphore` / `waitqueue`，
   `kthread_create` 内核线程与进程统一调度，`synctest` 命令验证 20 万次原子计数精确 +
   mutex 真争用 + lockdep 报出故意构造的 AB-BA 死锁
@@ -267,8 +268,8 @@ catos:/$ desktop                   # Win95 风格桌面：双击图标 / Start �
 - 自制 ISO（`make_iso.py`）：ISO9660 + El Torito no-emulation
 
 ## 已知限制
-- 无 `fork()`：`spawn` 只能执行 FAT32 上的 `.ce` 文件；进程固定 8 个槽
-- 无换页/交换，物理内存用尽时 `kmalloc` 直接失败
+- `fork()` 为深拷贝（非 COW），每次 fork 复制全部私有页，内存开销随进程数线性增长；进程上限 32
+- 无换页/交换/按需分页/mmap，物理内存用尽时 `kmalloc` 直接失败
 - TCP 为全局单连接（停止-等待，无滑动窗口/拥塞控制/多连接表）
 - 图形层为双缓冲 + 脏矩形合成；窗口可重叠、可部分出屏，但任务栏永远置顶
 - LFN 最长 255 字符，但 shell 的路径组件限制 47 字符

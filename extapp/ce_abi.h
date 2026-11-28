@@ -271,6 +271,9 @@ typedef struct catos_api {
     int      (*fd_pipe)(int out[2]);
     int      (*fd_kill)(int pid, int sig);
     int      (*fd_signal)(int sig, void *handler);
+
+    /* ---- API 2.17: fork (Phase 3b) -------------------------------- */
+    int      (*fork)(void);       /* 0 in child, pid in parent */
 } catos_api_t;
 
 /* the kernel overwrites this slot before entry; declare it in each app */

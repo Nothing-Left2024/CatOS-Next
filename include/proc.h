@@ -16,7 +16,7 @@
  * that process; the shell survives and reports the exit status.
  */
 
-#define PROC_MAX        8
+#define PROC_MAX        32       /* Phase 3b: room for fork() children */
 #define PROC_KSTACK     8192u
 #define PROC_SLICE      3            /* PIT ticks per time slice (30 ms) */
 
@@ -89,6 +89,14 @@ void     ipc_poll_signals(void);
 /* Phase 3: 1 when a page fault at `cr2` hit the current process' stack
  * guard page (used to print a STACK OVERFLOW diagnostic in idt.c). */
 int      proc_is_guard_fault(uint32_t cr2);
+
+/* ---- Phase 3b: fork ----------------------------------------------- */
+/* Fork the calling process.  Returns the child pid to the parent and 0 to
+ * the child; both resume from the same instruction after the syscall.
+ * `f` is the caller's interrupt frame (its eax becomes the fork result).
+ * The child gets a full physical copy of the address space (no COW yet),
+ * so parent and child writes are isolated. */
+int      proc_fork(frame_t *f);
 
 /* ---- called from the interrupt/syscall front end ------------------ */
 frame_t *proc_tick(frame_t *f);                       /* PIT */

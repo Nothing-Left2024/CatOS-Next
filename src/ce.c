@@ -562,6 +562,9 @@ static int api_fd_dup2(int a, int b)         { return ipc_dup2(a, b); }
 static int api_fd_pipe(int out[2])           { return ipc_pipe(out); }
 static int api_fd_kill(int pid, int sig)     { return ipc_kill(pid, sig); }
 static int api_fd_signal(int sig, void *h)   { return h ? -1 : (int)(uintptr_t)ipc_signal(sig, 0); }
+/* fork is intercepted in syscall.c before the generic table dispatch;
+ * this slot only exists so the stub page builds a trampoline for index. */
+static int api_fork_placeholder(void)        { return -1; }
 static int api_focused_widget(void) { return cde_focused_widget(); }
 static int api_win_resize(int id, int cw, int ch) { return cde_win_resize(id, cw, ch); }
 static int api_win_maximize(int id) { return cde_win_maximize(id); }
@@ -762,7 +765,9 @@ static catos_api_t ce_api = {
     api_guest_owns_input,
     /* API 2.16: fd / pipe / signals */
     api_fd_open, api_fd_close, api_fd_read, api_fd_write,
-    api_fd_dup2, api_fd_pipe, api_fd_kill, api_fd_signal
+    api_fd_dup2, api_fd_pipe, api_fd_kill, api_fd_signal,
+    /* API 2.17: fork */
+    api_fork_placeholder
 };
 
 /* Runtime view of the table for the ring-3 trampoline builder.  Every

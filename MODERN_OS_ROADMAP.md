@@ -12,7 +12,8 @@
 > fork/COW/按需分页/mmap 风险高，留待 3b）。
 > Phase 4 ✅（root/user uid 模型 + login/su/whoami + 敏感命令门控 + /etc/shadow 保护 +
 > audit 审计环，`t_phase4.py` 13/13）—— **里程碑 M4 达成，初期至中期完成**。
-> 下方评分卡保留最初盘点值作基线，已落地项在状态列加 ✅。
+> Phase 3b ✅（fork() + PROC_MAX 32 + 地址空间深拷贝写隔离，`t_phase3b.py` 6/6；
+> COW/按需分页/mmap 仍留待后续）。下方评分卡保留最初盘点值作基线，已落地项加 ✅。
 >
 > 本文对照一份"现代操作系统应具备的能力"清单，逐项核查 CatOS 的**真实实现程度**，
 > 给出差距、分期路线、验收标准与风险。所有结论都落到具体文件或函数；
@@ -50,7 +51,7 @@ GUI 与网络功能已经领先于底层地基，继续堆功能只会放大架�
 | | 同步/互斥 | ◐ ✅ | Phase 1：`atomic_cas`/`spinlock`/`mutex`/`semaphore`/`waitqueue`（`src/sync.c`） |
 | | 死锁处理 | ◐ ✅ | Phase 1：lockdep 式等待图，能报 AB-BA；无自动恢复 |
 | | 物理/虚拟内存 | ◐ | `mm.c` 页框位图 + 堆；`paging.c` 恒等映射 + 每进程 4 MiB 私有窗口 |
-| | 换页/按需分页/COW | ○ | 全量预分配，物理内存耗尽即 `kmalloc` 失败 |
+| | 换页/按需分页/COW | ◐ ✅ | Phase 3a 栈 guard page + 3b fork 深拷贝写隔离；真 COW/按需分页/mmap 仍未做 |
 | | 文件/目录抽象 | ◐ | FAT32 LFN/读写/删除/重命名，脏扇区写回 |
 | | 文件描述符 / 多开文件 | ◐ ✅ | Phase 2a：每进程 8 fd 表 + 4 槽文件缓冲池（原 `g_ent` 单缓冲已拆）；CE ABI 重定向待 2b |
 | | 文件权限 | ○ | 无 uid/gid/权限位，只有 FAT 只读属性未用 |

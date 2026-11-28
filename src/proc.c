@@ -337,6 +337,73 @@ int kthread_create(void (*fn)(void *), void *arg, const char *name) {
     return slot;
 }
 
+/* ------------------------------------------------------------------ */
+/* Phase 3b: fork                                                     */
+/* ------------------------------------------------------------------ */
+
+int proc_fork(frame_t *f) {
+    if (!started) return -1;
+    int slot = free_slot();
+    if (slot < 0) return -2;
+
+    proc_t *parent = &procs[current];
+    proc_t *child = &procs[slot];
+
+    /* Snapshot the parent descriptor, then give the child fresh identity.
+     * PROC_MAX grew to 32 so fork children have slots to land in.  Use the
+     * byte-loop copier rather than a struct assignment: a 4 KiB proc_t
+     * assignment makes MinGW emit memcpy() + __chkstk_ms(), which do not
+     * exist in this freestanding kernel. */
+    mem_copy(child, parent, sizeof(proc_t));
+    child->pid = slot;
+    child->state = PROC_RUNNING;      /* not READY until the frame is built */
+    child->parent = current;
+    child->npages = 0;
+    child->wait_target = 0;
+
+    uint32_t pt = 0;
+    child->pd = paging_new_pd(&pt);
+    if (!child->pd) { child->state = PROC_FREE; return -3; }
+
+    /* Deep-copy every present page in the parent's private 4 MiB window.
+     * Traversing the page table (rather than p->pages[]) also captures the
+     * syscall stub page and any heap pages the bump allocator mapped. */
+    uint32_t *ppd = (uint32_t *)parent->pd;
+    uint32_t pde = ppd[USER_BASE >> 22];
+    if (!(pde & PAGE_PRESENT)) { proc_reap(slot); return -4; }
+    uint32_t *ppt = (uint32_t *)(pde & 0xFFFFF000u);
+    for (int i = 0; i < 1024; i++) {
+        uint32_t pte = ppt[i];
+        if (!(pte & PAGE_PRESENT)) continue;
+        uint32_t phys = pte & 0xFFFFF000u;
+        void *np = pfa_alloc0();
+        if (!np) { proc_reap(slot); return -5; }
+        mem_copy(np, (void *)phys, MM_PAGE_SIZE);
+        uint32_t va = USER_BASE + (uint32_t)i * MM_PAGE_SIZE;
+        if (paging_map(child->pd, va, (uint32_t)np, pte & 0xFFFu) != 0 ||
+            child->npages >= (int)(sizeof(child->pages) / sizeof(child->pages[0]))) {
+            pfa_free(np);
+            proc_reap(slot);
+            return -6;
+        }
+        child->pages[child->npages++] = (uint32_t)np;
+    }
+
+    /* The child needs its own kernel stack holding a copy of the syscall
+     * frame.  eax=0 is the fork() result that resumes in the child. */
+    child->kstack_top = (uint32_t)kstacks[slot] + PROC_KSTACK;
+    uint32_t frame_sz = (sizeof(frame_t) + 15u) & ~15u;
+    frame_t *cf = (frame_t *)(child->kstack_top - frame_sz);
+    *cf = *f;
+    cf->eax = 0;
+    child->esp = (uint32_t)cf;
+
+    child->state = PROC_READY;
+    dbg("[fork] parent="); dbg_dec((uint32_t)current);
+    dbg(" child="); dbg_dec((uint32_t)slot); dbg("\n");
+    return slot;
+}
+
 void proc_block_current(void) {
     procs[current].state = PROC_BLOCKED;
     /* The PIT will see BLOCKED and switch away on the very next tick.

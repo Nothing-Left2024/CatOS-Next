@@ -88,6 +88,16 @@ frame_t *syscall_dispatch(frame_t *f) {
     int idx_exec = CE_API_INDEX(exec);
     int idx_alloc = CE_API_INDEX(alloc);
     int idx_free = CE_API_INDEX(free);
+    int idx_fork = CE_API_INDEX(fork);
+
+    if ((int)nr == idx_fork) {
+        /* fork cannot use the generic table dispatch: it creates a second
+         * address space and frame.  The child's frame (eax=0) is installed
+         * by proc_fork; the parent resumes here with eax=child pid. */
+        int child = proc_fork(f);
+        f->eax = (uint32_t)child;
+        return f;
+    }
 
     if ((int)nr == idx_exit) {
         return proc_exit_current(f, (int)args[0]);
