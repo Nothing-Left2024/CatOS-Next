@@ -86,6 +86,10 @@ int      proc_get_wait_target(int pid);
 /* Phase 2: signal polling lives in ipc.c, called from the PIT tick. */
 void     ipc_poll_signals(void);
 
+/* Phase 3: 1 when a page fault at `cr2` hit the current process' stack
+ * guard page (used to print a STACK OVERFLOW diagnostic in idt.c). */
+int      proc_is_guard_fault(uint32_t cr2);
+
 /* ---- called from the interrupt/syscall front end ------------------ */
 frame_t *proc_tick(frame_t *f);                       /* PIT */
 frame_t *proc_exit_current(frame_t *f, int code);     /* exit() syscall */

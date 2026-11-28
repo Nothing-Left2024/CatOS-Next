@@ -123,6 +123,22 @@ static frame_t *exception_dispatch(frame_t *f) {
      * process: the page tables guarantee it cannot have corrupted anyone
      * else, so the shell just sees an exit status. */
     if ((f->cs & 3) == 3 || proc_current_pid() > 0) {
+        /* Phase 3: distinguish a stack-overflow hit on the unmapped guard
+         * page from an ordinary wild pointer.  Both kill the process, but
+         * the diagnostic must name the real cause. */
+        if (f->vector == 14) {
+            uint32_t cr2;
+            __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+            if (proc_is_guard_fault(cr2)) {
+                ser("[exc] STACK OVERFLOW (guard page) pid=");
+                {
+                    uint32_t pid = (uint32_t)proc_current_pid();
+                    ser_dec(pid);
+                }
+                ser("\n");
+                return proc_kill_current(f, "STACK OVERFLOW", f->err);
+            }
+        }
         return proc_kill_current(f, ex_name((int)f->vector), f->err);
     }
 

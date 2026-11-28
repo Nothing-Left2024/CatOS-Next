@@ -359,6 +359,17 @@ int proc_get_wait_target(int pid) {
     return 0;
 }
 
+int proc_is_guard_fault(uint32_t cr2) {
+    if (current <= 0) return 0;
+    /* A single guard page can be stepped over by one large stack frame:
+     * the touching address (often the far end of a local array) lands a
+     * little below the guard page.  Widen the diagnostic window by a page;
+     * this high unmapped band is only ever reached by a downward-growing
+     * stack.  Wild pointers (e.g. 0x40000000) are far above USER_LIMIT and
+     * are never mistaken for overflow. */
+    return (cr2 >= USER_GUARD_PAGE - MM_PAGE_SIZE && cr2 < USER_STACK_TOP);
+}
+
 frame_t *proc_exit_current(frame_t *f, int code) {
     (void)f;
     procs[current].state = PROC_ZOMBIE;
@@ -501,7 +512,10 @@ int proc_spawn(const char *path, int argc, char **argv) {
     /* user heap lives between the image and the stack */
     p->heap_brk    = USER_BASE + npages * MM_PAGE_SIZE;
     p->heap_mapped = p->heap_brk;
-    p->heap_end    = USER_STACK_TOP - USER_STACK_SIZE;
+    /* Phase 3: stop the heap one page short of the stack so the gap is an
+     * unmapped guard page.  A stack overflow lands there and faults with a
+     * diagnostic instead of silently walking into the heap. */
+    p->heap_end    = USER_GUARD_PAGE;
 
     /* install the API table pointer into the image */
     {

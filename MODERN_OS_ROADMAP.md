@@ -7,7 +7,9 @@
 > `synctest` 内核自检全绿）；
 > Phase 2 ✅（2a：每进程 fd 表 + 4 槽文件缓冲区 + pipe + dup2 + 信号基础，`iptest` 11/11；
 > 2b：CE ABI 2.16 尾部追加 fd/pipe/signal，`iptest_ce.ce` ring3 侧 7/7，旧 ABI 槽位不变）。
-> shell 的 `>` 重定向与消息队列/命名管道仍待后续。下方评分卡保留最初盘点值作基线，
+> shell 的 `>` 重定向与消息队列/命名管道仍待后续。
+> Phase 3a ✅（用户栈 guard page：栈溢出诊断 STACK OVERFLOW 而非踩堆，`t_phase3.py` 5/5；
+> fork/COW/按需分页/mmap 风险高，留待 3b）。下方评分卡保留最初盘点值作基线，
 > 已落地项在状态列加 ✅。
 >
 > 本文对照一份"现代操作系统应具备的能力"清单，逐项核查 CatOS 的**真实实现程度**，
@@ -70,7 +72,7 @@ GUI 与网络功能已经领先于底层地基，继续堆功能只会放大架�
 | | 文件权限 | ○ | 无 |
 | | 审计/最小权限 | ○ | 无审计日志；所有 syscall 对 ring3 开放 |
 | **4 可靠性** | CPU 异常处理 | ● | 0–31 向量全分发，BSOD 符号化 + COM1 镜像 |
-| | 用户态异常隔离 | ● | 用户态 fault 只杀进程，shell 存活（`crashtest` 验证） |
+| | 用户态异常隔离 | ● ✅ | 用户态 fault 只杀进程，shell 存活（`crashtest`）；Phase 3a 加栈溢出 STACK OVERFLOW 诊断 |
 | | 内核异常恢复 | ○ | 内核 fault 即蓝屏停机，无恢复 |
 | | 日志系统 | ◐ | 串口/VGA 即时输出，无持久化 syslog |
 | | 崩溃一致性 | ○ | 见上（无 journal） |

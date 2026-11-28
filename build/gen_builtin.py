@@ -34,6 +34,7 @@ FILES = [
     ("/bin/win_demo.ce", os.path.join(ROOT, "extapp", "bin", "win_demo.ce")),
     ("/bin/desktop.ce",  os.path.join(ROOT, "extapp", "bin", "desktop.ce")),
     ("/bin/iptest_ce.ce",os.path.join(ROOT, "extapp", "bin", "iptest_ce.ce")),
+    ("/bin/stackguard.ce",os.path.join(ROOT, "extapp", "bin", "stackguard.ce")),
     ("/bin/sh.ce",       os.path.join(ROOT, "extapp", "bin", "sh.ce")),
     ("/bin/nasm.ce",     os.path.join(ROOT, "extapp", "bin", "nasm.ce")),
     ("/bin/gcc.ce",      os.path.join(ROOT, "extapp", "bin", "gcc.ce")),

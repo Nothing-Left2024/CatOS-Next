@@ -28,6 +28,10 @@
 #define USER_EXIT_STUB  0x23FFF00u        /* "exit(0)" trampoline */
 #define USER_STACK_TOP  0x2388000u
 #define USER_STACK_SIZE 0x8000u           /* 32 KiB */
+/* Phase 3: one unmapped page below the stack.  The user heap stops here,
+ * so an overflowing stack hits an absent page and raises #PF (diagnosed as
+ * STACK OVERFLOW) instead of silently corrupting the heap. */
+#define USER_GUARD_PAGE (USER_STACK_TOP - USER_STACK_SIZE - 4096u)
 
 void     paging_init(void);
 int      paging_enabled(void);
