@@ -5,8 +5,9 @@
 > **实施进度**：Phase 0 ✅（文档校准 + `make test` 冒烟底座 + 极简断言框架）；
 > Phase 1 ✅（atomic CAS / spinlock / mutex / semaphore / waitqueue / kthread / lockdep，
 > `synctest` 内核自检全绿）；
-> Phase 2a ✅（每进程 fd 表 + 4 槽文件缓冲区 + pipe + dup2 + 信号基础，`iptest` 11/11 全绿；
-> CE ABI 2.16 追加与 shell 重定向改 dup2 留待 2b）。下方评分卡保留最初盘点值作基线，
+> Phase 2 ✅（2a：每进程 fd 表 + 4 槽文件缓冲区 + pipe + dup2 + 信号基础，`iptest` 11/11；
+> 2b：CE ABI 2.16 尾部追加 fd/pipe/signal，`iptest_ce.ce` ring3 侧 7/7，旧 ABI 槽位不变）。
+> shell 的 `>` 重定向与消息队列/命名管道仍待后续。下方评分卡保留最初盘点值作基线，
 > 已落地项在状态列加 ✅。
 >
 > 本文对照一份"现代操作系统应具备的能力"清单，逐项核查 CatOS 的**真实实现程度**，

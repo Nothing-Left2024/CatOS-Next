@@ -293,6 +293,17 @@ typedef struct catos_api {
     /* API 2.15: guest input ownership.  1 while a hosted program's window
      * is highlighted: the desktop must not touch shared CDE widgets then. */
     int      (*cde_guest_owns_input)(void);
+
+    /* API 2.16: fd / pipe / signals (Phase 2).  Appended at the end so all
+     * older .ce binaries keep their slot indices. */
+    int      (*fd_open)(const char *path);          /* -> fd, -1 on error */
+    int      (*fd_close)(int fd);
+    int      (*fd_read)(int fd, char *buf, int max);
+    int      (*fd_write)(int fd, const char *buf, int len);
+    int      (*fd_dup2)(int oldfd, int newfd);
+    int      (*fd_pipe)(int out[2]);                /* 0 = ok */
+    int      (*fd_kill)(int pid, int sig);
+    int      (*fd_signal)(int sig, void *handler);  /* returns old handler */
 } catos_api_t;
 
 /* install the API table (called once at boot) */

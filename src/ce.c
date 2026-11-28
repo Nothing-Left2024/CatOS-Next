@@ -11,6 +11,7 @@
 #include "io.h"
 #include "paging.h"
 #include "proc.h"
+#include "ipc.h"
 #include "job.h"
 #include "shell.h"
 
@@ -549,6 +550,18 @@ static void api_widget_style(int id, int style) { cde_widget_style(id, style); }
 static void api_set_prompt(int id, const char *t) { cde_set_prompt(id, t); }
 static void api_poweroff(void) { power_off(); }
 static int api_guest_owns_input(void) { return cde_guest_owns_input(); }
+
+/* API 2.16: fd / pipe / signals.  A CE handler pointer is a ring-3 address
+ * and cannot be invoked from the PIT in ring 0, so fd_signal only accepts 0
+ * (clear); real handlers are a kernel-side privilege for now. */
+static int api_fd_open(const char *path)     { return ipc_open_file(path, 0); }
+static int api_fd_close(int fd)              { return ipc_close(fd); }
+static int api_fd_read(int fd, char *b, int n){ return ipc_read(fd, b, n); }
+static int api_fd_write(int fd, const char *b, int n) { return ipc_write(fd, b, n); }
+static int api_fd_dup2(int a, int b)         { return ipc_dup2(a, b); }
+static int api_fd_pipe(int out[2])           { return ipc_pipe(out); }
+static int api_fd_kill(int pid, int sig)     { return ipc_kill(pid, sig); }
+static int api_fd_signal(int sig, void *h)   { return h ? -1 : (int)(uintptr_t)ipc_signal(sig, 0); }
 static int api_focused_widget(void) { return cde_focused_widget(); }
 static int api_win_resize(int id, int cw, int ch) { return cde_win_resize(id, cw, ch); }
 static int api_win_maximize(int id) { return cde_win_maximize(id); }
@@ -746,7 +759,10 @@ static catos_api_t ce_api = {
     /* API 2.14: widget look + real power off */
     api_widget_style, api_set_prompt, api_poweroff,
     /* API 2.15: guest input ownership */
-    api_guest_owns_input
+    api_guest_owns_input,
+    /* API 2.16: fd / pipe / signals */
+    api_fd_open, api_fd_close, api_fd_read, api_fd_write,
+    api_fd_dup2, api_fd_pipe, api_fd_kill, api_fd_signal
 };
 
 /* Runtime view of the table for the ring-3 trampoline builder.  Every

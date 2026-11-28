@@ -260,6 +260,17 @@ typedef struct catos_api {
      * 1 while a hosted program's window is highlighted.  The desktop must
      * stay off the shared CDE widgets in that frame. */
     int      (*cde_guest_owns_input)(void);
+
+    /* ---- API 2.16: fd / pipe / signals (Phase 2) --------------------
+     * Appended at the end so all older .ce binaries keep their slots. */
+    int      (*fd_open)(const char *path);
+    int      (*fd_close)(int fd);
+    int      (*fd_read)(int fd, char *buf, int max);
+    int      (*fd_write)(int fd, const char *buf, int len);
+    int      (*fd_dup2)(int oldfd, int newfd);
+    int      (*fd_pipe)(int out[2]);
+    int      (*fd_kill)(int pid, int sig);
+    int      (*fd_signal)(int sig, void *handler);
 } catos_api_t;
 
 /* the kernel overwrites this slot before entry; declare it in each app */
