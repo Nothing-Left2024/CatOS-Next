@@ -100,6 +100,14 @@ static void ser_dec(uint32_t v) {
 }
 
 static frame_t *exception_dispatch(frame_t *f) {
+    /* Phase 3b-2: a write to a copy-on-write page is routine, not a fault.
+     * Handle it before the diagnostic channel so normal forks stay quiet;
+     * a real fault still falls through to the dump below. */
+    if (f->vector == 14 && (f->cs & 3) == 3) {
+        uint32_t cow_cr2;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cow_cr2));
+        if (proc_handle_cow_fault(cow_cr2, f->err)) return f;
+    }
     ser("\n[exc] vec=");   ser_dec(f->vector);
     ser(" err=");           ser_hex(f->err);
     ser(" eip=");           ser_hex(f->eip);

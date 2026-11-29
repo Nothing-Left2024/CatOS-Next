@@ -20,6 +20,9 @@
 #define PAGE_PRESENT 0x001u
 #define PAGE_RW      0x002u
 #define PAGE_USER    0x004u
+/* Software bit (x86 AVL bit 9): the page is shared copy-on-write.  A
+ * write raises #PF; proc_handle_cow_fault() then makes a private copy. */
+#define PAGE_COW     0x200u
 
 #define USER_BASE       0x2000000u        /* CE_LOAD_BASE */
 #define USER_WINDOW     0x00400000u       /* one page table covers 4 MiB */

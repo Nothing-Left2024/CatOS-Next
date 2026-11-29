@@ -97,6 +97,10 @@ int      proc_is_guard_fault(uint32_t cr2);
  * The child gets a full physical copy of the address space (no COW yet),
  * so parent and child writes are isolated. */
 int      proc_fork(frame_t *f);
+/* Phase 3b-2: handle a write fault on a copy-on-write page.  Returns 1
+ * when the page was copied (the caller must retry the instruction), 0
+ * when this was not a COW fault (caller falls through to kill/panic). */
+int      proc_handle_cow_fault(uint32_t cr2, uint32_t err);
 
 /* ---- called from the interrupt/syscall front end ------------------ */
 frame_t *proc_tick(frame_t *f);                       /* PIT */

@@ -118,6 +118,22 @@ static int user_write(uint32_t pd, uint32_t vaddr, const void *src, uint32_t len
     return 0;
 }
 
+/* Phase 3b-2: reference count for user pages that may be shared by COW.
+ * A page is freed only when the last mapping drops it. */
+static uint8_t page_ref[MM_MAX_PAGES];
+
+static void page_get(uint32_t phys) {
+    uint32_t i = phys >> MM_PAGE_SHIFT;
+    if (i < MM_MAX_PAGES && page_ref[i] < 255) page_ref[i]++;
+}
+
+static void page_put(uint32_t phys) {
+    uint32_t i = phys >> MM_PAGE_SHIFT;
+    if (i >= MM_MAX_PAGES) return;
+    if (page_ref[i] > 0) page_ref[i]--;
+    if (page_ref[i] == 0) pfa_free((void *)phys);
+}
+
 static int alloc_user_page(proc_t *p, uint32_t vaddr, uint32_t flags) {
     if (p->npages >= (int)(sizeof(p->pages) / sizeof(p->pages[0]))) return -1;
     void *pg = pfa_alloc0();
@@ -126,6 +142,7 @@ static int alloc_user_page(proc_t *p, uint32_t vaddr, uint32_t flags) {
         pfa_free(pg);
         return -1;
     }
+    page_ref[((uint32_t)pg) >> MM_PAGE_SHIFT] = 1;
     p->pages[p->npages++] = (uint32_t)pg;
     return 0;
 }
@@ -232,7 +249,7 @@ frame_t *proc_tick(frame_t *f) {
 
 static void proc_reap(int slot) {
     proc_t *p = &procs[slot];
-    for (int i = 0; i < p->npages; i++) pfa_free((void *)p->pages[i]);
+    for (int i = 0; i < p->npages; i++) page_put(p->pages[i]);
     p->npages = 0;
     if (p->pd && !p->is_thread) paging_free_pd(p->pd);
     p->pd = 0;
@@ -366,9 +383,10 @@ int proc_fork(frame_t *f) {
     child->pd = paging_new_pd(&pt);
     if (!child->pd) { child->state = PROC_FREE; return -3; }
 
-    /* Deep-copy every present page in the parent's private 4 MiB window.
-     * Traversing the page table (rather than p->pages[]) also captures the
-     * syscall stub page and any heap pages the bump allocator mapped. */
+    /* Phase 3b-2: share every present page read-only and tag it COW.  The
+     * first write from either side takes a private copy in the fault
+     * handler, so the observable behaviour is the same as the old deep copy
+     * but fork no longer allocates a whole address space up front. */
     uint32_t *ppd = (uint32_t *)parent->pd;
     uint32_t pde = ppd[USER_BASE >> 22];
     if (!(pde & PAGE_PRESENT)) { proc_reap(slot); return -4; }
@@ -377,17 +395,19 @@ int proc_fork(frame_t *f) {
         uint32_t pte = ppt[i];
         if (!(pte & PAGE_PRESENT)) continue;
         uint32_t phys = pte & 0xFFFFF000u;
-        void *np = pfa_alloc0();
-        if (!np) { proc_reap(slot); return -5; }
-        mem_copy(np, (void *)phys, MM_PAGE_SIZE);
         uint32_t va = USER_BASE + (uint32_t)i * MM_PAGE_SIZE;
-        if (paging_map(child->pd, va, (uint32_t)np, pte & 0xFFFu) != 0 ||
+        uint32_t flags = (pte & 0xFFFu) | PAGE_COW;
+        flags &= ~PAGE_RW;                      /* read-only until copied */
+
+        if (paging_map(child->pd, va, phys, flags) != 0 ||
             child->npages >= (int)(sizeof(child->pages) / sizeof(child->pages[0]))) {
-            pfa_free(np);
             proc_reap(slot);
             return -6;
         }
-        child->pages[child->npages++] = (uint32_t)np;
+        ppt[i] = phys | flags;                  /* parent loses write too */
+        __asm__ volatile ("invlpg (%0)" :: "r"(va) : "memory");
+        page_get(phys);
+        child->pages[child->npages++] = phys;
     }
 
     /* The child needs its own kernel stack holding a copy of the syscall
@@ -404,6 +424,46 @@ int proc_fork(frame_t *f) {
     dbg(" child="); dbg_dec((uint32_t)slot); dbg("\n");
     klog_add("FORK", child->name);
     return slot;
+}
+
+/* Phase 3b-2: copy-on-write write fault.  Called from the #PF path with
+ * CR2 and the error code; returns 1 when the instruction should be retried. */
+int proc_handle_cow_fault(uint32_t cr2, uint32_t err) {
+    if (current <= 0) return 0;
+    if (!(err & 2)) return 0;                    /* not a write fault */
+    if (cr2 < USER_BASE || cr2 >= USER_LIMIT) return 0;
+
+    proc_t *p = &procs[current];
+    if (!p->pd) return 0;
+    uint32_t *pd = (uint32_t *)p->pd;
+    uint32_t pde = pd[USER_BASE >> 22];
+    if (!(pde & PAGE_PRESENT)) return 0;
+    uint32_t *pt = (uint32_t *)(pde & 0xFFFFF000u);
+    uint32_t idx = (cr2 >> 12) & 0x3FFu;
+    uint32_t pte = pt[idx];
+    if (!(pte & PAGE_PRESENT) || !(pte & PAGE_COW)) return 0;
+
+    uint32_t old = pte & 0xFFFFF000u;
+    void *np = pfa_alloc0();
+    if (!np) return 0;                           /* let the fault path kill it */
+    mem_copy(np, (void *)old, MM_PAGE_SIZE);
+
+    uint32_t flags = (pte & 0xFFFu) | PAGE_RW;
+    flags &= ~PAGE_COW;
+    pt[idx] = ((uint32_t)np & 0xFFFFF000u) | flags;
+    page_ref[((uint32_t)np) >> MM_PAGE_SHIFT] = 1;
+
+    if (p->npages < (int)(sizeof(p->pages) / sizeof(p->pages[0]))) {
+        p->pages[p->npages++] = (uint32_t)np;
+    } else {
+        pfa_free(np);                            /* table full: keep shared */
+        pt[idx] = pte;
+        return 0;
+    }
+
+    page_put(old);                               /* drop this side's share */
+    __asm__ volatile ("invlpg (%0)" :: "r"(cr2) : "memory");
+    return 1;
 }
 
 void proc_block_current(void) {

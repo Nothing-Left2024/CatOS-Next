@@ -6,7 +6,9 @@
 - **物理页框分配器 + 内核堆**：解析 multiboot mmap，4 KiB 位图，`kmalloc/kfree`（first-fit + 合并），`mem`/`memtest` 可视化与自检
 - **分页 + ring 3 隔离**：内核恒等映射，每个 CE 进程独立页目录/私有窗口；用户态野指针只会杀掉该进程，shell 存活
 - **抢占式调度**：PIT 100 Hz 时间片轮转，`run`（前台）/`spawn`（后台）/`ps`/`kill`，支持并行跑多个 CE 程序；32 进程槽（Phase 3b）
-- **fork()（Phase 3b）**：CE 应用可调 `fork()`，父子获得独立地址空间（深拷贝物理页，写隔离）；`forktest.ce` 验证互不影响。真 COW/按需分页/mmap 尚未实现
+- **fork() + COW（Phase 3b）**：CE 应用可调 `fork()`；父子共享只读页，任一方写入时
+  由 #PF 复制私有副本（引用计数保证退出一致）。单次 fork 约 12 页而非整份地址空间；
+  `forktest.ce` 验证写隔离。按需分页/mmap 尚未实现
 - **同步原语 + 内核线程（Phase 1）**：`atomic_cas` / `spinlock` / `mutex` / `semaphore` / `waitqueue`，
   `kthread_create` 内核线程与进程统一调度，`synctest` 命令验证 20 万次原子计数精确 +
   mutex 真争用 + lockdep 报出故意构造的 AB-BA 死锁
