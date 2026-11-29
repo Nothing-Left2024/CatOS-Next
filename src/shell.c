@@ -31,6 +31,9 @@
 #include "journal.h"
 #include "recovery.h"
 #include "sysmode.h"
+#include "bootsplash.h"
+#include "bootselect.h"
+#include "version.h"
 
 /* ---------- tiny libc ---------- */
 static void dbg(const char *s) {
@@ -124,6 +127,7 @@ static const help_cmd_t help_cmds[] = {
     { "fsck",            "read-only FAT32 consistency check (Phase 5)",   1 },
     { "journal",         "metadata journal status (Phase 5d)",            1 },
     { "nettcp",          "TCP connection table (4 slots, Phase 6b)",      1 },
+    { "version",         "kernel version + installed volume version",     1 },
     { "jtest",           "stage an uncommitted txn then reboot (root)",   1 },
     { "users",           "list accounts (persistent /etc/passwd)",        1 },
     { "useradd N [PW]",  "create an account + /home/N (root)",            1 },
@@ -710,6 +714,28 @@ static void cmd_passwd(const char *arg) {
 
 static void cmd_audit(void) {
     audit_dump();
+}
+
+/* Phase 8: kernel + volume version. */
+static void cmd_version(void) {
+    vga_write("CatOS ");
+    vga_write(CATOS_VERSION);
+    vga_write(" (build ");
+    print_int(CATOS_VERSION_NUM);
+    vga_write(")\n");
+    if (!fs_fs_ready()) { vga_write("no volume mounted\n"); return; }
+    {
+        char buf[24];
+        int n = fs_read_text("/etc/version", buf, (int)sizeof(buf) - 1);
+        if (n > 0) {
+            buf[n] = 0;
+            vga_write("volume /etc/version: ");
+            vga_write(buf);
+            vga_write("  (installed by setup)\n");
+        } else {
+            vga_write("volume /etc/version: missing - run install to tag it\n");
+        }
+    }
 }
 
 /* Phase 6b: TCP connection table. */
@@ -2175,10 +2201,40 @@ static void storage_boot_status(void) {
 void shell_run(void) {
     mbi = (multiboot_info_t *)multiboot_info_ptr;
 
-    vga_clear();
+    bootsplash_step(100, "starting the shell");
+    bootsplash_done();               /* clean console for the banner */
     dbg("[sh] clear\n");
     fs_init();
     dbg("[sh] fs_init\n");
+    /* Boot selection: if any disk already carries an installed CatOS, use it
+     * instead of the live/RAM fallback, and report the version so an older
+     * install cannot silently shadow a newer CD. */
+    {
+        bootsel_t bs;
+        if (bootselect_probe(&bs)) {
+            if ((!fs_fs_ready() || block_is_ramdisk() ||
+                 block_cur_disk() != bs.disk) &&
+                fs_switch_disk(bs.disk) == 0) {
+                vga_write("boot: using the installed system on /dev/");
+                vga_write(fs_volume_name());
+                vga_write("\n");
+            }
+            vga_write("boot: installed version 0.");
+            print_int(bs.version);
+            vga_write(" (this medium is 0.");
+            print_int(CATOS_VERSION_NUM);
+            vga_write(")");
+            if (bs.version == 0)
+                vga_write("  [no /etc/version: unknown, install to tag it]");
+            else if (bs.version < CATOS_VERSION_NUM)
+                vga_write("  [older: run install to upgrade]");
+            vga_write("\n");
+            klog_add("BOOT", "using installed system");
+        } else {
+            vga_write("boot: no installed CatOS on any disk - running live\n");
+            klog_add("BOOT", "no installed system found");
+        }
+    }
     /* A disk that was never partitioned/format-ted (brand new QEMU/VMware
      * SATA disk) has nothing to mount, so every file command would fail.
      * Create the volume on the spot -- nothing can be lost on a disk with
@@ -2353,6 +2409,7 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "fsck"))       cmd_fsck(arg);
         else if (!strcmp_(cmd, "journal"))    cmd_journal();
         else if (!strcmp_(cmd, "nettcp"))     cmd_nettcp();
+        else if (!strcmp_(cmd, "version"))    cmd_version();
         else if (!strcmp_(cmd, "jtest"))      cmd_jtest();
         else if (!strcmp_(cmd, "ps"))         { vga_page_begin(); proc_list(); vga_page_end(); }
         else if (!strcmp_(cmd, "kill"))        cmd_kill(arg);

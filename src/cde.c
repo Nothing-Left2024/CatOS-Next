@@ -2468,9 +2468,20 @@ int cde_poll_event(cde_event_t *ev) {
         return 1;
     }
     if (guest_mode && guest_quit) {
-        ev->type = CDE_EVT_QUIT; ev->widget = -1; ev->tag = 0;
-        ev->x = ev->y = ev->buttons = ev->key = ev->index = 0;
-        return 1;
+        /* Only the HOSTED PROGRAM is being asked to quit.  The desktop owns
+         * the host window and polls this same shared state from another
+         * process; handing it CDE_EVT_QUIT made it set quit=1 and exit,
+         * leaving guest_mode/guest_fb behind -- after which the shell looked
+         * frozen because every later cde_enter() saw a guest already
+         * attached.  The desktop just keeps dispatching; guest_pump() ends
+         * the session once the program is really gone. */
+        /* guest_host_pid is the HOST process (whoever called
+         * cde_guest_begin), so the quit belongs to the OTHER side. */
+        if (guest_host_pid > 0 && proc_current_pid() != guest_host_pid) {
+            ev->type = CDE_EVT_QUIT; ev->widget = -1; ev->tag = 0;
+            ev->x = ev->y = ev->buttons = ev->key = ev->index = 0;
+            return 1;
+        }
     }
 
     /* Input ownership follows the highlighted window, not merely the fact

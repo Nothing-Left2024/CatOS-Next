@@ -13,6 +13,7 @@
 #include "auth.h"
 #include "klog.h"
 #include "sysmode.h"
+#include "bootsplash.h"
 #include "block.h"
 #include "part.h"
 #include "fat.h"
@@ -160,23 +161,31 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
     }
 
     vga_init();
+    bootsplash_init();   /* startup screen with a progress bar */
     serial_init();       /* COM1 115200 8N1 before any diagnostic */
     klog_init();         /* Phase 5: dmesg ring (before anything logs) */
     sysmode_init();      /* default to live until a volume is inspected */
     klog_add("BOOT", "CatOS kernel_main entered");
     mm_init(mb_info);    /* page allocator over the multiboot memory map */
     klog_add("MM", "page allocator ready");
+    bootsplash_step(14, "reading the memory map");
     kheap_init();        /* kernel heap: reserved 16 MiB arena at 64 MiB */
+    bootsplash_step(22, "setting up the kernel heap");
     gdt_init();          /* flat GDT + TSS (user segments, kernel stack) */
+    bootsplash_step(30, "GDT / TSS");
     idt_init();          /* catch CPU exceptions instead of triple-faulting */
     idt_enable_syscall_gate();   /* int 0x80 reachable from ring 3 */
+    bootsplash_step(38, "interrupts + syscall gate");
     kb_init();
     paging_init();       /* identity-map the kernel, add CR3/CR0.PG */
     klog_add("PAGING", "identity map + CR0.PG/WP enabled");
+    bootsplash_step(46, "paging");
     proc_init();         /* PIC + PIT 100 Hz, shell becomes task 0 */
     klog_add("PROC", "scheduler up (PIT 100 Hz)");
+    bootsplash_step(54, "scheduler");
     ipc_init();          /* Phase 2: per-process fd tables, pipes, signals */
     auth_init();         /* Phase 4: uid model + audit ring */
+    bootsplash_step(62, "ipc + accounts");
 
     /* Storage stack: pick AHCI (SATA) or legacy ATA, then parse the
      * partition table so that /dev/hdaN nodes exist before the shell
@@ -186,11 +195,13 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
      * so the normal FAT32 path (and therefore /bin apps, the editor and the
      * desktop) works from the CD with either no drive or a blank one. */
     block_init();
+    bootsplash_step(72, "storage");
 
     /* USB mass storage becomes more hdN disks (UHCI + Bulk-Only).  It runs
      * before the partition scan so a stick plugged in at boot shows up in
      * /dev and can be formatted/installed like any other drive. */
     usb_init();
+    bootsplash_step(78, "usb");
     if (usb_msc_count() > 0) {
         vga_write("usb: ");
         vga_putc((char)('0' + (usb_msc_count() > 9 ? 9 : usb_msc_count())));
@@ -244,6 +255,7 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
         vga_write("\n");
     }
 
+    bootsplash_step(88, "network");
     if (net_init() < 0) {
         klog_add("NET", "no supported NIC");
         vga_write("net: no supported NIC (e1000 / pcnet / ne2000)\n");
@@ -273,6 +285,7 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
 #ifdef STORAGE_SELFTEST
     storage_selftest();
 #endif
+    bootsplash_step(96, "filesystem");
     klog_add("BOOT", "handing over to shell");
     shell_run();
 }

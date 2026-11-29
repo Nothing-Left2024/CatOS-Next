@@ -17,6 +17,7 @@
 #include "keyboard.h"
 #include "proc.h"
 #include "fs.h"
+#include "version.h"
 #include "fat.h"
 #include "part.h"
 #include "block.h"
@@ -388,6 +389,15 @@ static void do_install(void) {
     fs_mkdir("/var/log");
     fs_mkdir("/root");
     fs_mkdir("/etc");
+    /* Boot selector reads this back to compare versions. */
+    {
+        #define BS_STR2(x) #x
+        #define BS_STR(x)  BS_STR2(x)
+        static const char vnum[] = BS_STR(CATOS_VERSION_NUM);
+        fs_write_raw("/etc/version", vnum, sizeof(vnum) - 1);
+        #undef BS_STR
+        #undef BS_STR2
+    }
     if (st_mark) {
         /* The fourth argument is the byte count: passing 0 here created
          * SYSTEM.TXT as an empty file, so a freshly installed disk had a
