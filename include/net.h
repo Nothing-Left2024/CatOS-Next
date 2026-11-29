@@ -71,6 +71,8 @@ int  net_selftest(char *out, int max);                  /* `nettest` report */
 /* Number of slots whose state is not idle, and a one-line table dump. */
 int  net_tcp_conn_active(void);
 int  net_tcp_conn_dump(char *out, int max);
+/* Phase 15: verify the retransmission timer without a peer. */
+int  net_tcp_selftest(char *out, int cap);
 int  sock_open(void);
 int  sock_connect(int fd, const char *host, int port);
 int  sock_send(int fd, const void *buf, int len);

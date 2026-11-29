@@ -14,6 +14,7 @@
  * =====================================================================*/
 #include <stdint.h>
 #include "net.h"
+#include "klog.h"
 #include "paging.h"
 #include "proc.h"
 #include "io.h"
@@ -207,6 +208,17 @@ typedef struct {
     uint8_t  dip[4];
     int      rx_len;
     uint8_t *rxbuf;
+
+    /* Phase 15: retransmission state for the last segment this side sent.
+     * Without it a single dropped packet leaves both ends waiting forever --
+     * net_tick() used to be an empty function. */
+    uint8_t  rtx_data[1024];
+    int      rtx_len;
+    uint32_t rtx_seq;            /* sequence number of that segment */
+    uint16_t rtx_flags;
+    uint32_t rtx_time;           /* tick when it was (re)sent */
+    int      rtx_tries;
+    int      awaiting_ack;
 } tcp_conn_t;
 
 static tcp_conn_t conns[TCP_MAX_CONN];
@@ -268,6 +280,63 @@ int net_tcp_conn_active(void) {
     for (int i = 0; i < TCP_MAX_CONN; i++)
         if (conns[i].used && conns[i].state != 0) n++;
     return n;
+}
+
+/* Phase 15 self-test: fabricate a connection with an overdue segment and
+ * verify net_tick() actually retransmits it, then that five failures retire
+ * the connection.  No real peer is needed, so this checks the timer logic
+ * even on a network with no server to talk to.
+ * Returns 0 on success and writes a short report into out. */
+int net_tcp_selftest(char *out, int cap) {
+    int o = 0;
+    tcp_table_init();
+
+    int slot = -1;
+    for (int i = 0; i < TCP_MAX_CONN; i++)
+        if (!conns[i].used) { slot = i; break; }
+    if (slot < 0) {
+        const char *m = "no free slot";
+        while (m[o] && o < cap - 1) { out[o] = m[o]; o++; }
+        out[o] = 0;
+        return -1;
+    }
+
+    tcp_conn_t *c = &conns[slot];
+    c->used = 1;
+    c->state = 2;                       /* ESTAB */
+    c->srcp = (uint16_t)(0xE000 + slot);
+    c->dstp = 9;
+    c->dip[0] = 10; c->dip[1] = 0; c->dip[2] = 2; c->dip[3] = 99;
+    c->rtx_len = 0;
+    c->rtx_flags = 0x10;                /* bare ACK: nothing to corrupt */
+    c->rtx_seq = c->seq = 0x1000;
+    c->rtx_tries = 0;
+    c->awaiting_ack = 1;
+    c->rtx_time = net_now() - 1000;     /* long overdue */
+
+    net_tick();
+    int after_one = c->rtx_tries;
+
+    /* now pretend four more rounds went by without an ACK */
+    int rounds = 0;
+    for (int i = 0; i < 8 && c->state == 2; i++) {
+        c->rtx_time = net_now() - 1000;
+        net_tick();
+        rounds++;
+    }
+    int retired = (c->state == 4);
+
+    c->used = 0;
+    c->state = 0;
+    c->awaiting_ack = 0;
+
+    const char *m = (after_one == 1 && retired)
+                  ? "retransmit ok (1 after timeout, retired after 5)"
+                  : (after_one != 1 ? "FAIL: timer did not fire"
+                                    : "FAIL: never retired the dead link");
+    while (m[o] && o < cap - 1) { out[o] = m[o]; o++; }
+    out[o] = 0;
+    return (after_one == 1 && retired) ? 0 : -1;
 }
 
 /* Fill `out` with up to max "slot:state:rx" lines; returns the slot count. */
@@ -1479,6 +1548,7 @@ static void pcnet_poll_rx(void)
 	if (e1000_ok) e1000_poll_rx();
 	if (pcnet_ok) pcnet_poll_rx();
 	if (rtl_ok) rtl8139_poll_rx();
+	net_tick();          /* Phase 15: retransmit overdue segments */
 }
 
 /* ---------------- 初始化 ---------------- */
@@ -1728,6 +1798,16 @@ static void net_tcp_handle(uint8_t *frame, int len)
 		tcp_ack = seq + dlen + 1;
 		tcp_state = 4;
 		tcp_send(0x10, 0, 0, tcp_dip, tcp_dstp); /* ACK */
+	} else if (tcp_state == 2 && (flags & 0x10) && dlen == 0) {
+		/* Pure ACK: if it covers the segment we are holding, the peer got
+		 * it and the retransmit slot can be released. */
+		uint32_t ackno = ((uint32_t)tcp[8] << 24) | ((uint32_t)tcp[9] << 16) |
+		                 ((uint32_t)tcp[10] << 8) | tcp[11];
+		if (conns[cur_conn].awaiting_ack &&
+		    (int32_t)(ackno - (conns[cur_conn].rtx_seq + (uint32_t)conns[cur_conn].rtx_len)) >= 0) {
+			conns[cur_conn].awaiting_ack = 0;
+			conns[cur_conn].rtx_tries = 0;
+		}
 	} else if (tcp_state == 2 && dlen > 0 && seq == tcp_ack) {
 		/* 数据段 (PSH 或普通 ACK 段, 按序接收) */
 		if (tcp_rx_len + dlen <= TCP_RX_MAX) {
@@ -2343,6 +2423,17 @@ int sock_send(int fd, const void *buf, int len)
 	cur_conn = fd;
 	if (tcp_state != 2 || len <= 0) return -1;
 	if (tcp_send(0x18, (uint8_t *)buf, len, tcp_dip, tcp_dstp) != 0) return -1;
+	{
+		tcp_conn_t *c = &conns[fd];
+		int n = len > (int)sizeof(c->rtx_data) ? (int)sizeof(c->rtx_data) : len;
+		for (int i = 0; i < n; i++) c->rtx_data[i] = ((const uint8_t *)buf)[i];
+		c->rtx_len = n;
+		c->rtx_seq = tcp_seq;          /* sequence BEFORE the payload */
+		c->rtx_flags = 0x18;
+		c->rtx_time = net_now();
+		c->rtx_tries = 0;
+		c->awaiting_ack = 1;
+	}
 	tcp_seq += (uint32_t)len;
 	return len;
 }
@@ -2390,7 +2481,47 @@ int sock_peer_closed(int fd)
 	return conns[fd].state == 4;
 }
 
-void net_tick(void) { }                            /* 无重传定时器 */
+/* Phase 15: TCP retransmission timer.
+ *
+ * Every send records the segment plus its starting sequence number.  While
+ * an ACK is outstanding, a tick older than the current timeout re-sends it
+ * from the original sequence.  The timeout doubles each round (300 ms up to
+ * 2.4 s) and after five attempts the connection is declared dead instead of
+ * hanging the caller forever.
+ */
+void net_tick(void) {
+	if (!tcp_tab_ready) return;
+	uint32_t now = net_now();
+	for (int i = 0; i < TCP_MAX_CONN; i++) {
+		tcp_conn_t *c = &conns[i];
+		if (!c->used || !c->awaiting_ack) continue;
+		if (c->state != 2) { c->awaiting_ack = 0; continue; }
+
+		uint32_t to = 30u << (c->rtx_tries > 3 ? 3 : c->rtx_tries);
+		if (now - c->rtx_time < to) continue;
+
+		if (c->rtx_tries >= 5) {
+			c->state = 4;              /* peer is gone: fail the socket */
+			c->awaiting_ack = 0;
+			klog_add("NET", "tcp: retransmit gave up");
+			continue;
+		}
+
+		int saved_conn = cur_conn;
+		cur_conn = i;
+		{
+			uint32_t saved_seq = tcp_seq;
+			tcp_seq = c->rtx_seq;
+			tcp_send(c->rtx_flags, c->rtx_len ? c->rtx_data : 0,
+			         c->rtx_len, c->dip, c->dstp);
+			tcp_seq = saved_seq;
+		}
+		cur_conn = saved_conn;
+
+		c->rtx_tries++;
+		c->rtx_time = now;
+	}
+}                            /* 无重传定时器 */
 
 /* ---- 自检（nettest 命令） ---- */
 typedef struct { char *p; int n; int max; } nsbuf_t;
