@@ -131,6 +131,7 @@ static const help_cmd_t help_cmds[] = {
     { "nettcp",          "TCP connection table (4 slots, Phase 6b)",      1 },
     { "version",         "kernel version + installed volume version",     1 },
     { "apiprobe",        "dump the CE API table tail (debug)",           1 },
+    { "threads",         "user thread count per process (Phase 10)",    1 },
     { "drivers",         "list builtin and installed drivers (Phase 9)",  1 },
     { "drvload FILE.ce", "install/run a user driver",                     1 },
     { "drvunload NAME",  "remove a user driver (root)",                   1 },
@@ -740,6 +741,22 @@ static void cmd_apiprobe(void) {
         print_hex((uint32_t)(uintptr_t)ce_api_fn(i));
         vga_write("\n");
     }
+}
+
+/* Phase 10: live user-thread counts. */
+static void cmd_threads(void) {
+    vga_write("pid  threads\n");
+    int shown = 0;
+    for (int pid = 1; pid < 32; pid++) {
+        int n = proc_thread_count(pid);
+        if (n <= 0) continue;
+        print_int(pid);
+        vga_write("    ");
+        print_int(n);
+        vga_write("\n");
+        shown++;
+    }
+    if (!shown) vga_write("  (no user threads)\n");
 }
 
 /* Phase 9: driver model. */
@@ -2513,6 +2530,7 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "nettcp"))     cmd_nettcp();
         else if (!strcmp_(cmd, "version"))    cmd_version();
         else if (!strcmp_(cmd, "apiprobe"))   cmd_apiprobe();
+        else if (!strcmp_(cmd, "threads"))    cmd_threads();
         else if (!strcmp_(cmd, "drivers"))    cmd_drivers();
         else if (!strcmp_(cmd, "drvload"))    cmd_drvload(arg);
         else if (!strcmp_(cmd, "drvunload"))  cmd_drvunload(arg);

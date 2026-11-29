@@ -70,7 +70,7 @@ fi
 mkdir -p build
 
 echo "== building CE apps (extapp) =="
-for app in hello calc sysinfo demo curl netinfo add execdemo middle nestdemo bigwrite stacktest cde_demo gfxdemo snake crashtest spin exitcode win_demo iptest_ce stackguard forktest cdeclose cmosdrv sh; do
+for app in hello calc sysinfo demo curl netinfo add execdemo middle nestdemo bigwrite stacktest cde_demo gfxdemo snake crashtest spin exitcode win_demo iptest_ce stackguard forktest cdeclose cmosdrv threadtest sh; do
     sh extapp/build_ce.sh extapp/$app.c
 done
 # the desktop shell is six modules sharing desktop.h, not one file

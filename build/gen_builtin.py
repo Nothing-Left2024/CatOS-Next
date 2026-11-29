@@ -38,6 +38,7 @@ FILES = [
     ("/bin/forktest.ce", os.path.join(ROOT, "extapp", "bin", "forktest.ce")),
     ("/bin/cdeclose.ce", os.path.join(ROOT, "extapp", "bin", "cdeclose.ce")),
     ("/bin/cmosdrv.ce", os.path.join(ROOT, "extapp", "bin", "cmosdrv.ce")),
+    ("/bin/threadtest.ce", os.path.join(ROOT, "extapp", "bin", "threadtest.ce")),
     ("/bin/sh.ce",       os.path.join(ROOT, "extapp", "bin", "sh.ce")),
     ("/bin/nasm.ce",     os.path.join(ROOT, "extapp", "bin", "nasm.ce")),
     ("/bin/gcc.ce",      os.path.join(ROOT, "extapp", "bin", "gcc.ce")),

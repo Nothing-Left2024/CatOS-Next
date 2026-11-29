@@ -320,11 +320,17 @@ typedef struct catos_api {
     int      (*drv_register)(const char *name, int kind, int io_base, int io_count);
     int      (*drv_outb)(int port, int val);
     int      (*drv_inb)(int port);
+
+    /* API 2.19: user threads (Phase 10).  thread_create runs `entry(arg)`
+     * on a new stack inside the SAME address space, so globals are shared.
+     * thread_join blocks until it exits and returns its exit code. */
+    int      (*thread_create)(void *entry, void *arg);
+    int      (*thread_join)(int tid);
 } catos_api_t;
 
 /* Number of callable slots; used by the stub builder and as a compile-time
  * cross-check between the two headers (see ce.c). */
-#define CE_API_SLOTS 162
+#define CE_API_SLOTS 164
 
 /* install the API table (called once at boot) */
 void ce_init(void);

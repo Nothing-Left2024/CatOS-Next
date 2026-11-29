@@ -40,6 +40,8 @@ typedef struct {
     uint32_t user_entry;
     uint32_t user_esp;
     int      is_thread;          /* Phase 1: ring-0 kernel thread */
+    int      user_thread;        /* Phase 10: ring-3 thread sharing tgid */
+    int      tgid;               /* thread group leader pid (0 = process) */
     int      wait_target;        /* lockdep: pid whose lock we wait on */
 } proc_t;
 
@@ -250,16 +252,24 @@ frame_t *proc_tick(frame_t *f) {
 
 static void proc_reap(int slot) {
     proc_t *p = &procs[slot];
-    for (int i = 0; i < p->npages; i++) page_put(p->pages[i]);
+    /* A ring-3 thread shares the group leader's address space: its pages
+     * live in the leader's pages[] and the page directory is the leader's.
+     * Reaping it must not free either, or the surviving threads would be
+     * left with a freed page table. */
+    int shared_space = p->user_thread;
+    if (!shared_space)
+        for (int i = 0; i < p->npages; i++) page_put(p->pages[i]);
     driver_unregister_pid(slot);   /* revoke any port grant it held */
     p->npages = 0;
-    if (p->pd && !p->is_thread) paging_free_pd(p->pd);
+    if (p->pd && !p->is_thread && !shared_space) paging_free_pd(p->pd);
     p->pd = 0;
     p->state = PROC_FREE;
     p->esp = 0;
     p->kstack_top = 0;
     p->pid = 0;
     p->is_thread = 0;
+    p->user_thread = 0;
+    p->tgid = 0;
     p->wait_target = 0;
     kth_fn[slot] = 0;
     kth_arg[slot] = 0;
@@ -466,6 +476,90 @@ int proc_handle_cow_fault(uint32_t cr2, uint32_t err) {
     page_put(old);                               /* drop this side's share */
     __asm__ volatile ("invlpg (%0)" :: "r"(cr2) : "memory");
     return 1;
+}
+
+/* Phase 10: user thread creation.
+ *
+ * A thread is a second execution stream over the SAME address space.  It
+ * therefore shares the leader's page directory (nothing is copied) and only
+ * needs its own stack plus an initial interrupt frame.  Pages it touches are
+ * attributed to the leader, so thread exit frees nothing and the process
+ * keeps working.
+ *
+ * Stack placement: the region between USER_STACK_TOP (0x2388000) and the
+ * stub page (0x23FF000) is unused slack; slot N reserves 16 KiB just below
+ * the stub.  Reusing a slot reuses the same slice, and an already-present
+ * page is left alone so a second thread does not double-allocate it.
+ */
+int proc_thread_create(uint32_t entry, uint32_t arg) {
+    if (!started || current <= 0) return -1;
+    proc_t *parent = &procs[current];
+    if (parent->state != PROC_RUNNING) return -1;
+    if (!entry) return -1;
+
+    int tgid = parent->user_thread ? parent->tgid : current;
+    proc_t *owner = &procs[tgid];
+    if (owner->state == PROC_FREE || owner->state == PROC_ZOMBIE) return -1;
+
+    int slot = free_slot();
+    if (slot < 0) return -2;
+    if (slot > USER_MAX_THREAD_SLOT) return -3;
+
+    proc_t *child = &procs[slot];
+    mem_copy(child, parent, sizeof(proc_t));
+    child->pid = slot;
+    child->state = PROC_READY;
+    child->exit_code = 0;
+    child->parent = tgid;
+    child->user_thread = 1;
+    child->tgid = tgid;
+    child->npages = 0;                 /* the leader owns every page */
+    child->wait_target = 0;
+    child->esp = 0;
+    /* child->pd stays: the SAME page directory, deliberately */
+    child->kstack_top = (uint32_t)(kstacks[slot] + PROC_KSTACK);
+
+    uint32_t top = USER_THREAD_STACK_TOP -
+                   (uint32_t)slot * USER_THREAD_STACK_SIZE;
+    uint32_t base = top - USER_THREAD_STACK_SIZE;
+    for (uint32_t va = base; va < top; va += MM_PAGE_SIZE) {
+        if (virt_to_phys(owner->pd, va) != 0) continue;   /* slot reused */
+        if (alloc_user_page(owner, va, PAGE_RW | PAGE_USER) != 0) {
+            proc_reap(slot);
+            return -4;
+        }
+    }
+
+    /* [esp] = the stub that calls exit(), [esp+4] = the thread argument,
+     * which is exactly what a cdecl `void f(void *arg)` expects.
+     *
+     * Leave 64 bytes of headroom below the stack top: syscall_dispatch()
+     * always lifts EIGHT cdecl arguments off the caller's stack, so an esp
+     * sitting right at `top` makes it read 0x23F7000 -- one byte past the
+     * mapped slice -- and the resulting ring-0 #PF killed the process.
+     * (Observed as cr2 == slot_top exactly.) */
+    uint32_t esp = top - 64;
+    esp -= 4;
+    if (user_write(owner->pd, esp, &arg, 4) != 0) { proc_reap(slot); return -5; }
+    {
+        uint32_t ret = USER_EXIT_STUB;
+        esp -= 4;
+        if (user_write(owner->pd, esp, &ret, 4) != 0) { proc_reap(slot); return -5; }
+    }
+    child->user_esp = esp;
+    child->user_entry = entry;
+    build_user_frame(child, entry, esp);
+    klog_add("THR", child->name);
+    return slot;
+}
+
+int proc_thread_count(int tgid) {
+    int n = 0;
+    for (int i = 1; i < PROC_MAX; i++) {
+        if (procs[i].state == PROC_FREE) continue;
+        if (procs[i].user_thread && procs[i].tgid == tgid) n++;
+    }
+    return n;
 }
 
 void proc_block_current(void) {

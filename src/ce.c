@@ -581,6 +581,15 @@ static int api_drv_inb(int port) {
     if (driver_port_in(proc_current_pid(), port, 8, &v) != 0) return -1;
     return v;
 }
+
+/* API 2.19: threads.  The entry pointer is a ring-3 address; the thread
+ * shares our page directory, so it is valid as-is. */
+static int api_thread_create(void *entry, void *arg) {
+    return proc_thread_create((uint32_t)entry, (uint32_t)arg);
+}
+static int api_thread_join(int tid) {
+    return proc_wait(tid);
+}
 static int api_focused_widget(void) { return cde_focused_widget(); }
 static int api_win_resize(int id, int cw, int ch) { return cde_win_resize(id, cw, ch); }
 static int api_win_maximize(int id) { return cde_win_maximize(id); }
@@ -785,7 +794,9 @@ static catos_api_t ce_api = {
     /* API 2.17: fork */
     api_fork_placeholder,
     /* API 2.18: driver model */
-    api_drv_register, api_drv_outb, api_drv_inb
+    api_drv_register, api_drv_outb, api_drv_inb,
+    /* API 2.19: user threads */
+    api_thread_create, api_thread_join
 };
 
 /* Runtime view of the table for the ring-3 trampoline builder.  Every

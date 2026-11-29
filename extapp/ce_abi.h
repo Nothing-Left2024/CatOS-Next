@@ -283,11 +283,19 @@ typedef struct catos_api {
     int      (*drv_register)(const char *name, int kind, int io_base, int io_count);
     int      (*drv_outb)(int port, int val);
     int      (*drv_inb)(int port);          /* 0..255, -1 when not granted */
+
+    /* ---- API 2.19: user threads (Phase 10) ------------------------
+     * thread_create(entry, arg) starts entry(arg) on a fresh stack in this
+     * same address space: globals, heap and fds are shared, exactly like
+     * pthreads without the library.  Returns a tid (>0) or <0 on failure.
+     * thread_join(tid) waits for it and returns its exit code. */
+    int      (*thread_create)(void *entry, void *arg);
+    int      (*thread_join)(int tid);
 } catos_api_t;
 
 /* Must match include/ce.h and CE_API_SLOTS; the kernel asserts this at
  * compile time so a forgotten member cannot fail silently at runtime. */
-#define CE_ABI_SLOTS 162
+#define CE_ABI_SLOTS 164
 
 /* the kernel overwrites this slot before entry; declare it in each app */
 extern catos_api_t *__ce_api;

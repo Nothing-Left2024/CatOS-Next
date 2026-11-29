@@ -36,6 +36,14 @@
  * STACK OVERFLOW) instead of silently corrupting the heap. */
 #define USER_GUARD_PAGE (USER_STACK_TOP - USER_STACK_SIZE - 4096u)
 
+/* Phase 10: user-thread stacks live in the slack between the main stack
+ * top (0x2388000) and the syscall stub page (0x23FF000) -- about 476 KiB
+ * that nothing else uses.  Each proc slot gets its own 16 KiB slice, so a
+ * thread never collides with the process stack or the heap. */
+#define USER_THREAD_STACK_TOP   USER_STUB
+#define USER_THREAD_STACK_SIZE  0x4000u
+#define USER_MAX_THREAD_SLOT    28      /* 28 * 16 KiB = 448 KiB, fits */
+
 void     paging_init(void);
 int      paging_enabled(void);
 uint32_t paging_kernel_pd(void);

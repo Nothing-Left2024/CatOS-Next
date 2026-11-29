@@ -97,6 +97,11 @@ int      proc_is_guard_fault(uint32_t cr2);
  * The child gets a full physical copy of the address space (no COW yet),
  * so parent and child writes are isolated. */
 int      proc_fork(frame_t *f);
+/* Phase 10: create a thread inside the calling process.  The new
+ * execution stream shares the page directory (so it sees the same
+ * globals) and gets its own stack.  Returns the new pid/tid, or <0. */
+int      proc_thread_create(uint32_t entry, uint32_t arg);
+int      proc_thread_count(int tgid);
 /* Phase 3b-2: handle a write fault on a copy-on-write page.  Returns 1
  * when the page was copied (the caller must retry the instruction), 0
  * when this was not a COW fault (caller falls through to kill/panic). */
