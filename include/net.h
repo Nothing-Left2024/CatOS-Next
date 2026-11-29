@@ -65,8 +65,12 @@ int  net_udp_recv(char *ip_out, int *port_out, uint8_t *buf, int max);
 int  net_http_get(const char *url, char *buf, int max); /* [http://]host[:port][/path] */
 int  net_selftest(char *out, int max);                  /* `nettest` report */
 
-/* ---- sockets: one blocking TCP connection (same limit as the original
- *      single-connection TCP implementation) ---- */
+/* ---- sockets: up to TCP_MAX_CONN (4) concurrent connections.
+ *      sock_open() returns a slot id; the classic "one connection" usage
+ *      (open -> connect -> send/recv -> close) still works unchanged. ---- */
+/* Number of slots whose state is not idle, and a one-line table dump. */
+int  net_tcp_conn_active(void);
+int  net_tcp_conn_dump(char *out, int max);
 int  sock_open(void);
 int  sock_connect(int fd, const char *host, int port);
 int  sock_send(int fd, const void *buf, int len);

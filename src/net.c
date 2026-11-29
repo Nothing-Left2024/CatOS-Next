@@ -189,15 +189,117 @@ static int  net_ping_t0 = 0;      /* ping 发出时刻 (RTT 计算) */
 #define TCP_RX_BUF   0x2C7800      /* HTTP 响应接收缓冲 4KB */
 #define TCP_RX_MAX   4096
 
-static int  tcp_state = 0;        /* 0=idle 1=SYN_SENT 2=ESTAB 4=done */
-static uint32_t tcp_seq  = 0x12340000;
-static uint32_t tcp_ack  = 0;
-static uint16_t tcp_srcp = 0xE000;    /* 本机源端口 57344 */
-static uint16_t tcp_dstp = 0;
-static uint8_t  tcp_dip[4];
-static int  tcp_rx_len = 0;
+/* Phase 6b: TCP connection table.
+ *
+ * Each slot owns its sequence state and a private receive buffer, so several
+ * connections can be open at once.  The transmit buffer stays shared because
+ * every send is built and pushed synchronously.  The macros below map the
+ * original single-connection names onto "the connection currently being
+ * serviced" (cur_conn); with one active connection the data path is byte
+ * for byte identical to the old code. */
+#define TCP_MAX_CONN 4
+
+typedef struct {
+    int      used;
+    int      state;              /* 0=idle 1=SYN_SENT 2=ESTAB 4=done */
+    uint32_t seq, ack;
+    uint16_t srcp, dstp;
+    uint8_t  dip[4];
+    int      rx_len;
+    uint8_t *rxbuf;
+} tcp_conn_t;
+
+static tcp_conn_t conns[TCP_MAX_CONN];
+static uint8_t    tcp_rxstore[TCP_MAX_CONN][TCP_RX_MAX];
+static int        cur_conn;
+static int        tcp_tab_ready;
+
 static uint8_t *tcp_txbuf = (uint8_t*)TCP_TX_BUF;
-static uint8_t *tcp_rxbuf = (uint8_t*)TCP_RX_BUF;
+
+#define tcp_state  (conns[cur_conn].state)
+#define tcp_seq    (conns[cur_conn].seq)
+#define tcp_ack    (conns[cur_conn].ack)
+#define tcp_srcp   (conns[cur_conn].srcp)
+#define tcp_dstp   (conns[cur_conn].dstp)
+#define tcp_dip    (conns[cur_conn].dip)
+#define tcp_rx_len (conns[cur_conn].rx_len)
+#define tcp_rxbuf  (conns[cur_conn].rxbuf)
+
+static void tcp_table_init(void) {
+    if (tcp_tab_ready) return;
+    for (int i = 0; i < TCP_MAX_CONN; i++) {
+        conns[i].used = 0;
+        conns[i].state = 0;
+        conns[i].seq = 0x12340000u;
+        conns[i].ack = 0;
+        conns[i].srcp = (uint16_t)(0xE000 + i);   /* one port per slot */
+        conns[i].dstp = 0;
+        conns[i].rx_len = 0;
+        conns[i].rxbuf = tcp_rxstore[i];
+    }
+    cur_conn = 0;
+    tcp_tab_ready = 1;
+}
+
+static int tcp_slot_alloc(void) {
+    tcp_table_init();
+    for (int i = 0; i < TCP_MAX_CONN; i++) {
+        if (!conns[i].used) {
+            conns[i].used = 1;
+            conns[i].state = 0;
+            conns[i].rx_len = 0;
+            conns[i].ack = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void tcp_slot_free(int slot) {
+    if (slot < 0 || slot >= TCP_MAX_CONN) return;
+    conns[slot].used = 0;
+    conns[slot].state = 0;
+    conns[slot].rx_len = 0;
+}
+
+int net_tcp_conn_active(void) {
+    int n = 0;
+    tcp_table_init();
+    for (int i = 0; i < TCP_MAX_CONN; i++)
+        if (conns[i].used && conns[i].state != 0) n++;
+    return n;
+}
+
+/* Fill `out` with up to max "slot:state:rx" lines; returns the slot count. */
+int net_tcp_conn_dump(char *out, int max) {
+    int o = 0;
+    tcp_table_init();
+    for (int i = 0; i < TCP_MAX_CONN && o < max - 32; i++) {
+        const char *st;
+        switch (conns[i].state) {
+        case 0: st = "free";     break;
+        case 1: st = "SYN_SENT"; break;
+        case 2: st = "ESTAB";    break;
+        case 4: st = "CLOSED";   break;
+        default: st = "?";       break;
+        }
+        if (!conns[i].used) st = "unused";
+        out[o++] = (char)('0' + i);
+        out[o++] = ':';
+        while (*st) out[o++] = *st++;
+        out[o++] = ':';
+        {
+            int v = conns[i].rx_len, n = 0;
+            char b[12];
+            if (!v) b[n++] = '0';
+            while (v > 0) { b[n++] = (char)('0' + v % 10); v /= 10; }
+            while (n) out[o++] = b[--n];
+        }
+        out[o++] = ' ';
+    }
+    out[o] = 0;
+    return TCP_MAX_CONN;
+}
 static void net_tcp_handle(uint8_t *frame, int len);
 
 /* ---------------- UDP / DHCP 状态 ---------------- */
@@ -1591,8 +1693,16 @@ static void net_tcp_handle(uint8_t *frame, int len)
 
 	if (ip[9] != 6) return;
 	dport = (uint16_t)((tcp[2] << 8) | tcp[3]);
-	if (dport != tcp_srcp) return;              /* 不是发给我们本地端口的包 */
 	for (i = 0; i < 4; i++) if (ip[16 + i] != net_our_ip[i]) return;
+	/* Phase 6b: route the segment to the connection that owns this port. */
+	tcp_table_init();
+	{
+		int k, found = -1;
+		for (k = 0; k < TCP_MAX_CONN; k++)
+			if (conns[k].used && conns[k].srcp == dport) { found = k; break; }
+		if (found < 0) return;              /* not one of ours */
+		cur_conn = found;
+	}
 	tlen = (uint16_t)((ip[2] << 8) | ip[3]) - 20;
 	if (tlen < 20 || 20 + tlen > len) return;
 	sport = (uint16_t)((tcp[0] << 8) | tcp[1]);
@@ -1663,6 +1773,13 @@ int net_curl(const uint8_t *dip, uint16_t port, const uint8_t *path, uint8_t *ou
 		if (!net_arp_have) return -2;            /* ARP 超时 */
 	}
 
+	/* Phase 6b: this request gets its own connection slot so it cannot
+	 * disturb (or be disturbed by) a socket the shell already opened. */
+	{
+		int slot = tcp_slot_alloc();
+		if (slot < 0) return -5;
+		cur_conn = slot;
+	}
 	/* TCP 握手 (带重试) */
 	tcp_state = 1;
 	tcp_dstp = port;
@@ -1712,8 +1829,12 @@ int net_curl(const uint8_t *dip, uint16_t port, const uint8_t *path, uint8_t *ou
 
 	if (tcp_rx_len > out_max) tcp_rx_len = out_max;
 	for (i = 0; i < tcp_rx_len; i++) out[i] = tcp_rxbuf[i];
-	*out_len = tcp_rx_len;
-	return tcp_rx_len > 0 ? 0 : -4;
+	{
+		int got = tcp_rx_len;
+		tcp_slot_free(cur_conn);
+		*out_len = got;
+		return got > 0 ? 0 : -4;
+	}
 }
 
 
@@ -2166,12 +2287,13 @@ int net_http_get(const char *url, char *out, int max)
 }
 
 /* ---- socket 封装（单连接，和旧实现的 TCP 状态机共用） ---- */
-static int tcp_conn_open(const uint8_t *dip, uint16_t port)
+static int tcp_conn_open_at(int slot, const uint8_t *dip, uint16_t port)
 {
 	int i, v;
 	uint32_t t0;
 
-	if (!net_ready) return -1;
+	if (!net_ready || slot < 0 || slot >= TCP_MAX_CONN) return -1;
+	cur_conn = slot;
 	{
 		uint8_t mac[6];
 		if (net_arp_for(dip, mac) != 0) return -3;
@@ -2197,23 +2319,29 @@ static int tcp_conn_open(const uint8_t *dip, uint16_t port)
 int sock_open(void)
 {
 	if (!net_ready) return -1;
-	if (tcp_state == 2) return -1;                /* 只支持一条连接 */
-	return 0;
+	return tcp_slot_alloc();
 }
 
 int sock_connect(int fd, const char *host, int port)
 {
 	uint8_t ip[4];
-	if (fd != 0 || port <= 0 || port > 65535) return -1;
+	if (fd < 0 || fd >= TCP_MAX_CONN || !conns[fd].used) return -1;
+	if (port <= 0 || port > 65535) return -1;
 	if (net_parse_ip(host, ip) != 0) {
 		if (net_dns_resolve((const uint8_t *)host, ip) != 0) return -2;
 	}
-	return tcp_conn_open(ip, (uint16_t)port);
+	{
+		int r = tcp_conn_open_at(fd, ip, (uint16_t)port);
+		if (r != 0) tcp_slot_free(fd);
+		return r;
+	}
 }
 
 int sock_send(int fd, const void *buf, int len)
 {
-	if (fd != 0 || tcp_state != 2 || len <= 0) return -1;
+	if (fd < 0 || fd >= TCP_MAX_CONN || !conns[fd].used) return -1;
+	cur_conn = fd;
+	if (tcp_state != 2 || len <= 0) return -1;
 	if (tcp_send(0x18, (uint8_t *)buf, len, tcp_dip, tcp_dstp) != 0) return -1;
 	tcp_seq += (uint32_t)len;
 	return len;
@@ -2221,8 +2349,9 @@ int sock_send(int fd, const void *buf, int len)
 
 int sock_recv(int fd, void *buf, int max)
 {
-	int n;
-	if (fd != 0 || max <= 0) return -1;
+	int n, i;
+	if (fd < 0 || fd >= TCP_MAX_CONN || !conns[fd].used || max <= 0) return -1;
+	cur_conn = fd;
 	if (tcp_rx_len <= 0) {
 		net_poll();
 		if (tcp_rx_len <= 0) return tcp_state == 4 ? -1 : 0;
@@ -2231,7 +2360,6 @@ int sock_recv(int fd, void *buf, int max)
 	if (n > max) n = max;
 	net_memcpy(buf, tcp_rxbuf, n);
 	if (n < tcp_rx_len) {
-		int i;
 		for (i = n; i < tcp_rx_len; i++) tcp_rxbuf[i - n] = tcp_rxbuf[i];
 	}
 	tcp_rx_len -= n;
@@ -2240,18 +2368,28 @@ int sock_recv(int fd, void *buf, int max)
 
 int sock_close(int fd)
 {
-	(void)fd;
+	if (fd < 0 || fd >= TCP_MAX_CONN || !conns[fd].used) return -1;
+	cur_conn = fd;
 	if (tcp_state == 2) {
 		tcp_send(0x11, 0, 0, tcp_dip, tcp_dstp);  /* FIN+ACK */
 		tcp_seq++;
 	}
-	tcp_state = 0;
-	tcp_rx_len = 0;
+	tcp_slot_free(fd);
 	return 0;
 }
 
-int sock_state(int fd) { (void)fd; return tcp_state; }
-int sock_peer_closed(int fd) { (void)fd; return tcp_state == 4; }
+int sock_state(int fd)
+{
+	if (fd < 0 || fd >= TCP_MAX_CONN) return -1;
+	return conns[fd].state;
+}
+
+int sock_peer_closed(int fd)
+{
+	if (fd < 0 || fd >= TCP_MAX_CONN) return 0;
+	return conns[fd].state == 4;
+}
+
 void net_tick(void) { }                            /* 无重传定时器 */
 
 /* ---- 自检（nettest 命令） ---- */

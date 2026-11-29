@@ -123,6 +123,7 @@ static const help_cmd_t help_cmds[] = {
     { "dmesg [-p]",      "kernel log (Phase 5); -p = previous boot",      1 },
     { "fsck",            "read-only FAT32 consistency check (Phase 5)",   1 },
     { "journal",         "metadata journal status (Phase 5d)",            1 },
+    { "nettcp",          "TCP connection table (4 slots, Phase 6b)",      1 },
     { "jtest",           "stage an uncommitted txn then reboot (root)",   1 },
     { "users",           "list accounts (persistent /etc/passwd)",        1 },
     { "useradd N [PW]",  "create an account + /home/N (root)",            1 },
@@ -704,6 +705,15 @@ static void cmd_passwd(const char *arg) {
 
 static void cmd_audit(void) {
     audit_dump();
+}
+
+/* Phase 6b: TCP connection table. */
+static void cmd_nettcp(void) {
+    char buf[256];
+    net_tcp_conn_dump(buf, (int)sizeof(buf));
+    vga_write("tcp slots (id:state:rxbytes): ");
+    vga_write(buf);
+    vga_write("\n");
 }
 
 /* Phase 5d: journal status + a controlled crash test. */
@@ -2337,6 +2347,7 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "dmesg"))      cmd_dmesg(arg);
         else if (!strcmp_(cmd, "fsck"))       cmd_fsck(arg);
         else if (!strcmp_(cmd, "journal"))    cmd_journal();
+        else if (!strcmp_(cmd, "nettcp"))     cmd_nettcp();
         else if (!strcmp_(cmd, "jtest"))      cmd_jtest();
         else if (!strcmp_(cmd, "ps"))         { vga_page_begin(); proc_list(); vga_page_end(); }
         else if (!strcmp_(cmd, "kill"))        cmd_kill(arg);
