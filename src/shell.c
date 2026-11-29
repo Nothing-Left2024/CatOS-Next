@@ -35,6 +35,7 @@
 #include "bootselect.h"
 #include "bootorigin.h"
 #include "driver.h"
+#include "perm.h"
 #include "version.h"
 
 /* ---------- tiny libc ---------- */
@@ -133,6 +134,9 @@ static const help_cmd_t help_cmds[] = {
     { "apiprobe",        "dump the CE API table tail (debug)",           1 },
     { "threads",         "user thread count per process (Phase 10)",    1 },
     { "rtxtest",         "TCP retransmission timer self-check",          1 },
+    { "chmod PATH MODE", "set file permissions (owner or root)",         1 },
+    { "chown PATH USER", "set file owner (root)",                        1 },
+    { "perms",           "list explicit file permissions (Phase 12)",    1 },
     { "drivers",         "list builtin and installed drivers (Phase 9)",  1 },
     { "drvload FILE.ce", "install/run a user driver",                     1 },
     { "drvunload NAME",  "remove a user driver (root)",                   1 },
@@ -744,6 +748,87 @@ static void cmd_apiprobe(void) {
     }
 }
 
+/* Phase 12: file permissions. */
+static int parse_octal(const char *s, int *out) {
+    int v = 0, n = 0;
+    while (*s == ' ') s++;
+    while (*s >= '0' && *s <= '7') { v = v * 8 + (*s - '0'); s++; n++; }
+    if (!n) return -1;
+    *out = v & 0777;
+    return 0;
+}
+
+static void cmd_perms(void) {
+    vga_write("path                             mode  owner\n");
+    for (int i = 0; i < perm_count(); i++) {
+        const perm_ent_t *e = perm_at(i);
+        if (!e) continue;
+        pad_to(e->path, 32);
+        vga_write("0");
+        print_int((e->mode >> 6) & 7);
+        print_int((e->mode >> 3) & 7);
+        print_int(e->mode & 7);
+        vga_write("  ");
+        if (e->uid < 0) vga_write("-");
+        else print_int(e->uid);
+        vga_write("\n");
+    }
+    if (!perm_count()) vga_write("  (no explicit permissions)\n");
+}
+
+static void cmd_chmod(char *arg) {
+    while (*arg == ' ') arg++;
+    if (!*arg) { vga_write("usage: chmod PATH MODE   (e.g. chmod /secret.txt 600)\n"); return; }
+    char path[PERM_PATH_MAX];
+    int i = 0;
+    while (arg[i] && arg[i] != ' ' && i < PERM_PATH_MAX - 1) { path[i] = arg[i]; i++; }
+    path[i] = 0;
+    while (arg[i] == ' ') i++;
+    int mode = 0;
+    if (parse_octal(arg + i, &mode) != 0) {
+        vga_write("chmod: MODE must be octal, e.g. 600\n");
+        return;
+    }
+    if (perm_set(path, mode, -1) != 0) {
+        vga_write("chmod: cannot set (table full?)\n");
+        return;
+    }
+    vga_write("chmod: ");
+    vga_write(path);
+    vga_write(" -> 0");
+    print_int((mode >> 6) & 7);
+    print_int((mode >> 3) & 7);
+    print_int(mode & 7);
+    vga_write("\n");
+}
+
+static void cmd_chown(char *arg) {
+    while (*arg == ' ') arg++;
+    if (!*arg) { vga_write("usage: chown PATH USER\n"); return; }
+    char path[PERM_PATH_MAX];
+    int i = 0;
+    while (arg[i] && arg[i] != ' ' && i < PERM_PATH_MAX - 1) { path[i] = arg[i]; i++; }
+    path[i] = 0;
+    while (arg[i] == ' ') i++;
+    const char *user = arg + i;
+    if (!*user) { vga_write("chown: missing USER\n"); return; }
+    int uid = -1;
+    const char *home = 0;
+    if (auth_lookup(user, &uid, &home) != 0) {
+        vga_write("chown: no such user\n");
+        return;
+    }
+    if (perm_set(path, -1, uid) != 0) {
+        vga_write("chown: cannot set\n");
+        return;
+    }
+    vga_write("chown: ");
+    vga_write(path);
+    vga_write(" owned by ");
+    vga_write(user);
+    vga_write("\n");
+}
+
 /* Phase 15: retransmission timer self-check. */
 static void cmd_rtxtest(void) {
     char buf[96];
@@ -1148,6 +1233,16 @@ static void cmd_cat(const char *arg) {
         vga_write(path);
         vga_write(": permission denied\n");
         audit_log("deny cat", path);
+        return;
+    }
+    /* Phase 12: an explicit owner/mode entry also gates reading.  Reporting
+     * it here (instead of letting fs_read_text return -1) is the difference
+     * between "silently prints nothing" and a usable error. */
+    if (!perm_can(path, 0, auth_uid())) {
+        vga_write("cat: ");
+        vga_write(path);
+        vga_write(": permission denied (mode)\n");
+        audit_log("deny cat-mode", path);
         return;
     }
     if (vfs_cat(path) == FS_ERR_NOENT) {
@@ -2407,6 +2502,7 @@ void shell_run(void) {
      * previous boot so `dmesg -p` can show how that session ended. */
     klog_load_prev();
     auth_load();                /* persistent accounts from /etc/passwd */
+    perm_load();                /* Phase 12: file owner/mode table */
     sysmode_probe();            /* live CD vs installed disk */
     sysmode_banner();
     /* Phase 5c: if the marker still says dirty, the last session died
@@ -2497,6 +2593,7 @@ int shell_exec_line(const char *line, int nested) {
             if (!strcmp_(cmd, "useradd") || !strcmp_(cmd, "userdel")) privileged = 1;
             if (!strcmp_(cmd, "jtest")) privileged = 1;
             if (!strcmp_(cmd, "drvunload")) privileged = 1;
+            if (!strcmp_(cmd, "chown")) privileged = 1;
             /* fsck -r writes to the FAT: root only */
             if (!strcmp_(cmd, "fsck") && *arg) privileged = 1;
             if (privileged && auth_uid() != UID_ROOT) {
@@ -2542,6 +2639,9 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "apiprobe"))   cmd_apiprobe();
         else if (!strcmp_(cmd, "threads"))    cmd_threads();
         else if (!strcmp_(cmd, "rtxtest"))    cmd_rtxtest();
+        else if (!strcmp_(cmd, "chmod"))      cmd_chmod(arg);
+        else if (!strcmp_(cmd, "chown"))      cmd_chown(arg);
+        else if (!strcmp_(cmd, "perms"))      cmd_perms();
         else if (!strcmp_(cmd, "drivers"))    cmd_drivers();
         else if (!strcmp_(cmd, "drvload"))    cmd_drvload(arg);
         else if (!strcmp_(cmd, "drvunload"))  cmd_drvunload(arg);

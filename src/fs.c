@@ -1,4 +1,6 @@
 #include "fs.h"
+#include "perm.h"
+#include "auth.h"
 #include "fat.h"
 #include "devfs.h"
 #include "part.h"
@@ -815,6 +817,8 @@ int fs_read_text(const char *path, char *buf, int max) {
     if (!fs_ready || !buf || max < 1) return -1;
     char abs[FS_PATH_MAX];
     abs_path(path, abs);
+    /* Phase 12: a file someone chmod-ed is checked; unlisted paths stay open. */
+    if (!perm_can(abs, 0, auth_uid())) return -1;
     int dv = devfs_lookup(abs);
     if (dv >= 0) return devfs_read(dv, buf, max);
     if (devfs_in(abs)) return -1;
@@ -887,6 +891,7 @@ int fs_write_raw(const char *path, const char *data, uint32_t size) {
     if (!fs_ready || !path || !*path || !data) return -1;
     char abs[FS_PATH_MAX];
     abs_path(path, abs);
+    if (!perm_can(abs, 1, auth_uid())) return -1;
     if (devfs_in(abs)) {
         int dv = devfs_lookup(abs);
         return dv >= 0 ? devfs_write(dv, data, size) : -1;

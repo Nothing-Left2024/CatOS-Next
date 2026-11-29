@@ -23,6 +23,12 @@
 > Phase 7 ⏸（SMP：AP 启动上线但只跑 idle 循环，调度器仍是 UP-only，
 > `cpu` 命令直接显示这一限制；多核调度需要 per-CPU 状态与围绕全局的锁，
 > 当前单核测试环境无法验证，故不启用，避免无法验证的改动）。
+> Phase 10 ✅（用户态线程：线程共享页目录、独立 16KB 栈，`thread_create/join`，
+> `t_phase10.py` 9/9；修了"线程初始 esp 贴着栈顶、syscall 取 8 参数越界"的真 bug）。
+> Phase 15 ✅（TCP 重传：记录未确认段、300ms 起指数退避、5 次退役；
+> `rtxtest` 自检不依赖真实 peer，`t_phase15.py` 7/7）。
+> Phase 12 ✅（文件权限 ACL-lite：`/etc/perms` 记 path|mode|uid，未列出默认开放、
+> root 绕过；`chmod`/`chown`/`perms`，`t_phase12.py` 9/9）。
 > Phase 9 ✅（驱动模型：builtin 驱动表 + 用户可安装驱动，`drv_register` 绑定进程、
 > 授予 ≤8 个 IO 端口、退出撤销；`drivers`/`drvload`/`drvunload`，`t_phase9.py` 19/19；
 > 另补硬盘启动来源提示）。CE ABI 现在有编译期槽位校验，防止两份头文件漂移。
