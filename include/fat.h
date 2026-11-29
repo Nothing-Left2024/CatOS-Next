@@ -121,6 +121,10 @@ uint32_t fat_alloc(void);
 /* Free one FAT slot in the cached table (fsck repair).  The caller must
  * fat_sync() to push it to disk. */
 void     fat_release(uint32_t clus);
+/* Test hook (Phase 5d): journal a FAT sector that marks one free cluster
+ * as EOC, WITHOUT committing the transaction.  Returns the cluster used,
+ * or -1.  A reboot from here must roll the sector back. */
+int      fat_debug_journal_bump(void);
 int  fat_read_cluster(uint32_t clus, uint8_t *out);
 int  fat_write_cluster(uint32_t clus, const uint8_t *buf);
 

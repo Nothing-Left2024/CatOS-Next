@@ -28,6 +28,7 @@
 #include "auth.h"
 #include "klog.h"
 #include "fsck.h"
+#include "journal.h"
 #include "recovery.h"
 #include "sysmode.h"
 
@@ -121,6 +122,8 @@ static const help_cmd_t help_cmds[] = {
     { "whoami",          "show current uid/gid (Phase 4)",                1 },
     { "dmesg [-p]",      "kernel log (Phase 5); -p = previous boot",      1 },
     { "fsck",            "read-only FAT32 consistency check (Phase 5)",   1 },
+    { "journal",         "metadata journal status (Phase 5d)",            1 },
+    { "jtest",           "stage an uncommitted txn then reboot (root)",   1 },
     { "users",           "list accounts (persistent /etc/passwd)",        1 },
     { "useradd N [PW]",  "create an account + /home/N (root)",            1 },
     { "userdel N",       "delete an account (root)",                      1 },
@@ -701,6 +704,30 @@ static void cmd_passwd(const char *arg) {
 
 static void cmd_audit(void) {
     audit_dump();
+}
+
+/* Phase 5d: journal status + a controlled crash test. */
+static void cmd_journal(void) {
+    vga_write("journal: ");
+    vga_write(journal_active() ? "active" : (journal_degraded() ? "degraded" : "off"));
+    vga_write("  slots=");
+    print_int(journal_capacity());
+    vga_write("\n");
+    journal_debug_dump();
+}
+
+static void cmd_jtest(void) {
+    int c = fat_debug_journal_bump();
+    if (c < 0) {
+        vga_write("jtest: could not stage a transaction\n");
+        return;
+    }
+    vga_write("jtest: cluster marked in an UNCOMMITTED transaction\n");
+    vga_write("       power the machine off now; the next mount must roll it back\n");
+    /* Deliberately do NOT reboot from here: the test harness stops QEMU so
+     * the disk backend is flushed with the header still ACTIVE.  A real
+     * power cut behaves the same or better (if the cache is lost, the FAT
+     * write is lost with it, which is also consistent). */
 }
 
 /* Phase 5b: FAT32 consistency checker (read-only). */
@@ -2269,6 +2296,7 @@ int shell_exec_line(const char *line, int nested) {
             if (!strcmp_(cmd, "mount") && *arg) privileged = 1;
             if (!strcmp_(cmd, "kill")) privileged = 1;
             if (!strcmp_(cmd, "useradd") || !strcmp_(cmd, "userdel")) privileged = 1;
+            if (!strcmp_(cmd, "jtest")) privileged = 1;
             /* fsck -r writes to the FAT: root only */
             if (!strcmp_(cmd, "fsck") && *arg) privileged = 1;
             if (privileged && auth_uid() != UID_ROOT) {
@@ -2308,6 +2336,8 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "passwd"))     cmd_passwd(arg);
         else if (!strcmp_(cmd, "dmesg"))      cmd_dmesg(arg);
         else if (!strcmp_(cmd, "fsck"))       cmd_fsck(arg);
+        else if (!strcmp_(cmd, "journal"))    cmd_journal();
+        else if (!strcmp_(cmd, "jtest"))      cmd_jtest();
         else if (!strcmp_(cmd, "ps"))         { vga_page_begin(); proc_list(); vga_page_end(); }
         else if (!strcmp_(cmd, "kill"))        cmd_kill(arg);
         else if (!strcmp_(cmd, "spawn"))       cmd_spawn(arg);

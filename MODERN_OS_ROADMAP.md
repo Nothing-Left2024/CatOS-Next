@@ -15,8 +15,8 @@
 > Phase 3b ✅（fork() + PROC_MAX 32 + 地址空间深拷贝写隔离，`t_phase3b.py` 6/6；
 > COW/按需分页/mmap 仍留待后续）。
 > Phase 5 ✅（5a 持久化 klog/`dmesg -p`、5b 内核 `fsck` 检测+`-r` 修复、5c 脏标志崩溃检测，
-> `t_phase5.py` 15/15）。**说明**：完整 FAT journaling（WAL 重放）未实现，当前是
-> "检测 + 修复"而非"预防"。
+> `t_phase5.py` 15/15；5d 扇区级 undo journal 挂在卷保留区 8..31，FAT 表与目录项写
+> 全部走日志，挂载时回滚未提交事务，`t_phase5d.py` 9/9）。
 > Phase 6a ✅（多用户持久化：/etc/passwd、useradd/userdel/passwd/users、
 > 每用户 /home/<name> 本地存储、live/installed 模式门控，`t_phase6_users.py` 20/20）。
 > 下方评分卡保留最初盘点值作基线，已落地项加 ✅。
@@ -62,7 +62,7 @@ GUI 与网络功能已经领先于底层地基，继续堆功能只会放大架�
 | | 文件描述符 / 多开文件 | ◐ ✅ | Phase 2a：每进程 8 fd 表 + 4 槽文件缓冲池（原 `g_ent` 单缓冲已拆）；CE ABI 重定向待 2b |
 | | 文件权限 | ○ | 无 uid/gid/权限位，只有 FAT 只读属性未用 |
 | | 空间管理 | ◐ | `df` 准确；无碎片整理、无配额 |
-| | 一致性/崩溃恢复 | ◐ ✅ | Phase 5b/5c：内核 `fsck`（检测+`-r` 回收泄漏簇）+ 脏标志崩溃检测；真 journal 未做 |
+| | 一致性/崩溃恢复 | ● ✅ | Phase 5b/5c/5d：`fsck` + 脏标志 + 扇区级 undo journal（回滚未提交元数据） |
 | | 设备驱动 | ◐ | AHCI/ATA/ATAPI/4 款网卡/键鼠，自动探测 |
 | | 中断处理 | ◐ | IDT + PIC 重映射；仅 PIT/键盘/鼠标 IRQ 真正启用 |
 | | I/O 调度/块缓存 | ○ | 网卡全轮询（`net_poll`），无电梯调度、无统一块缓存 |
@@ -84,7 +84,7 @@ GUI 与网络功能已经领先于底层地基，继续堆功能只会放大架�
 | | 用户态异常隔离 | ● ✅ | 用户态 fault 只杀进程，shell 存活（`crashtest`）；Phase 3a 加栈溢出 STACK OVERFLOW 诊断 |
 | | 内核异常恢复 | ○ | 内核 fault 即蓝屏停机，无恢复 |
 | | 日志系统 | ◐ | 串口/VGA 即时输出，无持久化 syslog |
-| | 崩溃一致性 | ◐ ✅ | Phase 5c：/var/log/state 脏标志，非正常关机后下次启动告警；无 WAL 重放 |
+| | 崩溃一致性 | ● ✅ | Phase 5c 脏标志告警 + 5d journal 回滚（FAT 表/目录项写前记日志，挂载时重放） |
 | | 单程序崩溃隔离 | ● | 已实现且验证 |
 | **5 性能与可维护性** | 调度合理性 | ○ | 固定 RR，无优先级/IO 亲和/负载均衡 |
 | | 可移植性 | ○ | x86-only、freestanding、自带工具链（教学价值高） |

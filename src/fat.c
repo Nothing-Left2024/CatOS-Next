@@ -1,4 +1,5 @@
 #include "fat.h"
+#include "journal.h"
 #include "block.h"
 #include "io.h"
 
@@ -113,6 +114,30 @@ static void dirty_clear_all(void) {
 
 static void fat_set(uint32_t c, uint32_t v);
 
+/* Phase 5d test hook: open a transaction and journal-write a FAT sector
+ * that marks one free cluster as EOC, then return WITHOUT committing.
+ * Powering off at this point must leave the on-disk FAT untouched so the
+ * next mount rolls the sector back.  The in-memory cache is deliberately
+ * not updated, so nothing downstream depends on the fake allocation. */
+int fat_debug_journal_bump(void) {
+    uint32_t c = 0;
+    for (uint32_t i = 3; i < max_clus; i++)
+        if (fat_get(i) == 0) { c = i; break; }
+    if (!c) return -1;
+
+    uint32_t off = c * 4u;
+    uint32_t lba = part_start + RESERVED + off / 512u;
+    uint8_t buf[512];
+    if (block_read(lba, 1, buf) != 0) return -1;
+    uint32_t in = off % 512u;
+    buf[in] = 0xFF; buf[in + 1] = 0xFF; buf[in + 2] = 0xFF; buf[in + 3] = 0x0F;
+
+    journal_begin();
+    if (journal_write(lba, 1, buf) != 0) { journal_end(0); return -1; }
+    /* intentionally no journal_end(): the header stays ACTIVE */
+    return (int)c;
+}
+
 /* Public wrapper for fsck: clear one cluster slot in the cache. */
 void fat_release(uint32_t c) { fat_set(c, 0); }
 
@@ -135,7 +160,7 @@ static void write_fat_region(uint32_t start) {
         uint32_t e = s;
         while (e < fat_sz && dirty_test(e) && (e - s) < 128) e++;
         uint32_t n = e - s;
-        block_write(start + s, (uint8_t)n, fat_cache + s * 512);
+        journal_write(start + s, n, fat_cache + s * 512);
         s = e;
     }
 }
@@ -157,8 +182,12 @@ static void fat_flush(void) {
     if (fat_flushing) return;
     if (!fat_dirty_count) return;
     fat_flushing = 1;
+    /* Both FAT copies belong to the same logical update: one transaction
+     * keeps them consistent even if the machine dies mid-flush. */
+    journal_begin();
     write_fat_region(part_start + RESERVED);           /* FAT #1 */
     write_fat_region(part_start + RESERVED + fat_sz);  /* FAT #2 */
+    journal_end(1);
     dirty_clear_all();
     fat_flushing = 0;
 }
@@ -779,7 +808,17 @@ static int dir_write_dent(uint32_t dirclus, const struct dent *nd) {
             struct dent *e = (struct dent *)(buf + i * DENT_SIZE);
             if (e->name[0] == 0x00 || e->name[0] == 0xE5) {
                 memcpy_(e, nd, DENT_SIZE);
-                return fat_write_cluster(c, buf);
+                /* Only the sector holding this entry changes; journal it so
+                 * a crash cannot leave a half-written directory. */
+                {
+                    uint32_t off = (uint32_t)i * DENT_SIZE;
+                    uint32_t lba = clus_lba(c) + off / 512u;
+                    int wr;
+                    journal_begin();
+                    wr = journal_write(lba, 1, buf + (off / 512u) * 512u);
+                    journal_end(wr == 0);
+                    return wr;
+                }
             }
         }
         uint32_t n = fat_get(c);
@@ -1107,6 +1146,12 @@ int fat_mount_at(uint32_t part) {
     vol_total = total32 + part;
     vol_clusters = (total32 - (rsvd + nfats * fatsz)) / spc;
 
+    /* Phase 5d: replay the journal BEFORE the FAT is cached.  Doing it the
+     * other way round leaves the rollback invisible: the cache keeps the
+     * pre-rollback bytes and the next flush would write them back. */
+    journal_mount(part, rsvd);
+    journal_recover();
+
     if (read_fat_region() != 0)
         return mfail("cannot read the FAT table");
 
@@ -1122,6 +1167,7 @@ int fat_mount_at(uint32_t part) {
     next_free = 3;
     for (uint32_t c = 3; c < max_clus; c++)
         if (fat_get(c) == 0) { next_free = c; break; }
+
     return 0;
 }
 
@@ -1163,6 +1209,8 @@ static int mwrite(uint32_t lba, uint8_t n, const void *buf) {
 }
 
 int fat_mkfs(void) {
+    /* The formatter zeroes the reserved sectors, journal included. */
+    journal_unmount();
     uint8_t mbr[512], sec[512];
     uint32_t i;
 
