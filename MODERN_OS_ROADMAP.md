@@ -20,6 +20,9 @@
 > 全部走日志，挂载时回滚未提交事务，`t_phase5d.py` 9/9）。
 > Phase 6a ✅（多用户持久化：/etc/passwd、useradd/userdel/passwd/users、
 > 每用户 /home/<name> 本地存储、live/installed 模式门控，`t_phase6_users.py` 20/20）。
+> Phase 7 ⏸（SMP：AP 启动上线但只跑 idle 循环，调度器仍是 UP-only，
+> `cpu` 命令直接显示这一限制；多核调度需要 per-CPU 状态与围绕全局的锁，
+> 当前单核测试环境无法验证，故不启用，避免无法验证的改动）。
 > 下方评分卡保留最初盘点值作基线，已落地项加 ✅。
 >
 > 本文对照一份"现代操作系统应具备的能力"清单，逐项核查 CatOS 的**真实实现程度**，

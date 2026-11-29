@@ -479,6 +479,11 @@ static void cmd_cpu(void) {
         vga_write(" idle ticks: "); print_int((int)smp_ap_ticks(i));
         vga_write("\n");
     }
+    /* Phase 7 status: the APs are alive but deliberately not scheduled.
+     * Making them run user processes needs per-CPU current/proc tables and
+     * locks around every global -- and this cannot be validated on the
+     * single-CPU test machine, so it stays an explicitly documented gap. */
+    vga_write("scheduler    : UP-only (APs idle; SMP scheduling not enabled)\n");
 }
 
 static void cmd_mem(void) {
