@@ -274,7 +274,20 @@ typedef struct catos_api {
 
     /* ---- API 2.17: fork (Phase 3b) -------------------------------- */
     int      (*fork)(void);       /* 0 in child, pid in parent */
+
+    /* ---- API 2.18: driver model (Phase 9) -------------------------
+     * A .ce that wants to be a driver calls drv_register() once, declaring
+     * the IO port range it needs; only then do drv_inb/drv_outb work, and
+     * only for that process.  kind: 1 block, 2 net, 3 input, 4 char, 5 bus.
+     * drv_register returns 0 on success. */
+    int      (*drv_register)(const char *name, int kind, int io_base, int io_count);
+    int      (*drv_outb)(int port, int val);
+    int      (*drv_inb)(int port);          /* 0..255, -1 when not granted */
 } catos_api_t;
+
+/* Must match include/ce.h and CE_API_SLOTS; the kernel asserts this at
+ * compile time so a forgotten member cannot fail silently at runtime. */
+#define CE_ABI_SLOTS 162
 
 /* the kernel overwrites this slot before entry; declare it in each app */
 extern catos_api_t *__ce_api;

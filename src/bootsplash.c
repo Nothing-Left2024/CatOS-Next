@@ -1,6 +1,7 @@
 /* bootsplash.c - text-mode startup screen with a progress bar. */
 #include "bootsplash.h"
 #include "vga.h"
+#include "bootorigin.h"
 
 #define SP_TOP     3
 #define BAR_X      12
@@ -52,6 +53,12 @@ void bootsplash_init(void) {
 
     vga_set_color(VGA_DARK_GREY, VGA_BLACK);
     vga_write_at(9, (uint8_t)(SP_TOP + 8), "x86 32-bit | FAT32 | CDE desktop | COW fork");
+
+    /* Where did we come from?  Disk boots use our own stage1/stage2, the ISO
+     * uses GRUB; saying which one this is removes all guesswork. */
+    vga_set_color(VGA_LIGHT_GREEN, VGA_BLACK);
+    vga_write_at(22, (uint8_t)(SP_TOP + 9), "boot: ");
+    vga_write_at(28, (uint8_t)(SP_TOP + 9), boot_origin());
 
     vga_set_color(VGA_LIGHT_GREY, VGA_BLACK);
     vga_write_at(BAR_X - 1, BAR_Y, "[");

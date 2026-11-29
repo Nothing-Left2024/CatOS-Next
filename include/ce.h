@@ -307,7 +307,24 @@ typedef struct catos_api {
 
     /* API 2.17: fork (Phase 3b).  0 in the child, child pid in the parent. */
     int      (*fork)(void);
+
+    /* API 2.18: driver model (Phase 9).
+     *
+     * KEEP THIS BLOCK IN SYNC WITH extapp/ce_abi.h.  There are two copies of
+     * this struct (kernel side here, ring-3 side there) and they must agree
+     * member for member: a .ce calls through slot indices, so a member that
+     * exists only in the ring-3 header reads past the end of the kernel
+     * table and lands on an ENOSYS stub (returns -1, no error message).
+     * That is exactly how the first version of drv_register "silently
+     * failed": the kernel table had 159 slots and the .ce expected 162. */
+    int      (*drv_register)(const char *name, int kind, int io_base, int io_count);
+    int      (*drv_outb)(int port, int val);
+    int      (*drv_inb)(int port);
 } catos_api_t;
+
+/* Number of callable slots; used by the stub builder and as a compile-time
+ * cross-check between the two headers (see ce.c). */
+#define CE_API_SLOTS 162
 
 /* install the API table (called once at boot) */
 void ce_init(void);

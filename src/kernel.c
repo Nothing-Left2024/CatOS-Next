@@ -14,6 +14,8 @@
 #include "klog.h"
 #include "sysmode.h"
 #include "bootsplash.h"
+#include "bootorigin.h"
+#include "driver.h"
 #include "block.h"
 #include "part.h"
 #include "fat.h"
@@ -137,6 +139,56 @@ static void storage_selftest(void) {
 }
 #endif
 
+/* ---- boot origin ---------------------------------------------------- */
+static char origin_buf[64] = "unknown";
+
+const char *boot_origin(void) { return origin_buf; }
+
+static int has_sub(const char *s, const char *sub) {
+    if (!s || !sub || !*sub) return 0;
+    for (int i = 0; s[i]; i++) {
+        int k = 0;
+        while (sub[k] && s[i + k] == sub[k]) k++;
+        if (!sub[k]) return 1;
+    }
+    return 0;
+}
+
+static void origin_append(char *d, int cap, int *o, const char *s) {
+    while (s && *s && *o < cap - 1) d[(*o)++] = *s++;
+    d[*o] = 0;
+}
+
+/* Combine "who loaded us" with "which device" into one short line. */
+static void detect_boot_origin(uint32_t mb_info) {
+    const char *loader = 0;
+    int dev = -1;
+
+    if (mb_info) {
+        const uint32_t *mbi = (const uint32_t *)mb_info;
+        if (mbi[0] & (1u << 9)) {
+            uint32_t a = mbi[0x40 / 4];
+            if (a >= 0x1000u && a < 0x100000u) loader = (const char *)a;
+        }
+        if (mbi[0] & 0x2u) dev = (int)(mbi[3] & 0xFFu);
+    }
+
+    int o = 0;
+    if (loader && has_sub(loader, "stage2")) {
+        origin_append(origin_buf, sizeof(origin_buf), &o,
+                      "CatOS bootloader (hard disk)");
+    } else if (loader && has_sub(loader, "GRUB")) {
+        origin_append(origin_buf, sizeof(origin_buf), &o, "GRUB (");
+        if (dev >= 0x80 && dev < 0xE0)      origin_append(origin_buf, sizeof(origin_buf), &o, "hard disk");
+        else if (dev >= 0xE0)               origin_append(origin_buf, sizeof(origin_buf), &o, "CD-ROM");
+        else if (dev >= 0)                  origin_append(origin_buf, sizeof(origin_buf), &o, "floppy");
+        else                                origin_append(origin_buf, sizeof(origin_buf), &o, "unknown device");
+        origin_append(origin_buf, sizeof(origin_buf), &o, ")");
+    } else {
+        origin_append(origin_buf, sizeof(origin_buf), &o, "unknown loader");
+    }
+}
+
 void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
     (void)mb_magic;
     multiboot_info_ptr = mb_info;
@@ -160,12 +212,15 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
         }
     }
 
+    detect_boot_origin(mb_info);
+
     vga_init();
     bootsplash_init();   /* startup screen with a progress bar */
     serial_init();       /* COM1 115200 8N1 before any diagnostic */
     klog_init();         /* Phase 5: dmesg ring (before anything logs) */
     sysmode_init();      /* default to live until a volume is inspected */
     klog_add("BOOT", "CatOS kernel_main entered");
+    klog_add("BOOT", boot_origin());
     mm_init(mb_info);    /* page allocator over the multiboot memory map */
     klog_add("MM", "page allocator ready");
     bootsplash_step(14, "reading the memory map");
@@ -184,6 +239,7 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
     klog_add("PROC", "scheduler up (PIT 100 Hz)");
     bootsplash_step(54, "scheduler");
     ipc_init();          /* Phase 2: per-process fd tables, pipes, signals */
+    driver_init();       /* Phase 9: builtin driver table */
     auth_init();         /* Phase 4: uid model + audit ring */
     bootsplash_step(62, "ipc + accounts");
 

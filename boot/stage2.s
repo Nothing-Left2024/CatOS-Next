@@ -156,11 +156,14 @@ load_loop:
 load_done:
     /* ---- fabricate a minimal multiboot info block ----
      * bit0 = mem_lower/mem_upper valid, bit9 = boot_loader_name valid. */
-    movl $(1 | 0x200), (MBI_ADDR)
+    /* flags: bit0 = mem_*, bit1 = boot_device is valid, bit9 = loader name.
+     * bit1 matters: without it the kernel cannot tell a disk boot from a CD
+     * boot, and the boot splash has to say "unknown". */
+    movl $(1 | 0x2 | 0x200), (MBI_ADDR)
     movl $640, (MBI_ADDR+4)          /* mem_lower in KiB */
     movzwl A_MEMUP, %eax
     movl %eax, (MBI_ADDR+8)          /* mem_upper in KiB */
-    movl $0, (MBI_ADDR+12)           /* boot_device */
+    movl $0x80, (MBI_ADDR+12)        /* boot_device: 0x80 = first hard disk */
     movl $0, (MBI_ADDR+16)           /* cmdline */
     movl $0, (MBI_ADDR+20)           /* mods_count */
     movl $0, (MBI_ADDR+24)           /* mods_addr */

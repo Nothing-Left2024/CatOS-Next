@@ -33,6 +33,8 @@
 #include "sysmode.h"
 #include "bootsplash.h"
 #include "bootselect.h"
+#include "bootorigin.h"
+#include "driver.h"
 #include "version.h"
 
 /* ---------- tiny libc ---------- */
@@ -128,6 +130,10 @@ static const help_cmd_t help_cmds[] = {
     { "journal",         "metadata journal status (Phase 5d)",            1 },
     { "nettcp",          "TCP connection table (4 slots, Phase 6b)",      1 },
     { "version",         "kernel version + installed volume version",     1 },
+    { "apiprobe",        "dump the CE API table tail (debug)",           1 },
+    { "drivers",         "list builtin and installed drivers (Phase 9)",  1 },
+    { "drvload FILE.ce", "install/run a user driver",                     1 },
+    { "drvunload NAME",  "remove a user driver (root)",                   1 },
     { "jtest",           "stage an uncommitted txn then reboot (root)",   1 },
     { "users",           "list accounts (persistent /etc/passwd)",        1 },
     { "useradd N [PW]",  "create an account + /home/N (root)",            1 },
@@ -716,6 +722,98 @@ static void cmd_audit(void) {
     audit_dump();
 }
 
+/* ABI probe: how many API slots does this kernel expose, and are the last
+ * few wired up?  Useful when a .ce built against a newer header returns
+ * -1 from a brand-new call. */
+static void cmd_apiprobe(void) {
+    extern int ce_api_count(void);
+    extern void *ce_api_fn(int);
+    int n = ce_api_count();
+    vga_write("api slots: ");
+    print_int(n);
+    vga_write("\n");
+    for (int i = n - 3; i < n; i++) {
+        if (i < 0) continue;
+        vga_write("  fn[");
+        print_int(i);
+        vga_write("] = 0x");
+        print_hex((uint32_t)(uintptr_t)ce_api_fn(i));
+        vga_write("\n");
+    }
+}
+
+/* Phase 9: driver model. */
+static void cmd_drivers(void) {
+    vga_write("name          kind   owner    ports         info\n");
+    for (int i = 0; i < driver_count(); i++) {
+        const drv_ent_t *d = driver_at(i);
+        if (!d) continue;
+        pad_to(d->name, 14);
+        pad_to(driver_kind_name(d->kind), 7);
+        if (d->builtin) {
+            pad_to("builtin", 9);
+        } else if (d->owner_pid > 0) {
+            vga_write("pid ");
+            print_int(d->owner_pid);
+            vga_write("    ");
+        } else {
+            pad_to("orphan", 9);
+        }
+        if (d->io_count > 0) {
+            vga_write("0x");
+            print_hex((uint32_t)d->io_base);
+            vga_write("-0x");
+            print_hex((uint32_t)(d->io_base + d->io_count - 1));
+            vga_write(" ");
+        } else {
+            pad_to("-", 13);
+        }
+        vga_write(d->info);
+        vga_write("\n");
+    }
+}
+
+static void cmd_drvload(char *arg) {
+    while (*arg == ' ') arg++;
+    if (!*arg) { vga_write("usage: drvload FILE.ce\n"); return; }
+    if (!fs_fs_ready() && !fs_ensure_mounted()) {
+        vga_write("drvload: no FAT32 volume\n"); return;
+    }
+    int before = driver_count();
+    char *argv[2];
+    argv[0] = arg;
+    vga_write("drvload: running ");
+    vga_write(arg);
+    vga_write("\n");
+    int rc = ce_run_nested(arg, 1, argv);
+    if (rc < 0) {
+        vga_write("drvload: cannot load it (rc=");
+        print_int(rc);
+        vga_write(")\n");
+        return;
+    }
+    if (driver_count() > before)
+        vga_write("drvload: installed - `drivers` now lists it\n");
+    else
+        vga_write("drvload: the program ran but registered nothing\n");
+}
+
+static void cmd_drvunload(const char *arg) {
+    while (*arg == ' ') arg++;
+    if (!*arg) { vga_write("usage: drvunload NAME\n"); return; }
+    char name[DRV_NAME_MAX];
+    int i = 0;
+    while (arg[i] && arg[i] != ' ' && i < DRV_NAME_MAX - 1) { name[i] = arg[i]; i++; }
+    name[i] = 0;
+    if (driver_remove(name) != 0)
+        vga_write("drvunload: no such user driver (builtins cannot be removed)\n");
+    else {
+        vga_write("drvunload: removed ");
+        vga_write(name);
+        vga_write("\n");
+    }
+}
+
 /* Phase 8: kernel + volume version. */
 static void cmd_version(void) {
     vga_write("CatOS ");
@@ -723,6 +821,9 @@ static void cmd_version(void) {
     vga_write(" (build ");
     print_int(CATOS_VERSION_NUM);
     vga_write(")\n");
+    vga_write("boot: ");
+    vga_write(boot_origin());
+    vga_write("\n");
     if (!fs_fs_ready()) { vga_write("no volume mounted\n"); return; }
     {
         char buf[24];
@@ -2368,6 +2469,7 @@ int shell_exec_line(const char *line, int nested) {
             if (!strcmp_(cmd, "kill")) privileged = 1;
             if (!strcmp_(cmd, "useradd") || !strcmp_(cmd, "userdel")) privileged = 1;
             if (!strcmp_(cmd, "jtest")) privileged = 1;
+            if (!strcmp_(cmd, "drvunload")) privileged = 1;
             /* fsck -r writes to the FAT: root only */
             if (!strcmp_(cmd, "fsck") && *arg) privileged = 1;
             if (privileged && auth_uid() != UID_ROOT) {
@@ -2410,6 +2512,10 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "journal"))    cmd_journal();
         else if (!strcmp_(cmd, "nettcp"))     cmd_nettcp();
         else if (!strcmp_(cmd, "version"))    cmd_version();
+        else if (!strcmp_(cmd, "apiprobe"))   cmd_apiprobe();
+        else if (!strcmp_(cmd, "drivers"))    cmd_drivers();
+        else if (!strcmp_(cmd, "drvload"))    cmd_drvload(arg);
+        else if (!strcmp_(cmd, "drvunload"))  cmd_drvunload(arg);
         else if (!strcmp_(cmd, "jtest"))      cmd_jtest();
         else if (!strcmp_(cmd, "ps"))         { vga_page_begin(); proc_list(); vga_page_end(); }
         else if (!strcmp_(cmd, "kill"))        cmd_kill(arg);

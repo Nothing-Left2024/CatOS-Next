@@ -11,6 +11,8 @@
 #include "io.h"
 #include "paging.h"
 #include "proc.h"
+#include "driver.h"
+#include "klog.h"
 #include "ipc.h"
 #include "job.h"
 #include "shell.h"
@@ -565,6 +567,20 @@ static int api_fd_signal(int sig, void *h)   { return h ? -1 : (int)(uintptr_t)i
 /* fork is intercepted in syscall.c before the generic table dispatch;
  * this slot only exists so the stub page builds a trampoline for index. */
 static int api_fork_placeholder(void)        { return -1; }
+
+/* API 2.18: driver model.  Registering binds the driver to the calling
+ * process; the port helpers then work only for that process. */
+static int api_drv_register(const char *name, int kind, int io_base, int io_count) {
+    return driver_register_user(name, kind, io_base, io_count);
+}
+static int api_drv_outb(int port, int val) {
+    return driver_port_out(proc_current_pid(), port, val, 8);
+}
+static int api_drv_inb(int port) {
+    int v = -1;
+    if (driver_port_in(proc_current_pid(), port, 8, &v) != 0) return -1;
+    return v;
+}
 static int api_focused_widget(void) { return cde_focused_widget(); }
 static int api_win_resize(int id, int cw, int ch) { return cde_win_resize(id, cw, ch); }
 static int api_win_maximize(int id) { return cde_win_maximize(id); }
@@ -767,11 +783,20 @@ static catos_api_t ce_api = {
     api_fd_open, api_fd_close, api_fd_read, api_fd_write,
     api_fd_dup2, api_fd_pipe, api_fd_kill, api_fd_signal,
     /* API 2.17: fork */
-    api_fork_placeholder
+    api_fork_placeholder,
+    /* API 2.18: driver model */
+    api_drv_register, api_drv_outb, api_drv_inb
 };
 
 /* Runtime view of the table for the ring-3 trampoline builder.  Every
  * member is a function pointer, so the struct is an array of pointers. */
+/* If this line fails, include/ce.h and extapp/ce_abi.h have drifted apart.
+ * They describe the same table from two sides, and a mismatch does NOT fail
+ * at runtime with an error: the .ce just gets -1 from a slot that does not
+ * exist.  Fail the build instead. */
+typedef char ce_api_slot_check[
+    (sizeof(catos_api_t) / sizeof(void *)) == CE_API_SLOTS ? 1 : -1];
+
 void *ce_api_fn(int index) {
     if (index < 0 || index >= ce_api_count()) return 0;
     return ((void **)&ce_api)[index];

@@ -16,6 +16,7 @@
 #include "fat.h"
 #include "mm.h"
 #include "paging.h"
+#include "driver.h"
 #include "gdt.h"
 #include "vga.h"
 #include "io.h"
@@ -250,6 +251,7 @@ frame_t *proc_tick(frame_t *f) {
 static void proc_reap(int slot) {
     proc_t *p = &procs[slot];
     for (int i = 0; i < p->npages; i++) page_put(p->pages[i]);
+    driver_unregister_pid(slot);   /* revoke any port grant it held */
     p->npages = 0;
     if (p->pd && !p->is_thread) paging_free_pd(p->pd);
     p->pd = 0;
