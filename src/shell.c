@@ -29,6 +29,7 @@
 #include "klog.h"
 #include "fsck.h"
 #include "recovery.h"
+#include "sysmode.h"
 
 /* ---------- tiny libc ---------- */
 static void dbg(const char *s) {
@@ -120,6 +121,10 @@ static const help_cmd_t help_cmds[] = {
     { "whoami",          "show current uid/gid (Phase 4)",                1 },
     { "dmesg [-p]",      "kernel log (Phase 5); -p = previous boot",      1 },
     { "fsck",            "read-only FAT32 consistency check (Phase 5)",   1 },
+    { "users",           "list accounts (persistent /etc/passwd)",        1 },
+    { "useradd N [PW]",  "create an account + /home/N (root)",            1 },
+    { "userdel N",       "delete an account (root)",                      1 },
+    { "passwd N PW",     "set a password (self or root)",                 1 },
     { "login USER [PW]", "switch identity (login user, root via password)",1 },
     { "su USER",         "switch user (root only)",                       1 },
     { "audit",           "dump the security audit ring",                  1 },
@@ -564,9 +569,11 @@ static void cmd_iptest(void) {
 static void cmd_whoami(void) {
     vga_write(auth_name());
     vga_write(" (uid ");
-    vga_write(auth_uid() == 0 ? "0" : "1");
+    print_int(auth_uid());
     vga_write(", gid ");
-    vga_write(auth_gid() == 0 ? "0" : "1");
+    print_int(auth_gid());
+    vga_write(", home ");
+    vga_write(auth_home());
     vga_write(")\n");
 }
 
@@ -601,6 +608,94 @@ static void cmd_su(const char *arg) {
     }
     vga_write("now ");
     vga_write(auth_name());
+    vga_write("\n");
+}
+
+/* ---- user management (persistent /etc/passwd) -------------------- */
+static void pad_to(const char *s, int width) {
+    int n = 0;
+    while (s[n]) n++;
+    vga_write(s);
+    for (int i = n; i < width; i++) vga_putc(' ');
+}
+
+static void cmd_users(void) {
+    vga_write("user        uid  home\n");
+    for (int i = 0; i < auth_user_count(); i++) {
+        const char *name = 0, *home = 0;
+        int uid = 0;
+        if (auth_user_info(i, &name, &uid, &home) != 0) continue;
+        vga_write("  ");
+        pad_to(name, 12);
+        print_int(uid);
+        vga_write("    ");
+        vga_write(home);
+        if (uid == auth_uid()) vga_write("   *current");
+        vga_write("\n");
+    }
+}
+
+/* split "NAME [PW]" into two trimmed tokens */
+static int split2(const char *arg, char *a, int acap, char *b, int bcap) {
+    while (*arg == ' ') arg++;
+    int i = 0;
+    while (arg[i] && arg[i] != ' ' && i < acap - 1) { a[i] = arg[i]; i++; }
+    a[i] = 0;
+    while (arg[i] == ' ') i++;
+    int k = 0;
+    while (arg[i] && k < bcap - 1) { b[k++] = arg[i++]; }
+    b[k] = 0;
+    return a[0] ? 0 : -1;
+}
+
+static void cmd_useradd(const char *arg) {
+    if (!sysmode_full("useradd")) return;
+    char name[AUTH_NAME_MAX], pw[AUTH_PASS_MAX];
+    if (split2(arg, name, sizeof(name), pw, sizeof(pw)) != 0) {
+        vga_write("usage: useradd NAME [PASSWORD]\n");
+        return;
+    }
+    if (auth_add_user(name, pw) != 0) {
+        vga_write("useradd: failed (root only, valid name, max 8, no duplicate)\n");
+        return;
+    }
+    vga_write("useradd: created ");
+    vga_write(name);
+    vga_write(" with home /home/");
+    vga_write(name);
+    vga_write("\n");
+}
+
+static void cmd_userdel(const char *arg) {
+    if (!sysmode_full("userdel")) return;
+    char name[AUTH_NAME_MAX], pw[AUTH_PASS_MAX];
+    if (split2(arg, name, sizeof(name), pw, sizeof(pw)) != 0) {
+        vga_write("usage: userdel NAME\n");
+        return;
+    }
+    if (auth_del_user(name) != 0) {
+        vga_write("userdel: failed (root only; root and user are protected)\n");
+        return;
+    }
+    vga_write("userdel: removed ");
+    vga_write(name);
+    vga_write(" (home directory kept)\n");
+}
+
+static void cmd_passwd(const char *arg) {
+    if (!sysmode_full("passwd")) return;
+    char who[AUTH_NAME_MAX], pw[AUTH_PASS_MAX];
+    int has_name = (split2(arg, who, sizeof(who), pw, sizeof(pw)) == 0);
+    if (!has_name) {
+        vga_write("usage: passwd [NAME] PASSWORD\n");
+        return;
+    }
+    if (auth_set_password(who, pw) != 0) {
+        vga_write("passwd: denied (change your own; root may change any)\n");
+        return;
+    }
+    vga_write("passwd: updated ");
+    vga_write(who);
     vga_write("\n");
 }
 
@@ -684,6 +779,17 @@ static void cmd_cd(const char *arg) {
      * 'format', disk swapped in) mount it now instead of refusing to move.
      * A device path (/dev/hd1) mounts its own disk inside fs_chdir. */
     while (*arg == ' ') arg++;
+    /* "~" expands to the current account home (= its local storage) */
+    char expanded[FS_PATH_MAX];
+    if (arg[0] == '~') {
+        const char *h = auth_home();
+        int o = 0;
+        while (h[o] && o < (int)sizeof(expanded) - 1) { expanded[o] = h[o]; o++; }
+        const char *rest = arg + 1;
+        while (*rest && o < (int)sizeof(expanded) - 1) expanded[o++] = *rest++;
+        expanded[o] = 0;
+        arg = expanded;
+    }
     int r = fs_chdir(arg);
     if (r == FS_ERR_NOENT && !fs_fs_ready() && fs_ensure_mounted())
         r = fs_chdir(arg);
@@ -2074,6 +2180,9 @@ void shell_run(void) {
     /* Phase 5: now that a volume is mounted, pull in the log saved by the
      * previous boot so `dmesg -p` can show how that session ended. */
     klog_load_prev();
+    auth_load();                /* persistent accounts from /etc/passwd */
+    sysmode_probe();            /* live CD vs installed disk */
+    sysmode_banner();
     /* Phase 5c: if the marker still says dirty, the last session died
      * without unmounting -- tell the user to check the volume. */
     if (recovery_was_dirty()) {
@@ -2159,6 +2268,7 @@ int shell_exec_line(const char *line, int nested) {
                              !strcmp_(cmd, "su");
             if (!strcmp_(cmd, "mount") && *arg) privileged = 1;
             if (!strcmp_(cmd, "kill")) privileged = 1;
+            if (!strcmp_(cmd, "useradd") || !strcmp_(cmd, "userdel")) privileged = 1;
             /* fsck -r writes to the FAT: root only */
             if (!strcmp_(cmd, "fsck") && *arg) privileged = 1;
             if (privileged && auth_uid() != UID_ROOT) {
@@ -2192,6 +2302,10 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "login"))      cmd_login(arg);
         else if (!strcmp_(cmd, "su"))         cmd_su(arg);
         else if (!strcmp_(cmd, "audit"))      cmd_audit();
+        else if (!strcmp_(cmd, "users"))      cmd_users();
+        else if (!strcmp_(cmd, "useradd"))    cmd_useradd(arg);
+        else if (!strcmp_(cmd, "userdel"))    cmd_userdel(arg);
+        else if (!strcmp_(cmd, "passwd"))     cmd_passwd(arg);
         else if (!strcmp_(cmd, "dmesg"))      cmd_dmesg(arg);
         else if (!strcmp_(cmd, "fsck"))       cmd_fsck(arg);
         else if (!strcmp_(cmd, "ps"))         { vga_page_begin(); proc_list(); vga_page_end(); }

@@ -33,6 +33,8 @@ def _disk_args():
     replace that entirely, e.g. to put the same image behind AHCI:
       QRUN_DRIVE='-drive id=hd0,file=...,if=none -device ide-hd,drive=hd0,bus=ahci.0'
     """
+    if os.environ.get('QRUN_NO_DISK'):
+        return []          # diskless boot: the kernel builds a RAM disk (live)
     d = os.environ.get('QRUN_DRIVE')
     if d:
         return d.split()

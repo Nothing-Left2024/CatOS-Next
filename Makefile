@@ -15,7 +15,7 @@ ISO   := catos.iso
 SRCS_C := src/kernel.c src/vga.c src/keyboard.c src/rtc.c src/shell.c src/fs.c \
           src/ata.c src/atapi.c src/fat.c src/iso.c src/vfs.c \
           src/ce.c src/net.c src/builtin_apps.c \
-          src/idt.c src/gdt.c src/paging.c src/proc.c src/sync.c src/ipc.c src/auth.c src/klog.c src/fsck.c src/recovery.c src/syscall.c \
+          src/idt.c src/gdt.c src/paging.c src/proc.c src/sync.c src/ipc.c src/auth.c src/klog.c src/fsck.c src/recovery.c src/sysmode.c src/journal.c src/syscall.c \
           src/gfx.c src/gfx_font.c src/mouse.c src/cde.c src/mm.c src/ksym.c \
           src/usb.c src/vol.c src/install.c
 OBJS   := $(patsubst src/%.c,$(BUILD)/%.o,$(SRCS_C))

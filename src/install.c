@@ -386,6 +386,8 @@ static void do_install(void) {
     fs_mkdir("/home/user");
     fs_mkdir("/var");
     fs_mkdir("/var/log");
+    fs_mkdir("/root");
+    fs_mkdir("/etc");
     if (st_mark) {
         /* The fourth argument is the byte count: passing 0 here created
          * SYSTEM.TXT as an empty file, so a freshly installed disk had a

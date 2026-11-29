@@ -12,6 +12,7 @@
 #include "ipc.h"
 #include "auth.h"
 #include "klog.h"
+#include "sysmode.h"
 #include "block.h"
 #include "part.h"
 #include "fat.h"
@@ -161,6 +162,7 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
     vga_init();
     serial_init();       /* COM1 115200 8N1 before any diagnostic */
     klog_init();         /* Phase 5: dmesg ring (before anything logs) */
+    sysmode_init();      /* default to live until a volume is inspected */
     klog_add("BOOT", "CatOS kernel_main entered");
     mm_init(mb_info);    /* page allocator over the multiboot memory map */
     klog_add("MM", "page allocator ready");

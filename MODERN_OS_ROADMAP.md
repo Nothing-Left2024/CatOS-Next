@@ -16,7 +16,10 @@
 > COW/按需分页/mmap 仍留待后续）。
 > Phase 5 ✅（5a 持久化 klog/`dmesg -p`、5b 内核 `fsck` 检测+`-r` 修复、5c 脏标志崩溃检测，
 > `t_phase5.py` 15/15）。**说明**：完整 FAT journaling（WAL 重放）未实现，当前是
-> "检测 + 修复"而非"预防"。下方评分卡保留最初盘点值作基线，已落地项加 ✅。
+> "检测 + 修复"而非"预防"。
+> Phase 6a ✅（多用户持久化：/etc/passwd、useradd/userdel/passwd/users、
+> 每用户 /home/<name> 本地存储、live/installed 模式门控，`t_phase6_users.py` 20/20）。
+> 下方评分卡保留最初盘点值作基线，已落地项加 ✅。
 >
 > 本文对照一份"现代操作系统应具备的能力"清单，逐项核查 CatOS 的**真实实现程度**，
 > 给出差距、分期路线、验收标准与风险。所有结论都落到具体文件或函数；
@@ -69,9 +72,9 @@ GUI 与网络功能已经领先于底层地基，继续堆功能只会放大架�
 | | 命令行 | ● | 完整 shell：历史/分页/重定向/PATH/多类命令 |
 | | 图形界面 | ◐ | CDE 0.19 Win95 风格：窗口/任务栏/菜单/多进程 guest |
 | | 多任务 | ◐ | 8 进程抢占；无线程、无优先级 |
-| | 多用户 | ◐ ✅ | Phase 4：root/user uid、login/su/whoami、敏感命令门控（教学版，密码为固定哈希） |
+| | 多用户 | ● ✅ | Phase 4+6a：持久化 /etc/passwd、useradd/userdel/passwd/users、每用户 /home/<name> 本地存储 |
 | | 多处理器 | ○ | AP 已唤醒并计核（`src/smp.c`），但**不参与调度** |
-| **3 安全与保护** | 身份认证 | ◐ ✅ | Phase 4：login root/user，固定 FNV-1a 哈希口令（教学版，非真安全） |
+| **3 安全与保护** | 身份认证 | ● ✅ | Phase 4+6a：/etc/passwd 持久化账号，useradd/userdel/passwd，FNV-1a 教学哈希 |
 | | 授权与权限控制 | ◐ ✅ | Phase 4：uid/gid + format/install/mount N/kill 门控；文件 rwx 位未做 |
 | | 进程隔离 | ◐ | ring3 + 独立页目录，用户态野指针只杀自己（已验证） |
 | | 内存保护 | ◐ | 页级 supervisor/user位；无 COW、无栈保护 |

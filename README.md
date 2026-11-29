@@ -13,9 +13,14 @@
 - **fd 表 + 多开文件 + pipe + 信号（Phase 2）**：每进程 8 个 fd（0/1/2 = stdio），
   文件缓冲池 4 槽（多个编辑器不再互相踩数据），`ipc_pipe` 环形管道、`dup2`、`kill`/`signal`
   基础信号；`iptest` 命令验证管道往返 + 双文件隔离 + 信号 handler 投递
-- **多用户与权限（Phase 4）**：root/user 双身份（`whoami`/`login`/`su`），
-  `format`/`install`/`mount N`/`kill` 需 root，`/etc/shadow` 对普通用户拒绝，
-  32 条审计环（`audit` 命令）；注意这是教学模型，口令为固定哈希、非真实安全
+- **多用户与权限（Phase 4）**：账号持久化在 `/etc/passwd`（`name:uid:hash:home`），
+  `users`/`useradd`/`userdel`/`passwd`/`login`/`su`/`whoami` 全套命令；
+  每个账号有独立 `/home/<name>` 作为本地存储，登录后自动进入，`cd ~` 回到 home；
+  `format`/`install`/`mount N`/`kill`/`useradd`/`userdel`/`fsck -r` 需 root；
+  32 条审计环（`audit`）；口令是 FNV-1a 教学哈希，非真实安全
+- **运行模式（live / installed）**：无磁盘或用 RAM 盘启动时为 `live-cd`，
+  禁用持久化账号管理等高级功能并提示 `install` 到硬盘；真实磁盘装好系统后为
+  `installed`，启动横幅直接显示当前模式
 - **可靠性与崩溃恢复（Phase 5）**：内核日志环 + 落盘 `/var/log/klog`（`dmesg` 看本次、
   `dmesg -p` 看上次启动，含上次 fault/panic 记录）；`fsck` 只读检查 FAT32
   （环/交叉链接/坏链/泄漏簇），`fsck -r` 回收泄漏簇；`/var/log/state` 脏标志
@@ -110,7 +115,7 @@
 ## Shell 命令
 | 类别 | 命令 |
 |---|---|
-| 系统 | `help [CMD]` `clear` `echo TEXT` `about` `uname` `date` `mem` `hwinfo`（别名 `hw`，CPU/内存/SATA/PCI/网卡） `disk` `cpu` `memtest` `pagesweep` `synctest`（锁/线程自检） `iptest`（fd/pipe/信号自检） `whoami` `login USER [PW]` `su USER` `audit` `dmesg [-p]` `fsck [-r]` `color N` `reboot` `hang` `bsod`（蓝屏演示） |
+| 系统 | `help [CMD]` `clear` `echo TEXT` `about` `uname` `date` `mem` `hwinfo`（别名 `hw`，CPU/内存/SATA/PCI/网卡） `disk` `cpu` `memtest` `pagesweep` `synctest`（锁/线程自检） `iptest`（fd/pipe/信号自检） `whoami` `users` `useradd N [PW]` `userdel N` `passwd N PW` `login USER [PW]` `su USER` `audit` `dmesg [-p]` `fsck [-r]` `color N` `reboot` `hang` `bsod`（蓝屏演示） |
 | 进程 | `run FILE.ce [args..]`（ring3 隔离） `spawn FILE.ce` `ps` `kill PID` |
 | 文件 | `ls [PATH]`（别名 `dir`） `cd [PATH]` `pwd` `mkdir PATH` `touch FILE` `cat FILE` `cp SRC DST` `mv SRC DST` `rm [-r] PATH` `df` `edit FILE` `format` |
 | VFS | `mount`（挂载 /cd） `umount` `ls /cd` `cat /cd/...` |
