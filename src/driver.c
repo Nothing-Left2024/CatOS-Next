@@ -3,9 +3,16 @@
 #include "io.h"
 #include "klog.h"
 #include "proc.h"
+#include "fs.h"
+#include "ce.h"
 
 static drv_ent_t drvs[DRV_MAX];
 static int       drv_n;
+
+/* Most recent successful user registration.  drvinstall needs it because
+ * the driver process is already gone when it looks, and a table scan
+ * cannot distinguish "just adopted" from "was already there". */
+static char last_reg[DRV_NAME_MAX];
 
 static int slen(const char *s) { int n = 0; while (s && s[n]) n++; return n; }
 static void copy_(char *d, const char *s, int cap) {
@@ -61,8 +68,30 @@ int driver_register_builtin(const char *name, int kind, const char *info) {
 
 int driver_register_user(const char *name, int kind, int io_base, int io_count) {
     if (!name_ok(name)) { klog_add("DRV", "register: bad name"); return -1; }
-    if (drv_n >= DRV_MAX) { klog_add("DRV", "register: table full"); return -1; }
-    if (find(name) >= 0) { klog_add("DRV", "register: name taken"); return -1; }
+    if (drv_n >= DRV_MAX) { klog_add("DRV", "table full"); return -1; }
+
+    /* A name held by a LIVE process cannot be taken, but an orphan entry
+     * (its process exited) is a leftover, not a claim: let the new instance
+     * adopt it.  Without this a driver could only ever be loaded once per
+     * boot -- the second drvload/drvinstall always failed with "name taken"
+     * because the first run left its entry behind. */
+    {
+        int ex = find(name);
+        if (ex >= 0) {
+            if (drvs[ex].builtin) { klog_add("DRV", "name is a builtin"); return -1; }
+            if (drvs[ex].owner_pid > 0) { klog_add("DRV", "name taken"); return -1; }
+            int pid0 = proc_current_pid();
+            if (pid0 <= 0) { klog_add("DRV", "no owning process"); return -1; }
+            drvs[ex].owner_pid = pid0;
+            drvs[ex].kind = kind;
+            drvs[ex].io_base = io_base;
+            drvs[ex].io_count = io_count;
+            copy_(drvs[ex].info, "user-installed driver", DRV_INFO_MAX);
+            copy_(last_reg, name, DRV_NAME_MAX);
+            klog_add("DRV", name);
+            return 0;
+        }
+    }
 
     int pid = proc_current_pid();
     if (pid <= 0) { klog_add("DRV", "register: no owning process"); return -1; }
@@ -94,6 +123,7 @@ int driver_register_user(const char *name, int kind, int io_base, int io_count) 
     d->kind = kind;
     d->builtin = 0;
     d->owner_pid = pid;
+    copy_(last_reg, name, DRV_NAME_MAX);
     d->io_base = io_base;
     d->io_count = io_count;
     copy_(d->info, "user-installed driver", DRV_INFO_MAX);
@@ -163,6 +193,257 @@ int driver_port_in(int pid, int port, int width, int *out) {
     else if (width == 16) *out = (int)inw((uint16_t)port);
     else                  *out = (int)inb((uint16_t)port);
     return 0;
+}
+
+int driver_info(const char *name, int *kind, int *owner,
+                int *io_base, int *io_count) {
+    int i = find(name);
+    if (i < 0) return -1;
+    if (kind)     *kind = drvs[i].kind;
+    if (owner)    *owner = drvs[i].builtin ? 0 : drvs[i].owner_pid;
+    if (io_base)  *io_base = drvs[i].io_base;
+    if (io_count) *io_count = drvs[i].io_count;
+    return 0;
+}
+
+int driver_unregister_owned(const char *name, int pid) {
+    int i = find(name);
+    if (i < 0) return -1;
+    if (drvs[i].builtin) return -1;              /* built-ins stay */
+    if (drvs[i].owner_pid != pid) return -1;     /* not yours */
+    return driver_remove(name);
+}
+
+/* ---- persistence: /etc/drivers.conf ---------------------------------- */
+
+#define CONF_MAX 12
+
+static char conf_path[CONF_MAX][40];
+static char conf_name[CONF_MAX][DRV_NAME_MAX];
+static int  conf_n;
+static int  conf_loaded;
+
+/* ---- device data channels -------------------------------------------
+ *
+ * Registering a driver gives it IO ports, but a port-driven device also
+ * needs a way to hand DATA to programs (a sensor reading, a frame, a
+ * status line).  Each channel is a small kernel-side ring: the driver
+ * pushes into it, /dev/<name> reads from it, and writes to /dev/<name> go
+ * the other way.  The ring lives in the kernel, so neither side can
+ * corrupt the other's buffer and no scheduler gymnastics are needed. */
+#define DRV_DEV_MAX 4
+#define DRV_DEV_BUF 1024
+
+typedef struct {
+    int      used;
+    char     name[DRV_NAME_MAX];
+    int      owner_pid;
+    uint8_t  buf[DRV_DEV_BUF];
+    int      head, tail, count;
+} drv_dev_t;
+
+static drv_dev_t drv_devs[DRV_DEV_MAX];
+
+
+int driver_conf_count(void) { return conf_n; }
+
+int driver_conf_at(int i, const char **path, const char **name) {
+    if (i < 0 || i >= conf_n) return -1;
+    if (path) *path = conf_path[i];
+    if (name) *name = conf_name[i];
+    return 0;
+}
+
+static int conf_find_name(const char *name) {
+    for (int i = 0; i < conf_n; i++) if (same(conf_name[i], name)) return i;
+    return -1;
+}
+static int conf_find_path(const char *path) {
+    for (int i = 0; i < conf_n; i++) if (same(conf_path[i], path)) return i;
+    return -1;
+}
+
+static void conf_load(void) {
+    if (conf_loaded) return;
+    conf_loaded = 1;
+    conf_n = 0;
+    char buf[1024];
+    int n = fs_read_text("/etc/drivers.conf", buf, (int)sizeof(buf) - 1);
+    if (n <= 0) return;
+    buf[n] = 0;
+    int i = 0;
+    while (i < n && conf_n < CONF_MAX) {
+        char p[40], nm[DRV_NAME_MAX];
+        int pn = 0, nn = 0, field = 0, any = 0;
+        while (i < n && buf[i] != '\n') {
+            char c = buf[i++];
+            if (c == '\r') continue;
+            if (c == '|') { field = 1; any = 1; continue; }
+            if (!field) { if (pn < (int)sizeof(p) - 1) p[pn++] = c; }
+            else        { if (nn < DRV_NAME_MAX - 1) nm[nn++] = c; }
+        }
+        i++;
+        if (!any || !pn) continue;
+        p[pn] = 0; nm[nn] = 0;
+        copy_(conf_path[conf_n], p, 40);
+        copy_(conf_name[conf_n], nm, DRV_NAME_MAX);
+        conf_n++;
+    }
+}
+
+static int conf_save(void) {
+    char buf[1024];
+    int o = 0;
+    for (int i = 0; i < conf_n && o < (int)sizeof(buf) - 48; i++) {
+        const char *p = conf_path[i];
+        while (*p && o < (int)sizeof(buf) - 48) buf[o++] = *p++;
+        buf[o++] = '|';
+        p = conf_name[i];
+        while (*p && o < (int)sizeof(buf) - 48) buf[o++] = *p++;
+        buf[o++] = '\n';
+    }
+    return fs_write_raw("/etc/drivers.conf", buf, (uint32_t)o);
+}
+
+int driver_install(const char *path, const char *name) {
+    conf_load();
+    if (!path || !*path || !name_ok(name)) return -1;
+    if (conf_find_name(name) >= 0) return -2;      /* already installed */
+    if (conf_n >= CONF_MAX) return -3;
+    copy_(conf_path[conf_n], path, 40);
+    copy_(conf_name[conf_n], name, DRV_NAME_MAX);
+    conf_n++;
+    return conf_save();
+}
+
+int driver_uninstall(const char *name) {
+    conf_load();
+    int i = conf_find_name(name);
+    if (i < 0) return -1;
+    for (int k = i; k < conf_n - 1; k++) {
+        copy_(conf_path[k], conf_path[k + 1], 40);
+        copy_(conf_name[k], conf_name[k + 1], DRV_NAME_MAX);
+    }
+    conf_n--;
+    driver_remove(name);
+    return conf_save();
+}
+
+/* Run every installed driver.  Called after the volume is mounted; each one
+ * goes through the normal .ce path, so a broken driver can only fail
+ * itself. */
+int driver_autoload(void) {
+    conf_load();
+    int ok = 0;
+    for (int i = 0; i < conf_n; i++) {
+        char *argv[2];
+        argv[0] = conf_path[i];
+        if (ce_run_nested(conf_path[i], 1, argv) >= 0) ok++;
+    }
+    return ok;
+}
+
+const char *driver_last_registered(void) { return last_reg; }
+void driver_clear_last_registered(void) { last_reg[0] = 0; }
+
+/* ---- device channels ------------------------------------------------- */
+
+int driver_dev_attach(const char *name) {
+    if (!name_ok(name)) return -1;
+    int pid = proc_current_pid();
+    if (pid <= 0) return -1;
+    for (int i = 0; i < DRV_DEV_MAX; i++)
+        if (drv_devs[i].used && same(drv_devs[i].name, name)) {
+            if (drv_devs[i].owner_pid == pid) return 0;   /* idempotent */
+            return -1;                                     /* someone else's */
+        }
+    for (int i = 0; i < DRV_DEV_MAX; i++) {
+        if (drv_devs[i].used) continue;
+        drv_devs[i].used = 1;
+        copy_(drv_devs[i].name, name, DRV_NAME_MAX);
+        drv_devs[i].owner_pid = pid;
+        drv_devs[i].head = drv_devs[i].tail = drv_devs[i].count = 0;
+        klog_add("DRV", "device channel up");
+        return i;
+    }
+    return -1;
+}
+
+static int dev_find(const char *name, int pid) {
+    for (int i = 0; i < DRV_DEV_MAX; i++)
+        if (drv_devs[i].used && same(drv_devs[i].name, name)) {
+            if (pid > 0 && drv_devs[i].owner_pid != pid) return -1;
+            return i;
+        }
+    return -1;
+}
+
+static int dev_push_idx(int i, const void *data, int n) {
+    drv_dev_t *d = &drv_devs[i];
+    const uint8_t *p = (const uint8_t *)data;
+    int put = 0;
+    while (put < n && d->count < DRV_DEV_BUF) {
+        d->buf[d->head] = p[put++];
+        d->head = (d->head + 1) % DRV_DEV_BUF;
+        d->count++;
+    }
+    return put;
+}
+
+static int dev_pull_idx(int i, void *out, int n) {
+    drv_dev_t *d = &drv_devs[i];
+    uint8_t *p = (uint8_t *)out;
+    int got = 0;
+    while (got < n && d->count > 0) {
+        p[got++] = d->buf[d->tail];
+        d->tail = (d->tail + 1) % DRV_DEV_BUF;
+        d->count--;
+    }
+    return got;
+}
+
+int driver_dev_push(const char *name, const void *data, int n) {
+    int i = dev_find(name, proc_current_pid());
+    if (i < 0 || !data || n <= 0) return -1;
+    return dev_push_idx(i, data, n);
+}
+
+int driver_dev_pull(const char *name, void *out, int n) {
+    int i = dev_find(name, proc_current_pid());
+    if (i < 0 || !out || n <= 0) return -1;
+    return dev_pull_idx(i, out, n);
+}
+
+/* Called from devfs on behalf of whichever program opened /dev/<name>. */
+int driver_dev_read(int i, char *buf, int max) {
+    if (i < 0 || i >= DRV_DEV_MAX || !drv_devs[i].used) return -1;
+    if (!buf || max < 1) return -1;
+    return dev_pull_idx(i, buf, max);
+}
+
+int driver_dev_write(int i, const char *data, int n) {
+    if (i < 0 || i >= DRV_DEV_MAX || !drv_devs[i].used) return -1;
+    if (!data || n <= 0) return -1;
+    return dev_push_idx(i, data, n);
+}
+
+int driver_dev_count(void) {
+    int n = 0;
+    for (int i = 0; i < DRV_DEV_MAX; i++) if (drv_devs[i].used) n++;
+    return n;
+}
+
+const char *driver_dev_name(int i) {
+    if (i < 0 || i >= DRV_DEV_MAX || !drv_devs[i].used) return 0;
+    return drv_devs[i].name;
+}
+
+void driver_dev_release_pid(int pid) {
+    for (int i = 0; i < DRV_DEV_MAX; i++)
+        if (drv_devs[i].used && drv_devs[i].owner_pid == pid) {
+            drv_devs[i].used = 0;
+            drv_devs[i].count = 0;
+        }
 }
 
 void driver_init(void) {

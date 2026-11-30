@@ -140,6 +140,9 @@ static const help_cmd_t help_cmds[] = {
     { "drivers",         "list builtin and installed drivers (Phase 9)",  1 },
     { "drvload FILE.ce", "install/run a user driver",                     1 },
     { "drvunload NAME",  "remove a user driver (root)",                   1 },
+    { "drvinstall FILE",  "install a driver to load at boot (root)",      1 },
+    { "drvuninstall NAME", "drop a driver from the boot list (root)",     1 },
+    { "drvconf",         "list drivers installed for boot",              1 },
     { "jtest",           "stage an uncommitted txn then reboot (root)",   1 },
     { "users",           "list accounts (persistent /etc/passwd)",        1 },
     { "useradd N [PW]",  "create an account + /home/N (root)",            1 },
@@ -908,6 +911,74 @@ static void cmd_drvload(char *arg) {
         vga_write("drvload: installed - `drivers` now lists it\n");
     else
         vga_write("drvload: the program ran but registered nothing\n");
+}
+
+/* Phase 9b: install a driver so it loads at every boot.
+ *
+ * The .ce itself does not know its own driver name, so we run it first and
+ * read the name back out of the table: whatever entry appeared is what gets
+ * written to /etc/drivers.conf.  A program that registers nothing is not
+ * recorded, so a typo cannot add a useless entry. */
+static void cmd_drvinstall(char *arg) {
+    while (*arg == ' ') arg++;
+    if (!*arg) { vga_write("usage: drvinstall FILE.ce\n"); return; }
+    if (!fs_fs_ready() && !fs_ensure_mounted()) {
+        vga_write("drvinstall: no FAT32 volume\n"); return;
+    }
+
+    char *argv[2];
+    argv[0] = arg;
+    vga_write("drvinstall: running "); vga_write(arg); vga_write("\n");
+    driver_clear_last_registered();
+    if (ce_run_nested(arg, 1, argv) < 0) {
+        vga_write("drvinstall: cannot load it\n");
+        return;
+    }
+
+    const char *name = driver_last_registered();
+    if (!name || !*name) {
+        vga_write("drvinstall: the program registered no driver - not installed\n");
+        return;
+    }
+
+    int rc = driver_install(arg, name);
+    if (rc == 0) {
+        vga_write("drvinstall: '"); vga_write(name);
+        vga_write("' will load at every boot\n");
+    } else if (rc == -2) {
+        vga_write("drvinstall: already installed\n");
+    } else {
+        vga_write("drvinstall: cannot write /etc/drivers.conf\n");
+    }
+}
+
+static void cmd_drvconf(void) {
+    int n = driver_conf_count();
+    vga_write("installed drivers (/etc/drivers.conf)\n");
+    for (int i = 0; i < n; i++) {
+        const char *p = 0, *nm = 0;
+        if (driver_conf_at(i, &p, &nm) != 0) continue;
+        vga_write("  ");
+        pad_to(nm, 14);
+        vga_write(p);
+        vga_write("\n");
+    }
+    if (!n) vga_write("  (none)\n");
+}
+
+static void cmd_drvuninstall(const char *arg) {
+    while (*arg == ' ') arg++;
+    if (!*arg) { vga_write("usage: drvuninstall NAME\n"); return; }
+    char name[DRV_NAME_MAX];
+    int i = 0;
+    while (arg[i] && arg[i] != ' ' && i < DRV_NAME_MAX - 1) { name[i] = arg[i]; i++; }
+    name[i] = 0;
+    if (driver_uninstall(name) != 0) {
+        vga_write("drvuninstall: not in /etc/drivers.conf\n");
+        return;
+    }
+    vga_write("drvuninstall: "); vga_write(name);
+    vga_write(" removed (takes effect next boot)\n");
 }
 
 static void cmd_drvunload(const char *arg) {
@@ -2503,6 +2574,15 @@ void shell_run(void) {
     klog_load_prev();
     auth_load();                /* persistent accounts from /etc/passwd */
     perm_load();                /* Phase 12: file owner/mode table */
+    /* Phase 9b: run every driver recorded in /etc/drivers.conf */
+    {
+        int nd = driver_autoload();
+        if (nd > 0) {
+            vga_write("drivers: autoloaded ");
+            print_int(nd);
+            vga_write(" from /etc/drivers.conf\n");
+        }
+    }
     sysmode_probe();            /* live CD vs installed disk */
     sysmode_banner();
     /* Phase 5c: if the marker still says dirty, the last session died
@@ -2593,6 +2673,8 @@ int shell_exec_line(const char *line, int nested) {
             if (!strcmp_(cmd, "useradd") || !strcmp_(cmd, "userdel")) privileged = 1;
             if (!strcmp_(cmd, "jtest")) privileged = 1;
             if (!strcmp_(cmd, "drvunload")) privileged = 1;
+            if (!strcmp_(cmd, "drvinstall")) privileged = 1;
+            if (!strcmp_(cmd, "drvuninstall")) privileged = 1;
             if (!strcmp_(cmd, "chown")) privileged = 1;
             /* fsck -r writes to the FAT: root only */
             if (!strcmp_(cmd, "fsck") && *arg) privileged = 1;
@@ -2645,6 +2727,9 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "drivers"))    cmd_drivers();
         else if (!strcmp_(cmd, "drvload"))    cmd_drvload(arg);
         else if (!strcmp_(cmd, "drvunload"))  cmd_drvunload(arg);
+        else if (!strcmp_(cmd, "drvinstall"))   cmd_drvinstall(arg);
+        else if (!strcmp_(cmd, "drvuninstall")) cmd_drvuninstall(arg);
+        else if (!strcmp_(cmd, "drvconf"))      cmd_drvconf();
         else if (!strcmp_(cmd, "jtest"))      cmd_jtest();
         else if (!strcmp_(cmd, "ps"))         { vga_page_begin(); proc_list(); vga_page_end(); }
         else if (!strcmp_(cmd, "kill"))        cmd_kill(arg);

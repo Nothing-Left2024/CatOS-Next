@@ -291,11 +291,24 @@ typedef struct catos_api {
      * thread_join(tid) waits for it and returns its exit code. */
     int      (*thread_create)(void *entry, void *arg);
     int      (*thread_join)(int tid);
+
+    /* API 2.20: complete driver API for programs.
+     *
+     * drv_list(index, buf, cap) enumerates the table: 1 = name filled,
+     * 0 = end.  drv_info() reports what `drivers` shows.  drv_unregister()
+     * removes a driver the caller owns.  drv_out/drv_in add 16/32-bit port
+     * access next to the 8-bit helpers. */
+    int      (*drv_list)(int index, char *name, int cap);
+    int      (*drv_info)(const char *name, int *kind, int *owner,
+                         int *io_base, int *io_count);
+    int      (*drv_unregister)(const char *name);
+    int      (*drv_out)(int port, int val, int width);
+    int      (*drv_in)(int port, int width);
 } catos_api_t;
 
 /* Must match include/ce.h and CE_API_SLOTS; the kernel asserts this at
  * compile time so a forgotten member cannot fail silently at runtime. */
-#define CE_ABI_SLOTS 164
+#define CE_ABI_SLOTS 169
 
 /* the kernel overwrites this slot before entry; declare it in each app */
 extern catos_api_t *__ce_api;

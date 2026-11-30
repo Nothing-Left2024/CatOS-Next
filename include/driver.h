@@ -65,4 +65,39 @@ int  driver_port_in(int pid, int port, int width, int *out);
 
 const char *driver_kind_name(int kind);
 
+/* Look up by name; 0 = found and outputs filled, -1 = no such driver. */
+int  driver_info(const char *name, int *kind, int *owner,
+                 int *io_base, int *io_count);
+
+/* Unregister a driver on behalf of `pid`; only the owner may do this and
+ * built-ins are never removable.  0 = removed. */
+int  driver_unregister_owned(const char *name, int pid);
+
+/* Persistence: /etc/drivers.conf holds one "path|name" line per installed
+ * driver.  driver_install() records it, driver_uninstall() drops it, and
+ * driver_autoload() runs them all at boot. */
+int  driver_install(const char *path, const char *name);
+int  driver_uninstall(const char *name);
+int  driver_conf_count(void);
+int  driver_conf_at(int i, const char **path, const char **name);
+int  driver_autoload(void);
+/* Name registered by the most recent driver process ("" if none).
+ * drvinstall uses it to record what the program just installed,
+ * which a table scan cannot tell from an entry that already existed. */
+const char *driver_last_registered(void);
+
+/* ---- device data channels (Phase 9c) --------------------------------
+ * A registered driver may expose one data channel under its own name.
+ * Programs read it as /dev/<name>; writes to /dev/<name> are readable by
+ * the driver with driver_dev_pull(). */
+int          driver_dev_attach(const char *name);
+int          driver_dev_push(const char *name, const void *data, int n);
+int          driver_dev_pull(const char *name, void *out, int n);
+int          driver_dev_read(int i, char *buf, int max);
+int          driver_dev_write(int i, const char *data, int n);
+int          driver_dev_count(void);
+const char  *driver_dev_name(int i);
+void         driver_dev_release_pid(int pid);
+void driver_clear_last_registered(void);
+
 #endif

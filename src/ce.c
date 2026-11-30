@@ -590,6 +590,33 @@ static int api_thread_create(void *entry, void *arg) {
 static int api_thread_join(int tid) {
     return proc_wait(tid);
 }
+
+/* API 2.20: the rest of the driver API.  User pointers are valid here
+ * because a syscall runs with the caller's CR3, which is how fd_read and
+ * friends already copy into program buffers. */
+static int api_drv_list(int index, char *name, int cap) {
+    const drv_ent_t *d = driver_at(index);
+    if (!d || !name || cap < 2) return 0;
+    int i = 0;
+    while (d->name[i] && i < cap - 1) { name[i] = d->name[i]; i++; }
+    name[i] = 0;
+    return 1;
+}
+static int api_drv_info(const char *name, int *kind, int *owner,
+                        int *io_base, int *io_count) {
+    return driver_info(name, kind, owner, io_base, io_count);
+}
+static int api_drv_unregister(const char *name) {
+    return driver_unregister_owned(name, proc_current_pid());
+}
+static int api_drv_out(int port, int val, int width) {
+    return driver_port_out(proc_current_pid(), port, val, width);
+}
+static int api_drv_in(int port, int width) {
+    int v = 0;
+    if (driver_port_in(proc_current_pid(), port, width, &v) != 0) return -1;
+    return v;
+}
 static int api_focused_widget(void) { return cde_focused_widget(); }
 static int api_win_resize(int id, int cw, int ch) { return cde_win_resize(id, cw, ch); }
 static int api_win_maximize(int id) { return cde_win_maximize(id); }
@@ -796,7 +823,9 @@ static catos_api_t ce_api = {
     /* API 2.18: driver model */
     api_drv_register, api_drv_outb, api_drv_inb,
     /* API 2.19: user threads */
-    api_thread_create, api_thread_join
+    api_thread_create, api_thread_join,
+    /* API 2.20: full driver API */
+    api_drv_list, api_drv_info, api_drv_unregister, api_drv_out, api_drv_in
 };
 
 /* Runtime view of the table for the ring-3 trampoline builder.  Every

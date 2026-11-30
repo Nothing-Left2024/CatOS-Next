@@ -28,6 +28,19 @@ __attribute__((section(".text.ce_entry")))
 int ce_main(int argc, char **argv) {
     (void)argc; (void)argv;
     catos_api_t *api = CE_API();
+    char num[12];
+
+    /* Enumerate what is already there before claiming a name: this is the
+     * same table `drivers` prints, reachable from a program. */
+    {
+        char name[24];
+        int n = 0;
+        while (api->drv_list(n, name, (int)sizeof(name)) == 1) n++;
+        api->write("[cmos-rtc] driver table has ");
+        u2s(num, (unsigned)n);
+        api->write(num);
+        api->write(" entries before install\n");
+    }
 
     if (api->drv_register("cmos-rtc", 4, 0x70, 2) != 0) {
         api->write("[cmos-rtc] register FAILED (name taken, or not permitted)\n");
@@ -35,10 +48,30 @@ int ce_main(int argc, char **argv) {
     }
     api->write("[cmos-rtc] registered as a char driver, ports 0x70..0x71\n");
 
+    /* Read the registration back through drv_info: a driver can verify what
+     * the kernel actually granted, not what it asked for. */
+    {
+        int kind = 0, owner = 0, base = 0, cnt = 0;
+        if (api->drv_info("cmos-rtc", &kind, &owner, &base, &cnt) == 0) {
+            api->write("[cmos-rtc] verified: kind=");
+            u2s(num, (unsigned)kind);
+            api->write(num);
+            api->write(" owner_pid=");
+            u2s(num, (unsigned)owner);
+            api->write(num);
+            api->write(" ports=");
+            u2s(num, (unsigned)cnt);
+            api->write(num);
+            api->write("\n");
+        } else {
+            api->write("[cmos-rtc] FAIL: drv_info cannot see our own entry\n");
+            return 2;
+        }
+    }
+
     api->drv_outb(0x70, 0x00);                 /* select the seconds register */
     int sec = api->drv_inb(0x71);
 
-    char num[12];
     api->write("[cmos-rtc] CMOS seconds BCD = ");
     u2s(num, (unsigned)(sec < 0 ? 0 : sec));
     api->write(num);
