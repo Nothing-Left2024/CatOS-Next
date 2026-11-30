@@ -79,8 +79,9 @@
   探测顺序 e1000 → rtl8139 → pcnet → ne2000，`netdiag` / `net_probe_log()` 显示每步结果
 - 自写 ARP/IPv4/ICMP/UDP/DNS/DHCP/TCP 协议栈（`src/net.c`）：**DHCP 可真正拿到租约**
   （广播目标地址不再被丢），QEMU/VirtualBox/VMware NAT 与真实 DHCP 网络都能自动配置
-- **TCP 最小实现 + socket API**：全局单例 `tcp_state`（停止-等待 + 指数退避重传、RST/窗口更新处理），
-  `sock_open/connect/send/recv/close` 是单连接包装；**多连接是 Phase 6 目标，当前不支持**
+- **TCP 实现 + socket API**：4 个连接槽（`tcp_conn_t` 表），未确认段按 300 ms 起
+  指数退避重传、5 次无 ACK 判定死链；RST/窗口更新处理；
+  `sock_open/connect/send/recv/close` 按 fd 索引连接。`rtxtest` 可在无对端时自检定时器
 - **curl 支持公网与裸主机名**：`curl www.baidu.com` / `curl 10.0.2.2:8080/x`；路由按 /24 自动选直连或网关，
   任何可解析的 HTTP 状态（200/301/404…）都返回正文（同 curl 不带 `-f`）
 - CE 应用容器：可执行文件格式 + 系统调用表（API 2.15），支持 `exec()` 嵌套调用；
@@ -285,8 +286,15 @@ catos:/$ desktop                   # Win95 风格桌面：双击图标 / Start �
 - 自制 ISO（`make_iso.py`）：ISO9660 + El Torito no-emulation
 
 ## 已知限制
-- `fork()` 为深拷贝（非 COW），每次 fork 复制全部私有页，内存开销随进程数线性增长；进程上限 32
-- 无换页/交换/按需分页/mmap，物理内存用尽时 `kmalloc` 直接失败
-- TCP 为全局单连接（停止-等待，无滑动窗口/拥塞控制/多连接表）
-- 图形层为双缓冲 + 脏矩形合成；窗口可重叠、可部分出屏，但任务栏永远置顶
+- 无换页/交换文件：物理内存用尽时 `kmalloc` 直接失败；用户态堆是 bump 分配器，不回收
+- TCP 无滑动窗口/拥塞控制，重传只有 300 ms 起的指数退避；连接槽 4 个
+- 图形层为直接绘制（无合成缓冲），窗口可重叠，但任务栏永远置顶
 - LFN 最长 255 字符，但 shell 的路径组件限制 47 字符
+- 单核（UP-only）调度：AP 已启动但只跑 idle
+
+## 许可证
+
+[Apache License 2.0](LICENSE) — Copyright 2026 Nothing-Left2024
+
+可自由使用、修改、分发和商用，需保留版权与许可声明；贡献者同时授予专利许可。
+详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
