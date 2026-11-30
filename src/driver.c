@@ -354,8 +354,12 @@ int driver_dev_attach(const char *name) {
     if (pid <= 0) return -1;
     for (int i = 0; i < DRV_DEV_MAX; i++)
         if (drv_devs[i].used && same(drv_devs[i].name, name)) {
-            if (drv_devs[i].owner_pid == pid) return 0;   /* idempotent */
-            return -1;                                     /* someone else's */
+            if (drv_devs[i].owner_pid == pid) return i;    /* idempotent */
+            if (drv_devs[i].owner_pid > 0) return -1;      /* someone else's */
+            /* The previous owner exited: keep the buffer (a program may
+             * still be reading it) and hand the channel to the new run. */
+            drv_devs[i].owner_pid = pid;
+            return i;
         }
     for (int i = 0; i < DRV_DEV_MAX; i++) {
         if (drv_devs[i].used) continue;
@@ -427,10 +431,16 @@ int driver_dev_write(int i, const char *data, int n) {
     return dev_push_idx(i, data, n);
 }
 
+/* Slots are handed out lowest-free and never freed (only their owner is
+ * cleared), so "highest used slot + 1" is also the count of indices that
+ * devfs can walk.  Returning the *number of active channels* instead made
+ * /dev/<name> resolve to a different slot than the one holding the data as
+ * soon as a gap existed -- which is exactly what happened when a channel was
+ * published into slot 1 while slot 0 stayed empty. */
 int driver_dev_count(void) {
-    int n = 0;
-    for (int i = 0; i < DRV_DEV_MAX; i++) if (drv_devs[i].used) n++;
-    return n;
+    int hi = 0;
+    for (int i = 0; i < DRV_DEV_MAX; i++) if (drv_devs[i].used) hi = i + 1;
+    return hi;
 }
 
 const char *driver_dev_name(int i) {
@@ -440,10 +450,8 @@ const char *driver_dev_name(int i) {
 
 void driver_dev_release_pid(int pid) {
     for (int i = 0; i < DRV_DEV_MAX; i++)
-        if (drv_devs[i].used && drv_devs[i].owner_pid == pid) {
-            drv_devs[i].used = 0;
-            drv_devs[i].count = 0;
-        }
+        if (drv_devs[i].used && drv_devs[i].owner_pid == pid)
+            drv_devs[i].owner_pid = -1;   /* keep the data readable */
 }
 
 void driver_init(void) {

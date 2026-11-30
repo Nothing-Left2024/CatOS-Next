@@ -77,6 +77,23 @@ int ce_main(int argc, char **argv) {
     api->write(num);
     api->write(sec < 0 ? "  (port read denied!)\n" : "\n");
 
+    /* Phase 9c: publish /dev/cmos backed by a kernel ring, then push a
+     * status line that `cat /dev/cmos` will read.  This is the data path
+     * that a port-only driver lacks. */
+    if (api->drv_attach("cmos") == 0) {
+        char line[80];
+        int o = 0;
+        const char *pre = "cmos: seconds=";
+        while (*pre) line[o++] = *pre++;
+        u2s(num, (unsigned)(sec < 0 ? 0 : sec));
+        for (int i = 0; num[i]; i++) line[o++] = num[i];
+        line[o++] = '\n';
+        api->drv_push("cmos", line, o);
+        api->write("[cmos-rtc] data channel /dev/cmos published\n");
+    } else {
+        api->write("[cmos-rtc] WARN: cannot publish /dev/cmos\n");
+    }
+
     /* A port outside the grant must be refused: this is the model's whole
      * safety story, so the demo checks it every run. */
     int bad = api->drv_inb(0x80);

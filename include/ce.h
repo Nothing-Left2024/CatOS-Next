@@ -339,11 +339,20 @@ typedef struct catos_api {
     int      (*drv_unregister)(const char *name);
     int      (*drv_out)(int port, int val, int width);
     int      (*drv_in)(int port, int width);
+
+    /* API 2.21: driver data channels (Phase 9c).
+     *
+     * drv_attach(name) publishes /dev/<name> backed by a kernel ring.
+     * drv_push() puts bytes where `cat /dev/<name>` will find them;
+     * drv_pull() reads what a program wrote to /dev/<name>. */
+    int      (*drv_attach)(const char *name);
+    int      (*drv_push)(const char *name, const void *buf, int n);
+    int      (*drv_pull)(const char *name, void *buf, int n);
 } catos_api_t;
 
 /* Number of callable slots; used by the stub builder and as a compile-time
  * cross-check between the two headers (see ce.c). */
-#define CE_API_SLOTS 169
+#define CE_API_SLOTS 172
 
 /* install the API table (called once at boot) */
 void ce_init(void);

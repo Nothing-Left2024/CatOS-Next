@@ -16,6 +16,7 @@
  * at the beginning and is bounded by the caller's buffer.
  */
 #include "devfs.h"
+#include "driver.h"
 #include "vga.h"
 #include "mm.h"
 #include "proc.h"
@@ -51,6 +52,7 @@ static const dev_ent_t devs[] = {
 /* node kinds below the character devices */
 #define NK_DISK 1
 #define NK_PART 2
+#define NK_DYN  3        /* a driver-provided channel (Phase 9c) */
 
 /* Convert v to decimal into out; returns digit count (no NUL appended). */
 static int dec(uint32_t v, char *out) {
@@ -84,7 +86,20 @@ static int app_dec(char *buf, int k, int cap, uint32_t v) {
 }
 
 /* ---- node numbering: static devices, then disk, disk's partitions ---- */
+static int dyn_base(void);   /* defined below, used by node_at */
+
 static int node_at(int want, int *kind, int *disk, int *part) {
+    {
+        int base = dyn_base();
+        if (want >= base) {
+            int i = want - base;
+            if (i >= driver_dev_count()) return -1;
+            if (kind) *kind = NK_DYN;
+            if (disk) *disk = i;
+            if (part) *part = -1;
+            return 0;
+        }
+    }
     if (want < 0) return -1;
     if (want < NSTATIC) {
         if (kind) *kind = 0;
@@ -113,6 +128,16 @@ static int node_at(int want, int *kind, int *disk, int *part) {
         }
     }
     return -1;
+}
+
+/* First node index that belongs to a driver channel. */
+static int dyn_base(void) {
+    int n = NSTATIC;
+    for (int d = 0; d < block_disk_count(); d++) {
+        if (!part_scanned(d)) part_scan_disk(d);
+        n += 1 + part_count_disk(d);
+    }
+    return n;
 }
 
 static int node_index_of(int kind, int disk, int part) {
@@ -148,6 +173,12 @@ int devfs_lookup(const char *abs) {
     for (int i = 0; i < NSTATIC; i++)
         if (scmp(leaf, devs[i].name)) return i;
 
+    /* driver-provided channel: /dev/<name> */
+    for (int i = 0; i < driver_dev_count(); i++) {
+        const char *dn = driver_dev_name(i);
+        if (dn && scmp(leaf, dn)) return dyn_base() + i;
+    }
+
     /* whole disk: hdN (or usb0/ahci1/...) */
     int d = block_find_disk(leaf);
     if (d >= 0) return node_index_of(NK_DISK, d, -1);
@@ -169,7 +200,7 @@ int devfs_count(void) {
         if (!part_scanned(d)) part_scan_disk(d);
         n += 1 + part_count_disk(d);
     }
-    return n;
+    return n + driver_dev_count();
 }
 
 const char *devfs_name(int i) {
@@ -178,6 +209,7 @@ const char *devfs_name(int i) {
     int kind, disk, part;
     if (node_at(i, &kind, &disk, &part) != 0) return 0;
     char *out = bufs[which = (which + 1) & 3];
+    if (kind == NK_DYN) return driver_dev_name(disk);
     if (kind == 0) return devs[disk].name;
     if (kind == NK_PART) return part_dev_name_disk(disk, part);
     block_disk_name(disk, out, 16);
@@ -258,6 +290,12 @@ uint32_t devfs_size(int i) {
     char tmp[160];
     int kind, disk, part;
     if (node_at(i, &kind, &disk, &part) != 0) return 0;
+    /* A driver channel is a one-shot ring: the generic path below measures
+     * "size" by READING the node, which drains it before `cat` gets a turn.
+     * Report 0 instead and let the reader pull whatever is there -- that is
+     * what made the first `cat /dev/cmos` print nothing while a second one
+     * worked (ls had already eaten the line). */
+    if (kind == NK_DYN) return 0;
     if (kind == NK_DISK) return block_disk_sectors(disk) * 512u;
     if (kind == NK_PART) {
         part_ent_t *pe = part_get_disk(disk, part);
@@ -272,6 +310,7 @@ uint32_t devfs_size(int i) {
 int devfs_read(int i, char *buf, int max) {
     int kind, disk, part;
     if (node_at(i, &kind, &disk, &part) != 0 || !buf || max < 2) return -1;
+    if (kind == NK_DYN) return driver_dev_read(disk, buf, max);
     int k = 0;
     buf[0] = 0;
 
@@ -377,6 +416,7 @@ int devfs_read(int i, char *buf, int max) {
 int devfs_write(int i, const char *data, uint32_t size) {
     int kind, disk, part;
     if (node_at(i, &kind, &disk, &part) != 0 || !data) return -1;
+    if (kind == NK_DYN) return driver_dev_write(disk, data, (int)size);
     if (kind != 0) return -1;                  /* block nodes are read-only */
     const dev_ent_t *d = &devs[disk];
     if (!d->writable) return -1;               /* full + all read-only nodes */

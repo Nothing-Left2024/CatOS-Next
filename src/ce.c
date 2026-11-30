@@ -617,6 +617,17 @@ static int api_drv_in(int port, int width) {
     if (driver_port_in(proc_current_pid(), port, width, &v) != 0) return -1;
     return v;
 }
+
+/* API 2.21: device data channels. */
+static int api_drv_attach(const char *name) {
+    return driver_dev_attach(name) >= 0 ? 0 : -1;
+}
+static int api_drv_push(const char *name, const void *buf, int n) {
+    return driver_dev_push(name, buf, n);
+}
+static int api_drv_pull(const char *name, void *buf, int n) {
+    return driver_dev_pull(name, buf, n);
+}
 static int api_focused_widget(void) { return cde_focused_widget(); }
 static int api_win_resize(int id, int cw, int ch) { return cde_win_resize(id, cw, ch); }
 static int api_win_maximize(int id) { return cde_win_maximize(id); }
@@ -825,7 +836,9 @@ static catos_api_t ce_api = {
     /* API 2.19: user threads */
     api_thread_create, api_thread_join,
     /* API 2.20: full driver API */
-    api_drv_list, api_drv_info, api_drv_unregister, api_drv_out, api_drv_in
+    api_drv_list, api_drv_info, api_drv_unregister, api_drv_out, api_drv_in,
+    /* API 2.21: device data channels */
+    api_drv_attach, api_drv_push, api_drv_pull
 };
 
 /* Runtime view of the table for the ring-3 trampoline builder.  Every
