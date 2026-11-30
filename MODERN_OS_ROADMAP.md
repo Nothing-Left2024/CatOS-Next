@@ -23,6 +23,10 @@
 > Phase 7 ⏸（SMP：AP 启动上线但只跑 idle 循环，调度器仍是 UP-only，
 > `cpu` 命令直接显示这一限制；多核调度需要 per-CPU 状态与围绕全局的锁，
 > 当前单核测试环境无法验证，故不启用，避免无法验证的改动）。
+> Phase 9b/9c ✅（驱动模型完整化：CE ABI 2.20 的 `drv_list`/`drv_info`/
+> `drv_unregister`/`drv_out`/`drv_in`，`/etc/drivers.conf` + `drvinstall`/
+> `drvuninstall`/`drvconf` 开关机自启；2.21 的 `drv_attach`/`drv_push`/`drv_pull`
+> 让驱动发布 `/dev/<name>` 数据通道，`t_phase9b.py` 11/11 + `t_phase9c.py` 6/6）。
 > Phase 10 ✅（用户态线程：线程共享页目录、独立 16KB 栈，`thread_create/join`，
 > `t_phase10.py` 9/9；修了"线程初始 esp 贴着栈顶、syscall 取 8 参数越界"的真 bug）。
 > Phase 15 ✅（TCP 重传：记录未确认段、300ms 起指数退避、5 次退役；
