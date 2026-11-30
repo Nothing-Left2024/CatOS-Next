@@ -53,3 +53,6 @@ build/*
 # ---------- 系统杂项 ----------
 Thumbs.db
 desktop.ini
+
+# ---------- WorkBuddy 工作日志（本地保留，不进仓库） ----------
+.workbuddy/
