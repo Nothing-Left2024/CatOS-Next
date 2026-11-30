@@ -348,11 +348,23 @@ typedef struct catos_api {
     int      (*drv_attach)(const char *name);
     int      (*drv_push)(const char *name, const void *buf, int n);
     int      (*drv_pull)(const char *name, void *buf, int n);
+
+    /* API 2.22: interrupts + sleeping (Phase 9d).
+     *
+     * drv_irq_claim(irq) asks the kernel to count that hardware line for
+     * this process; drv_irq_poll(irq) returns how many fired since the last
+     * call.  Interrupt context stays in the kernel -- the driver just polls,
+     * so there is no user-space callback to get wrong.  sleep_ticks() lets a
+     * resident driver idle for 10 ms per tick. */
+    int      (*drv_irq_claim)(int irq);
+    int      (*drv_irq_poll)(int irq);
+    int      (*drv_irq_release)(int irq);
+    void     (*sleep_ticks)(int n);
 } catos_api_t;
 
 /* Number of callable slots; used by the stub builder and as a compile-time
  * cross-check between the two headers (see ce.c). */
-#define CE_API_SLOTS 172
+#define CE_API_SLOTS 176
 
 /* install the API table (called once at boot) */
 void ce_init(void);

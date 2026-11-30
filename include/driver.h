@@ -98,6 +98,17 @@ int          driver_dev_write(int i, const char *data, int n);
 int          driver_dev_count(void);
 const char  *driver_dev_name(int i);
 void         driver_dev_release_pid(int pid);
+
+/* ---- interrupt ownership (Phase 9d) --------------------------------
+ * A driver claims a hardware IRQ line; the kernel counts events for it and
+ * driver_irq_poll() drains that count.  Interrupt context never calls into
+ * user space, so there is no re-entrancy or stack problem. */
+int  driver_irq_claim(int irq);        /* 1..15 */
+int  driver_irq_poll(int irq);         /* events since last call, -1 = not yours */
+int  driver_irq_release(int irq);
+void driver_irq_notify(int irq);       /* from the IRQ handler */
+void driver_irq_drop_pid(int pid);
+void driver_irq_stat(int irq, int *owner, uint32_t *count);
 void driver_clear_last_registered(void);
 
 #endif

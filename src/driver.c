@@ -244,6 +244,18 @@ typedef struct {
 
 static drv_dev_t drv_devs[DRV_DEV_MAX];
 
+/* ---- interrupt ownership (Phase 9d) --------------------------------
+ *
+ * The kernel still owns the PIC and the IDT; a driver only asks to be told
+ * when a line fires.  rq_count[irq] is bumped from the IRQ handler and read
+ * (and cleared) by the owning driver, which keeps interrupt context free of
+ * any user-space callback -- the safe half of an in-kernel/out-of-kernel
+ * split. */
+#define DRV_IRQ_MAX 16
+
+static int      irq_owner[DRV_IRQ_MAX];
+static uint32_t irq_count[DRV_IRQ_MAX];
+
 
 int driver_conf_count(void) { return conf_n; }
 
@@ -452,6 +464,57 @@ void driver_dev_release_pid(int pid) {
     for (int i = 0; i < DRV_DEV_MAX; i++)
         if (drv_devs[i].used && drv_devs[i].owner_pid == pid)
             drv_devs[i].owner_pid = -1;   /* keep the data readable */
+}
+
+int driver_irq_claim(int irq) {
+    if (irq < 1 || irq >= DRV_IRQ_MAX) return -1;
+    int pid = proc_current_pid();
+    if (pid <= 0) return -1;
+    int cur = irq_owner[irq];
+    if (cur == pid) return 0;                  /* idempotent */
+    if (cur > 0 && proc_alive(cur)) return -1;   /* someone else, alive */
+    irq_owner[irq] = pid;
+    irq_count[irq] = 0;
+    klog_add("DRV", "irq claimed");
+    return 0;
+}
+
+int driver_irq_poll(int irq) {
+    if (irq < 1 || irq >= DRV_IRQ_MAX) return -1;
+    int pid = proc_current_pid();
+    if (pid <= 0 || irq_owner[irq] != pid) return -1;
+    uint32_t n = irq_count[irq];
+    irq_count[irq] = 0;
+    return (int)n;
+}
+
+int driver_irq_release(int irq) {
+    if (irq < 1 || irq >= DRV_IRQ_MAX) return -1;
+    int pid = proc_current_pid();
+    if (pid <= 0 || irq_owner[irq] != pid) return -1;
+    irq_owner[irq] = 0;
+    irq_count[irq] = 0;
+    return 0;
+}
+
+/* Called from irq_dispatch() for every hardware IRQ.  Deliberately tiny:
+ * one compare and one increment, no allocation, no locks. */
+void driver_irq_notify(int irq) {
+    if (irq < 1 || irq >= DRV_IRQ_MAX) return;
+    if (irq_owner[irq] > 0) irq_count[irq]++;
+}
+
+/* Read-only view for diagnostics: who owns the line and how many events are
+ * waiting.  Unlike driver_irq_poll() this does not clear the counter and does
+ * not require ownership, so the shell can inspect a driver's state. */
+void driver_irq_stat(int irq, int *owner, uint32_t *count) {
+    if (owner) *owner = (irq >= 0 && irq < DRV_IRQ_MAX) ? irq_owner[irq] : 0;
+    if (count) *count = (irq >= 0 && irq < DRV_IRQ_MAX) ? irq_count[irq] : 0;
+}
+
+void driver_irq_drop_pid(int pid) {
+    for (int i = 1; i < DRV_IRQ_MAX; i++)
+        if (irq_owner[i] == pid) { irq_owner[i] = 0; irq_count[i] = 0; }
 }
 
 void driver_init(void) {

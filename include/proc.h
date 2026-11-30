@@ -70,6 +70,12 @@ int      kthread_create(void (*fn)(void *), void *arg, const char *name);
 /* Mark the running task BLOCKED and yield until proc_unblock() wakes it.
  * Only legal from task context with interrupts enabled. */
 void     proc_block_current(void);
+/* Yield the CPU until `n` PIT ticks have elapsed (10 ms each).  Used by
+ * resident drivers that poll instead of blocking on an IRQ. */
+void     proc_sleep_ticks(int n);
+/* 1 while `pid` exists and has not finished (used to decide whether an
+ * IRQ claim or a driver name still belongs to a live process). */
+int      proc_alive(int pid);
 void     proc_unblock(int pid);
 
 /* Exit a kernel thread from ordinary C context (NOT the interrupt frame

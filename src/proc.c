@@ -260,6 +260,7 @@ static void proc_reap(int slot) {
     if (!shared_space)
         for (int i = 0; i < p->npages; i++) page_put(p->pages[i]);
     driver_unregister_pid(slot);   /* revoke any port grant it held */
+    driver_irq_drop_pid(slot);     /* and any IRQ claim */
     p->npages = 0;
     if (p->pd && !p->is_thread && !shared_space) paging_free_pd(p->pd);
     p->pd = 0;
@@ -560,6 +561,22 @@ int proc_thread_count(int tgid) {
         if (procs[i].user_thread && procs[i].tgid == tgid) n++;
     }
     return n;
+}
+
+int proc_alive(int pid) {
+    if (pid <= 0 || pid >= PROC_MAX) return 0;
+    int st = procs[pid].state;
+    return st != PROC_FREE && st != PROC_ZOMBIE;
+}
+
+void proc_sleep_ticks(int n) {
+    if (n <= 0) return;
+    uint32_t until = ticks + (uint32_t)n;
+    /* sti/hlt parks the CPU until the next interrupt (the PIT fires at
+     * 100 Hz), at which point the scheduler may switch away.  Same trick
+     * proc_wait() uses; no timer queue needed. */
+    while ((int32_t)(ticks - until) < 0)
+        __asm__ volatile ("sti; hlt; cli");
 }
 
 void proc_block_current(void) {

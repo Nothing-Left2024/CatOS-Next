@@ -143,6 +143,8 @@ static const help_cmd_t help_cmds[] = {
     { "drvinstall FILE",  "install a driver to load at boot (root)",      1 },
     { "drvuninstall NAME", "drop a driver from the boot list (root)",     1 },
     { "drvconf",         "list drivers installed for boot",              1 },
+    { "irqtest",         "fire IRQ1 to test driver interrupt delivery",   1 },
+    { "irqstat",         "show IRQ owners and pending counts",            1 },
     { "jtest",           "stage an uncommitted txn then reboot (root)",   1 },
     { "users",           "list accounts (persistent /etc/passwd)",        1 },
     { "useradd N [PW]",  "create an account + /home/N (root)",            1 },
@@ -890,10 +892,36 @@ static void cmd_drivers(void) {
 
 static void cmd_drvload(char *arg) {
     while (*arg == ' ') arg++;
-    if (!*arg) { vga_write("usage: drvload FILE.ce\n"); return; }
+    if (!*arg) {
+        vga_write("usage: drvload [-d] FILE.ce   (-d = resident, background)\n");
+        return;
+    }
     if (!fs_fs_ready() && !fs_ensure_mounted()) {
         vga_write("drvload: no FAT32 volume\n"); return;
     }
+
+    /* -d keeps the driver alive in its own process.  A driver that claims an
+     * IRQ and runs a service loop never returns, so the synchronous path
+     * below would block the shell forever. */
+    if (arg[0] == '-' && arg[1] == 'd') {
+        arg += 2;
+        while (*arg == ' ') arg++;
+        if (!*arg) { vga_write("drvload: -d needs a file\n"); return; }
+        char *bargv[2];
+        bargv[0] = arg;
+        int bpid = proc_spawn(arg, 1, bargv);
+        if (bpid < 0) {
+            vga_write("drvload: cannot start it (rc=");
+            print_int(bpid);
+            vga_write(")\n");
+            return;
+        }
+        vga_write("drvload: resident driver in background, pid ");
+        print_int(bpid);
+        vga_write("\n");
+        return;
+    }
+
     int before = driver_count();
     char *argv[2];
     argv[0] = arg;
@@ -911,6 +939,30 @@ static void cmd_drvload(char *arg) {
         vga_write("drvload: installed - `drivers` now lists it\n");
     else
         vga_write("drvload: the program ran but registered nothing\n");
+}
+
+static void cmd_irqstat(void) {
+    for (int i = 1; i < 16; i++) {
+        int owner = 0;
+        uint32_t cnt = 0;
+        driver_irq_stat(i, &owner, &cnt);
+        if (!owner && !cnt) continue;
+        vga_write("irq");
+        print_int(i);
+        vga_write(": owner=");
+        print_int(owner);
+        vga_write(" pending=");
+        print_int((int)cnt);
+        vga_write("\n");
+    }
+}
+
+/* Phase 9d: prove a claimed IRQ reaches its driver.  int 0x21 is the IRQ1
+ * vector, so this runs the normal irq_dispatch path and bumps the owner's
+ * counter exactly as a real keyboard byte would. */
+static void cmd_irqtest(void) {
+    __asm__ volatile ("int $0x21");
+    vga_write("irqtest: fired IRQ1 (vector 0x21)\n");
 }
 
 /* Phase 9b: install a driver so it loads at every boot.
@@ -2730,6 +2782,8 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "drvinstall"))   cmd_drvinstall(arg);
         else if (!strcmp_(cmd, "drvuninstall")) cmd_drvuninstall(arg);
         else if (!strcmp_(cmd, "drvconf"))      cmd_drvconf();
+        else if (!strcmp_(cmd, "irqtest"))     cmd_irqtest();
+        else if (!strcmp_(cmd, "irqstat"))     cmd_irqstat();
         else if (!strcmp_(cmd, "jtest"))      cmd_jtest();
         else if (!strcmp_(cmd, "ps"))         { vga_page_begin(); proc_list(); vga_page_end(); }
         else if (!strcmp_(cmd, "kill"))        cmd_kill(arg);

@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include "vga.h"
 #include "idt.h"
+#include "driver.h"
 #include "ksym.h"
 #include "proc.h"
 #include "syscall.h"
@@ -178,6 +179,11 @@ static frame_t *irq_dispatch(frame_t *f) {
     }
     if (irq >= 8) outb(0xA0, 0x20);    /* slave */
     outb(0x20, 0x20);                  /* master */
+
+    /* Phase 9d: tell any driver that claimed this line.  Runs after the EOI
+     * so a driver polling later still sees the count even if the line fires
+     * again immediately. */
+    driver_irq_notify(irq);
     return f;
 }
 

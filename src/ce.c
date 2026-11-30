@@ -628,6 +628,12 @@ static int api_drv_push(const char *name, const void *buf, int n) {
 static int api_drv_pull(const char *name, void *buf, int n) {
     return driver_dev_pull(name, buf, n);
 }
+
+/* API 2.22: interrupts and idle sleep. */
+static int api_drv_irq_claim(int irq)   { return driver_irq_claim(irq); }
+static int api_drv_irq_poll(int irq)    { return driver_irq_poll(irq); }
+static int api_drv_irq_release(int irq) { return driver_irq_release(irq); }
+static void api_sleep_ticks(int n)      { proc_sleep_ticks(n); }
 static int api_focused_widget(void) { return cde_focused_widget(); }
 static int api_win_resize(int id, int cw, int ch) { return cde_win_resize(id, cw, ch); }
 static int api_win_maximize(int id) { return cde_win_maximize(id); }
@@ -838,7 +844,9 @@ static catos_api_t ce_api = {
     /* API 2.20: full driver API */
     api_drv_list, api_drv_info, api_drv_unregister, api_drv_out, api_drv_in,
     /* API 2.21: device data channels */
-    api_drv_attach, api_drv_push, api_drv_pull
+    api_drv_attach, api_drv_push, api_drv_pull,
+    /* API 2.22: interrupts + sleeping */
+    api_drv_irq_claim, api_drv_irq_poll, api_drv_irq_release, api_sleep_ticks
 };
 
 /* Runtime view of the table for the ring-3 trampoline builder.  Every
