@@ -23,6 +23,9 @@
 > Phase 7 ⏸（SMP：AP 启动上线但只跑 idle 循环，调度器仍是 UP-only，
 > `cpu` 命令直接显示这一限制；多核调度需要 per-CPU 状态与围绕全局的锁，
 > 当前单核测试环境无法验证，故不启用，避免无法验证的改动）。
+> Phase 9d ✅（常驻驱动：`drvload -d` 后台进程 + `sleep_ticks`；中断转发：
+> `drv_irq_claim/poll/release`，`irq_dispatch` 在 EOI 后计数、驱动 poll 取走，
+> 中断上下文不碰用户态；`irqtest`/`irqstat`；`t_phase9d.py` 7/7）。
 > Phase 9b/9c ✅（驱动模型完整化：CE ABI 2.20 的 `drv_list`/`drv_info`/
 > `drv_unregister`/`drv_out`/`drv_in`，`/etc/drivers.conf` + `drvinstall`/
 > `drvuninstall`/`drvconf` 开关机自启；2.21 的 `drv_attach`/`drv_push`/`drv_pull`
