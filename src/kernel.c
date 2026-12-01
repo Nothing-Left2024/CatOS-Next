@@ -15,6 +15,8 @@
 #include "sysmode.h"
 #include "bootsplash.h"
 #include "bootorigin.h"
+#include "bootmode.h"
+#include "bootselect.h"
 #include "driver.h"
 #include "block.h"
 #include "part.h"
@@ -213,6 +215,7 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
     }
 
     detect_boot_origin(mb_info);
+    bootmode_parse(mb_info);        /* Phase 18: catos_mode= from GRUB/stage2 */
 
     vga_init();
     bootsplash_init();   /* startup screen with a progress bar */
@@ -342,6 +345,28 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
     storage_selftest();
 #endif
     bootsplash_step(96, "filesystem");
+
+    klog_add("BOOT", bootmode_name());
+    /* Phase 18: "not installed -> setup, installed -> chooser", unless the
+     * boot loader explicitly asked for live mode.  Every path returns here
+     * and drops into the shell, so a cancelled setup is still recoverable. */
+    switch (bootmode_get()) {
+    case BOOT_MODE_SETUP:
+        bootmode_setup_wizard();
+        break;
+    case BOOT_MODE_BOOT:
+        bootmode_boot_menu();
+        break;
+    case BOOT_MODE_AUTO: {
+        bootsel_t bs;
+        if (bootselect_probe(&bs)) bootmode_boot_menu();
+        else                       bootmode_setup_wizard();
+        break;
+    }
+    default:
+        break;                     /* live: straight to the shell */
+    }
+
     klog_add("BOOT", "handing over to shell");
     shell_run();
 }

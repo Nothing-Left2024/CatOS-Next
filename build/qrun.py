@@ -49,7 +49,7 @@ def start():
                 '-serial', 'file:' + SERIAL,
                 '-monitor', 'tcp:127.0.0.1:4444,server,nowait',
                 '-no-reboot', '-boot', 'order=d',
-                '-cdrom', os.path.join(ROOT, 'catos.iso'),
+                '-cdrom', os.environ.get('QRUN_IMAGE') or os.path.join(ROOT, 'dev.iso'),
                 '-netdev', 'user,id=n0', '-device', 'pcnet,netdev=n0'] + extra + _disk_args()
         subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          creationflags=DETACHED, close_fds=True)

@@ -292,6 +292,19 @@ catos:/$ desktop                   # Win95 风格桌面：双击图标 / Start �
 - LFN 最长 255 字符，但 shell 的路径组件限制 47 字符
 - 单核（UP-only）调度：AP 已启动但只跑 idle
 
+## 启动与安装
+
+构建后会生成两个 ISO：
+
+| 镜像 | 引导参数 | 行为 |
+|---|---|---|
+| `catos.iso` | `catos_mode=auto` | **发布版**。开机扫描硬盘：未安装 → 安装向导；已安装 → 启动选择菜单 |
+| `dev.iso` | `catos_mode=live` | **开发版**。直接进 shell，回归测试用这个 |
+
+从硬盘启动时 stage1/stage2 传 `catos_mode=boot`，显示一行 "Booting CatOS from disk" 后直接进系统。
+命令行里也可以手动 `install` 启动安装向导。安装向导和启动菜单都可以按 ESC 退回 live 会话，
+所以任何时候都有一条可恢复的退路。
+
 ## 许可证
 
 [Apache License 2.0](LICENSE) — Copyright 2026 Nothing-Left2024

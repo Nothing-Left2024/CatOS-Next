@@ -30,6 +30,9 @@
 > `drv_unregister`/`drv_out`/`drv_in`，`/etc/drivers.conf` + `drvinstall`/
 > `drvuninstall`/`drvconf` 开关机自启；2.21 的 `drv_attach`/`drv_push`/`drv_pull`
 > 让驱动发布 `/dev/<name>` 数据通道，`t_phase9b.py` 11/11 + `t_phase9c.py` 6/6）。
+> Phase 18 ✅（安装分流：`catos_mode=auto|setup|boot|live`，未装进安装向导、
+> 装了进启动选择；双 ISO — `catos.iso` 发布版 / `dev.iso` 直进 shell 保测试；
+> `t_phase18.py` 9/9，全量回归 21/21）。
 > Phase 10 ✅（用户态线程：线程共享页目录、独立 16KB 栈，`thread_create/join`，
 > `t_phase10.py` 9/9；修了"线程初始 esp 贴着栈顶、syscall 取 8 参数越界"的真 bug）。
 > Phase 15 ✅（TCP 重传：记录未确认段、300ms 起指数退避、5 次退役；
