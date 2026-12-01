@@ -47,6 +47,22 @@ static int st_done;
 static int st_err;
 static int st_cancel;
 static int st_pct;
+
+/* Phase 18b: step wizard.  Step 0..3 are pure UI (welcome / license / disk /
+ * options / confirm); INSTALL is the existing progress panel, DONE the
+ * summary.  Keeping the machine linear means ESC is always "go back one". */
+#define STEP_WELCOME 0
+#define STEP_LICENSE 1
+#define STEP_DISK    2
+#define STEP_OPTIONS 3
+#define STEP_CONFIRM 4
+#define STEP_INSTALL 5
+#define STEP_DONE    6
+#define STEP_LAST    STEP_CONFIRM   /* last step of the wizard proper */
+
+static int st_step;
+static int st_focus;            /* 0 = Back/Decline, 1 = Next/Accept/Install */
+static int st_opt;              /* highlighted option row on the options page */
 static char st_msg[80];
 static char st_sub[80];
 
@@ -135,7 +151,7 @@ static void txt_clip(int x, int y, uint8_t color, const char *s) {
     gfx_text(x, y, color, b);
 }
 
-static void draw_frame(void) {
+static void draw_install_frame(void) {
     gfx_clear(GFX_BLACK);
     gfx_rect(0, 0, IW, IH, GFX_BLUE);
 
@@ -214,6 +230,180 @@ static void draw_frame(void) {
     gfx_line(mx + 6, my + 5, mx + 2, my + 7, GFX_WHITE);
 
     gfx_flush_all();
+}
+
+/* ---- wizard front end (Phase 18b) ---------------------------------- */
+
+static const char *step_name(int i) {
+    switch (i) {
+    case STEP_WELCOME: return "Welcome";
+    case STEP_LICENSE: return "License";
+    case STEP_DISK:    return "Target disk";
+    case STEP_OPTIONS: return "Options";
+    case STEP_CONFIRM: return "Confirm";
+    default:           return "";
+    }
+}
+
+static void draw_dots(int y) {
+    int x = 8;
+    for (int i = 0; i <= STEP_LAST; i++) {
+        uint8_t c = (i == st_step) ? GFX_YELLOW
+                  : (i < st_step)  ? GFX_LGREEN : GFX_DARKGREY;
+        gfx_fill_rect(x, y, 5, 5, c);
+        x += 8;
+    }
+    char l[40];
+    int n = 0;
+    n = ap(l, n, "Step ");
+    n = ap_num(l, n, st_step + 1, 1);
+    n = ap(l, n, " of 5 - ");
+    n = ap(l, n, step_name(st_step));
+    l[n] = 0;
+    txt(56, y - 2, GFX_LBLUE, l);
+}
+
+static void draw_nav(void) {
+    const char *left  = (st_step == STEP_LICENSE) ? "Decline" : "Back";
+    const char *right = (st_step == STEP_CONFIRM) ? "Install"
+                      : (st_step == STEP_LICENSE) ? "Accept" : "Next";
+    draw_button(8, 178, 76, 14, left, st_focus == 0);
+    draw_button(IW - 84, 178, 76, 14, right, st_focus == 1);
+}
+
+static void body_welcome(void) {
+    txt(8, 24, GFX_YELLOW, "Welcome to CatOS Setup");
+    txt_clip(8, 44, GFX_WHITE, "Install CatOS on a hard disk.");
+    txt_clip(8, 56, GFX_WHITE, "Files and settings survive a reboot.");
+    txt(8, 78, GFX_LRED, "Before you continue:");
+    txt_clip(16, 92, GFX_GREY, "- the target disk will be FORMATTED");
+    txt_clip(16, 104, GFX_GREY, "- everything on that disk is lost");
+    txt_clip(8, 128, GFX_DARKGREY, "Leaving with Esc changes nothing;");
+    txt_clip(8, 140, GFX_DARKGREY, "nothing is written until the end.");
+}
+
+static void body_license(void) {
+    txt(8, 24, GFX_YELLOW, "License Agreement");
+    txt_clip(8, 44, GFX_WHITE, "CatOS uses the Apache License 2.0.");
+    txt_clip(8, 58, GFX_GREY, "Use, modify and redistribute freely,");
+    txt_clip(8, 70, GFX_GREY, "keep the copyright notices.");
+    txt_clip(8, 88, GFX_DARKGREY, "Full text: LICENSE in the source tree");
+    txt_clip(8, 100, GFX_DARKGREY, "apache.org/licenses/LICENSE-2.0");
+}
+
+static void body_disk(void) {
+    txt(8, 24, GFX_YELLOW, "Select the target disk");
+    txt(IW - 60, 24, GFX_DARKGREY, "arrows");
+
+    int nd = block_disk_count();
+    if (nd == 0) {
+        txt(12, 48, GFX_LRED, "no disk detected");
+        return;
+    }
+    for (int i = 0; i < ROW_MAX && st_top + i < nd; i++) {
+        int d = st_top + i;
+        int y = 42 + i * ROW_H;
+        int sel = (d == st_sel);
+        char line[64], nm[16];
+        int n = 0;
+        block_disk_name(d, nm, sizeof(nm));
+        n = ap_pad(line, n, nm, 5);
+        n = ap_num(line, n, block_disk_sectors(d) / 2048u, 5);
+        n = ap(line, n, "M ");
+        n = ap_pad(line, n, block_disk_kind(d), 4);
+        line[n++] = ' ';
+        n = ap_pad(line, n, has_volume(d) ? "FAT" : "---", 3);
+        line[n++] = ' ';
+        const char *tag = vol_tag_desc(d);
+        n = ap_pad(line, n, tag[0] ? tag : "", 8);
+        line[n] = 0;
+
+        if (sel) {
+            gfx_fill_rect(8, y, IW - 16, ROW_H - 2, GFX_BLUE);
+            txt(12, y + 1, GFX_YELLOW, ">");
+            txt_clip(22, y + 1, GFX_WHITE, line);
+        } else {
+            txt_clip(22, y + 1, GFX_GREY, line);
+        }
+    }
+    if (nd > ROW_MAX) txt(IW - 14, 43, GFX_DARKGREY, "+");
+}
+
+static void body_options(void) {
+    txt(8, 24, GFX_YELLOW, "Installation options");
+    const char *labels[3] = {
+        "Format the disk (erases everything)",
+        "Mark as resource disk (used at boot)",
+        "Install system apps (/bin, /etc)"
+    };
+    int vals[3] = { st_format, st_mark, st_apps };
+    for (int i = 0; i < 3; i++) {
+        int y = 52 + i * 18;
+        if (i == st_opt) {
+            gfx_fill_rect(6, y - 4, IW - 12, 16, GFX_BLUE);
+            txt(10, y - 2, GFX_YELLOW, ">");
+        }
+        draw_check(22, y, vals[i]);
+        txt_clip(38, y - 2, i == st_opt ? GFX_WHITE : GFX_GREY, labels[i]);
+    }
+    txt_clip(8, 116, GFX_DARKGREY, "Space toggles the highlighted option.");
+}
+
+static void body_confirm(void) {
+    txt(8, 24, GFX_YELLOW, "Ready to install");
+    char nm[16], l[64];
+    int n;
+    block_disk_name(st_sel, nm, sizeof(nm));
+
+    n = 0; n = ap(l, n, "Target   : "); n = ap(l, n, nm);
+    n = ap(l, n, "  "); n = ap_num(l, n, block_disk_sectors(st_sel) / 2048u, 5);
+    n = ap(l, n, " MB"); l[n] = 0;
+    txt_clip(12, 50, GFX_WHITE, l);
+
+    n = 0; n = ap(l, n, "Format   : ");
+    n = ap(l, n, st_format ? "yes, erases the disk" : "no, keep existing data");
+    l[n] = 0;
+    txt_clip(12, 64, st_format ? GFX_LRED : GFX_GREY, l);
+
+    n = 0; n = ap(l, n, "Apps     : "); n = ap(l, n, st_apps ? "install /bin and /etc" : "skip");
+    l[n] = 0;
+    txt_clip(12, 78, GFX_WHITE, l);
+
+    n = 0; n = ap(l, n, "Boot flag: "); n = ap(l, n, st_mark ? "write CatOS tag" : "leave untouched");
+    l[n] = 0;
+    txt_clip(12, 92, GFX_WHITE, l);
+
+    txt_clip(12, 118, GFX_YELLOW, "Press Install - this is final.");
+}
+
+static void draw_wizard_frame(void) {
+    gfx_clear(GFX_BLACK);
+    gfx_rect(0, 0, IW, IH, GFX_BLUE);
+    gfx_fill_rect(0, 0, IW, 15, GFX_BLUE);
+    txt(6, 2, GFX_WHITE, "CatOS Setup");
+
+    switch (st_step) {
+    case STEP_WELCOME: body_welcome(); break;
+    case STEP_LICENSE: body_license(); break;
+    case STEP_DISK:    body_disk();    break;
+    case STEP_OPTIONS: body_options(); break;
+    case STEP_CONFIRM: body_confirm(); break;
+    }
+    draw_dots(160);
+    draw_nav();
+
+    int mx = mouse_x() / gfx_scale();
+    int my = mouse_y() / gfx_scale();
+    gfx_line(mx, my, mx, my + 9, GFX_WHITE);
+    gfx_line(mx, my, mx + 6, my + 5, GFX_WHITE);
+    gfx_line(mx, my + 9, mx + 2, my + 7, GFX_WHITE);
+    gfx_line(mx + 6, my + 5, mx + 2, my + 7, GFX_WHITE);
+    gfx_flush_all();
+}
+
+static void draw_frame(void) {
+    if (st_step < STEP_INSTALL) draw_wizard_frame();
+    else                        draw_install_frame();
 }
 
 static void say(const char *m) {
@@ -435,24 +625,57 @@ static void do_install(void) {
 }
 
 /* ---- event loop ------------------------------------------------------ */
-static void click_at(int x, int y) {
-    if (st_busy) return;
-    if (y >= 182 && y < 196) {
-        if (x >= IW - 176 && x < IW - 96) { if (st_done) st_cancel = 1; else do_install(); }
-        else if (x >= IW - 88 && x < IW - 8) st_cancel = 1;
+/* Advance / retreat one step.  CONFIRM is the point of no return: pressing
+ * its right button runs the existing do_install() and then parks on the
+ * progress panel. */
+static void wizard_next(void) {
+    if (st_step >= STEP_LAST) {
+        st_step = STEP_INSTALL;
+        do_install();
+        st_step = st_done ? STEP_DONE : STEP_CONFIRM;
         return;
     }
-    /* options */
-    if (x >= 8 && x < IW - 8) {
-        if (y >= OPT_Y0 - 2 && y < OPT_Y0 + 11)  { st_format = !st_format; return; }
-        if (y >= OPT_Y0 + 12 && y < OPT_Y0 + 25) { st_mark = !st_mark; return; }
-        if (y >= OPT_Y0 + 26 && y < OPT_Y0 + 39) { st_apps = !st_apps; return; }
+    st_step++;
+    st_focus = 1;
+    if (st_step == STEP_DISK) {
+        if (st_sel < st_top) st_top = st_sel;
+        if (st_sel >= st_top + ROW_MAX) st_top = st_sel - ROW_MAX + 1;
     }
-    /* disk rows */
-    if (y >= ROW_Y0 && y < ROW_Y0 + ROW_MAX * ROW_H && x >= 8 && x <= IW - 8) {
-        int row = (y - ROW_Y0) / ROW_H;
-        int d = st_top + row;
-        if (d < block_disk_count()) st_sel = d;
+}
+
+static void wizard_back(void) {
+    if (st_step == STEP_WELCOME) { st_cancel = 1; return; }
+    if (st_step >= STEP_INSTALL) return;     /* installing / done: no way back */
+    st_step--;
+    st_focus = 1;
+}
+
+static void click_at(int x, int y) {
+    if (st_busy) return;
+
+    /* navigation row */
+    if (y >= 178 && y < 192) {
+        if (x >= 8 && x < 84) { st_focus = 0; wizard_back(); return; }
+        if (x >= IW - 84 && x < IW - 8) { st_focus = 1; wizard_next(); return; }
+    }
+    if (st_step == STEP_DISK) {
+        if (y >= 42 && y < 42 + ROW_MAX * ROW_H && x >= 8 && x <= IW - 8) {
+            int d = st_top + (y - 42) / ROW_H;
+            if (d < block_disk_count()) st_sel = d;
+        }
+        return;
+    }
+    if (st_step == STEP_OPTIONS) {
+        for (int i = 0; i < 3; i++) {
+            int yy = 52 + i * 18;
+            if (y >= yy - 4 && y < yy + 12 && x >= 6 && x <= IW - 6) {
+                st_opt = i;
+                if (i == 0) st_format = !st_format;
+                else if (i == 1) st_mark = !st_mark;
+                else st_apps = !st_apps;
+                return;
+            }
+        }
     }
 }
 
@@ -471,8 +694,11 @@ int install_run(void) {
     st_top = 0;
     st_busy = st_done = st_err = st_cancel = 0;
     st_pct = 0;
-    say("Ready. Select the target disk.");
-    say_sub("Enter=install  Esc=quit  click=select");
+    st_step = STEP_WELCOME;
+    st_focus = 1;
+    st_opt = 0;
+    say("Ready.");
+    say_sub("");
     draw_frame();
 
     uint32_t t0 = proc_ticks();
@@ -488,15 +714,36 @@ int install_run(void) {
         int k = kb_peekkey();
         if (k > 0) {
             dirty = 1;
-            if (k == 27) break;                       /* Esc */
-            else if (k == '\n' || k == '\r') { if (st_done) break; else if (!st_busy) do_install(); }
-            else if (k == KB_UP) { if (st_sel > 0) st_sel--; }
-            else if (k == KB_DOWN) { if (st_sel + 1 < block_disk_count()) st_sel++; }
-            else if (k == ' ') { st_format = !st_format; }
+            if (k == 27) {                            /* Esc = back one step */
+                if (st_step >= STEP_INSTALL) { if (st_done) break; }
+                else wizard_back();
+            }
+            else if (k == '\n' || k == '\r') {
+                if (st_step >= STEP_INSTALL) { if (st_done) break; }
+                else if (st_focus == 1) wizard_next();
+                else                    wizard_back();
+            }
+            else if (k == KB_LEFT)  { st_focus = 0; }
+            else if (k == KB_RIGHT) { st_focus = 1; }
+            else if (k == KB_UP) {
+                if (st_step == STEP_DISK)    { if (st_sel > 0) st_sel--; }
+                else if (st_step == STEP_OPTIONS) { st_opt = (st_opt + 2) % 3; }
+            }
+            else if (k == KB_DOWN) {
+                if (st_step == STEP_DISK)    { if (st_sel + 1 < block_disk_count()) st_sel++; }
+                else if (st_step == STEP_OPTIONS) { st_opt = (st_opt + 1) % 3; }
+            }
+            else if (k == ' ') {
+                if (st_step == STEP_OPTIONS) {
+                    if (st_opt == 0)      st_format = !st_format;
+                    else if (st_opt == 1) st_mark = !st_mark;
+                    else                  st_apps = !st_apps;
+                }
+            }
+            else if (k == 'f' || k == 'F') { st_format = !st_format; }
             else if (k == 'm' || k == 'M') { st_mark = !st_mark; }
             else if (k == 'a' || k == 'A') { st_apps = !st_apps; }
-            else if (k == 'f' || k == 'F') { st_format = !st_format; }
-            /* keep the selection visible */
+            /* keep the disk selection visible */
             if (st_sel < st_top) st_top = st_sel;
             if (st_sel >= st_top + ROW_MAX) st_top = st_sel - ROW_MAX + 1;
         }
@@ -514,6 +761,11 @@ int install_run(void) {
     if (save_disk >= 0 && save_disk != block_cur_disk() && save_disk < block_disk_count())
         fs_switch_disk(save_disk);
     if (save_cwd[0] == '/' && save_cwd[1]) fs_chdir(save_cwd);
+
+    /* Drain whatever the last keypress left in the buffer: without this the
+     * first character typed at the shell gets eaten (the user sees
+     * "unknown command: isk" after typing "disk"). */
+    for (int i = 0; i < 64; i++) if (kb_peekkey() <= 0) break;
 
     gfx_restore_text();
     return st_done ? 0 : 1;
