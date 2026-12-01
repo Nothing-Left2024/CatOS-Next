@@ -24,7 +24,11 @@
 #define DRV_MAX        16
 #define DRV_NAME_MAX   24
 #define DRV_INFO_MAX   44
-#define DRV_IO_MAX     8       /* ports a user driver may claim in one range */
+/* Ports a user driver may claim in one range.  It used to be 8, which is
+ * enough for a PIT or a PS/2 controller but not for a PCI audio chip: the
+ * ES1371 register window alone is 0x40 bytes, so a user-mode audio driver
+ * could never claim it.  64 is still a small slice of the 65536-port map. */
+#define DRV_IO_MAX     64
 
 #define DRV_KIND_BLOCK 1
 #define DRV_KIND_NET   2

@@ -360,11 +360,43 @@ typedef struct catos_api {
     int      (*drv_irq_poll)(int irq);
     int      (*drv_irq_release)(int irq);
     void     (*sleep_ticks)(int n);
+
+    /* API 2.23: hardware driver primitives (Phase 9e).  Kept in sync with
+     * extapp/ce_abi.h; see that header for the per-call contract. */
+    int      (*pci_conf_read)(int bus, int dev, int fn, int off);
+    void     (*pci_conf_write)(int bus, int dev, int fn, int off, int val);
+    unsigned int (*mmio_map)(unsigned int phys, int size);
+    unsigned int (*virt_to_phys)(void *ptr);
+
+    /* API 2.24: streamed file reads for user-mode drivers.  Unlike the
+     * editor-view fd_open/fd_read (capped at 128 KB, no seek), these walk the
+     * FAT32 cluster chain directly and handle files of any size.
+     *   stream_open(path) -> handle >= 0, -1 on error
+     *   stream_size(h)    -> total bytes, -1 on error
+     *   stream_read(h,dst,len) -> bytes read (0 = EOF, -1 error), sequential
+     *   stream_close(h)   -> release handle
+     * Handles are per-process; order is strictly sequential (no seeking). */
+    int      (*stream_open)(const char *path);
+    int      (*stream_size)(int h);
+    int      (*stream_read)(int h, void *dst, int len);
+    void     (*stream_close)(int h);
+
+    /* API 2.25: physically-contiguous DMA buffer.
+     *
+     * dma_alloc(size) returns a user pointer into a contiguous block of
+     * physical RAM, or 0 on failure (size > 64 KiB).  Unlike alloc(), every
+     * page of this buffer is physically adjacent, so the address
+     * virt_to_phys() reports can be programmed straight into a device that
+     * takes ONE base address for its DMA ring (ES1371 DAC1).  The buffer is
+     * a per-run window: a second call re-maps the same pages, and the
+     * contents do not survive a process restart.  Write PCM through the
+     * returned pointer; there is no matching free (the window is reused). */
+    unsigned int (*dma_alloc)(int size);
 } catos_api_t;
 
 /* Number of callable slots; used by the stub builder and as a compile-time
  * cross-check between the two headers (see ce.c). */
-#define CE_API_SLOTS 176
+#define CE_API_SLOTS 185
 
 /* install the API table (called once at boot) */
 void ce_init(void);

@@ -101,6 +101,63 @@ int paging_is_user(uint32_t vaddr) {
     return vaddr >= USER_BASE && vaddr < USER_LIMIT;
 }
 
+uint32_t paging_virt_to_phys(uint32_t pd_phys, uint32_t vaddr) {
+    if (!pd_phys) return 0;
+    uint32_t *pd = (uint32_t *)pd_phys;
+    uint32_t pde = pd[vaddr >> 22];
+    if (!(pde & PAGE_PRESENT)) return 0;
+    uint32_t *pt = (uint32_t *)(pde & 0xFFFFF000u);
+    uint32_t pte = pt[(vaddr >> 12) & 0x3FF];
+    if (!(pte & PAGE_PRESENT)) return 0;
+    /* Keep the page offset: a 4 KiB-mapped user buffer can be 128-byte
+     * aligned without being page-aligned, and bus-master descriptors need
+     * the exact address including that offset. */
+    return (pte & 0xFFFFF000u) | (vaddr & 0xFFFu);
+}
+
+/* Reserved scratch VA for user-mode MMIO.  Main stack ends at 0x2388000,
+ * user-thread stacks occupy 0x23F4000..0x23FF000, and the stub page is at
+ * 0x23FF000.  This window sits in the clear gap between them (1 MiB), so a
+ * driver never collides with stacks even if it later spawns user threads. */
+#define USER_MMIO_SCRATCH  0x23E0000u
+#define USER_MMIO_END      0x23F0000u
+/* DMA window: the gap between the top of the main thread stack (0x2388000 +
+ * 32 KiB) and the MMIO scratch page.  Deliberately a FIXED address rather
+ * than a bump allocator: a player maps exactly one physically-contiguous
+ * buffer, and re-running the program must not leak the window.  mmio_map and
+ * dma_alloc therefore never tread on each other. */
+#define USER_DMA_SCRATCH  0x2390000u
+#define USER_DMA_END      0x23E0000u       /* 320 KiB of DMA space */
+
+uint32_t paging_map_user_dma(uint32_t pd_phys, uint32_t phys, uint32_t size) {
+    uint32_t off;
+    if (!pd_phys || !size) return 0;
+    if ((phys | size) & (MM_PAGE_SIZE - 1)) return 0;   /* caller page-aligns */
+    if (size > USER_DMA_END - USER_DMA_SCRATCH) return 0;
+    for (off = 0; off < size; off += MM_PAGE_SIZE) {
+        if (paging_map(pd_phys, USER_DMA_SCRATCH + off, phys + off,
+                       PAGE_RW | PAGE_USER | PAGE_PCD | PAGE_PWT) != 0)
+            return 0;
+    }
+    return USER_DMA_SCRATCH;
+}
+
+uint32_t paging_map_user_mmio(uint32_t pd_phys, uint32_t phys, uint32_t size) {
+    static uint32_t next = USER_MMIO_SCRATCH;
+    if (!pd_phys || !size) return 0;
+    if ((phys | size) & (MM_PAGE_SIZE - 1)) return 0;   /* caller page-aligns */
+    uint32_t base = next;
+    if (base + size > USER_MMIO_END) { base = USER_MMIO_SCRATCH; next = base; }
+    if (base + size > USER_MMIO_END) return 0;
+    next = base + size;
+    for (uint32_t off = 0; off < size; off += MM_PAGE_SIZE) {
+        if (paging_map(pd_phys, base + off, phys + off,
+                       PAGE_RW | PAGE_USER | PAGE_PCD | PAGE_PWT) != 0)
+            return 0;
+    }
+    return base;
+}
+
 /* Identity-map a non-RAM physical range (PCI MMIO).  The boot map stops at
  * the top of usable RAM, so a device BAR -- the VMware SVGA framebuffer sits
  * around 0xE0000000 -- has no mapping at all and the first pixel write raises

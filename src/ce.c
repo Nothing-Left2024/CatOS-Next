@@ -10,6 +10,8 @@
 #include "cde.h"
 #include "io.h"
 #include "paging.h"
+#include "pci.h"
+#include "mm.h"
 #include "proc.h"
 #include "driver.h"
 #include "klog.h"
@@ -634,6 +636,139 @@ static int api_drv_irq_claim(int irq)   { return driver_irq_claim(irq); }
 static int api_drv_irq_poll(int irq)    { return driver_irq_poll(irq); }
 static int api_drv_irq_release(int irq) { return driver_irq_release(irq); }
 static void api_sleep_ticks(int n)      { proc_sleep_ticks(n); }
+
+/* API 2.23: user-mode hardware driver primitives.  These let a .ce own a
+ * PCI device directly: config space, an uncacheable MMIO window and the
+ * physical address of a user buffer for bus-master DMA. */
+static int api_pci_conf_read(int bus, int dev, int fn, int off) {
+    return (int)pci_cfg_read((uint8_t)bus, (uint8_t)dev, (uint8_t)fn, (uint8_t)off);
+}
+static void api_pci_conf_write(int bus, int dev, int fn, int off, int val) {
+    pci_cfg_write((uint8_t)bus, (uint8_t)dev, (uint8_t)fn, (uint8_t)off, (uint32_t)val);
+}
+static unsigned int api_mmio_map(unsigned int phys, int size) {
+    uint32_t pd = paging_current_pd();
+    return paging_map_user_mmio(pd, phys & 0xFFFFF000u,
+                                ((uint32_t)size + 0xFFFu) & 0xFFFFF000u);
+}
+static unsigned int api_virt_to_phys(void *ptr) {
+    return paging_virt_to_phys(paging_current_pd(), (uint32_t)ptr);
+}
+
+/* API 2.25: physically-contiguous DMA memory for a user-mode driver.
+ *
+ * proc_user_alloc() hands out one page at a time, each with its own private
+ * mapping, so a CE buffer of any size is scattered across physical memory.
+ * That is fine for a CPU buffer and fatal for a device that takes a single
+ * base address -- the ES1371 has exactly one programme register for its
+ * playback ring.  This hands back a window onto one contiguous arena
+ * instead.
+ *
+ * A static arena rather than kmalloc(): the kernel is identity-mapped, so a
+ * static array's address IS its physical address, and nothing has to be
+ * freed.  Re-running the player simply re-maps the same pages at the same
+ * user VA, so repeated runs cannot leak the window.  One CE at a time uses
+ * it, which is all the ABI needs (a second instance would re-map, not share). */
+#define CE_DMA_ARENA_SIZE (64u * 1024u)
+static uint8_t ce_dma_arena[CE_DMA_ARENA_SIZE] __attribute__((aligned(4096)));
+
+static unsigned int api_dma_alloc(int size) {
+    uint32_t need;
+    if (size <= 0) return 0;
+    need = ((uint32_t)size + 0xFFFu) & ~0xFFFu;
+    if (need > CE_DMA_ARENA_SIZE) return 0;
+    return paging_map_user_dma(paging_current_pd(),
+                               (uint32_t)(uintptr_t)ce_dma_arena, need);
+}
+
+/* API 2.24: streamed file reads for user-mode drivers.  The editor-view
+ * fd_open/fd_read path is capped at FS_BUFFER_MAX (128 KB) and has no seek
+ * offset, so a self-contained player cannot read a real MP3 that way.  These
+ * expose the same raw FAT32 cluster-chain reader the kernel audio player
+ * uses (audio_dec.c): resolve once, then walk the chain sequentially.
+ * Handles are per-process so two CEs cannot clobber each other's cursor. */
+#define CE_STREAM_MAX 4
+typedef struct {
+    int      used;
+    int      owner;
+    uint32_t first_clus, cur_clus, size, pos, cur_index, clus_size;
+    uint8_t *clus_buf;
+} ce_stream_t;
+static ce_stream_t ce_streams[CE_STREAM_MAX];
+
+static int api_stream_open(const char *path) {
+    int pid = proc_current_pid();
+    int i;
+    uint32_t clus = 0, size = 0, csz;
+    uint8_t *buf;
+    if (pid < 0 || pid >= PROC_MAX || !path || !*path) return -1;
+    if (fs_ensure_mounted() != 1) return -1;
+    if (fs_resolve_file(path, &clus, &size) != 0) return -1;
+    if (clus < 2 || !size) return -1;
+    csz = fat_cluster_size();
+    if (!csz || csz > 65536u) return -1;
+    for (i = 0; i < CE_STREAM_MAX; i++)
+        if (!ce_streams[i].used) break;
+    if (i >= CE_STREAM_MAX) return -1;
+    buf = (uint8_t *)kmalloc(csz);
+    if (!buf) return -1;
+    if (fat_read_cluster(clus, buf) != 0) { kfree(buf); return -1; }
+    ce_streams[i].used = 1;
+    ce_streams[i].owner = pid;
+    ce_streams[i].first_clus = ce_streams[i].cur_clus = clus;
+    ce_streams[i].size = size;
+    ce_streams[i].pos = 0;
+    ce_streams[i].cur_index = 0;
+    ce_streams[i].clus_size = csz;
+    ce_streams[i].clus_buf = buf;
+    return i;
+}
+static int api_stream_size(int h) {
+    if (h < 0 || h >= CE_STREAM_MAX || !ce_streams[h].used) return -1;
+    if (ce_streams[h].owner != proc_current_pid()) return -1;
+    return (int)ce_streams[h].size;
+}
+static int api_stream_read(int h, void *dst, int len) {
+    ce_stream_t *s;
+    uint8_t *out = (uint8_t *)dst;
+    int got = 0;
+    if (h < 0 || h >= CE_STREAM_MAX) return -1;
+    s = &ce_streams[h];
+    if (!s->used || s->owner != proc_current_pid() || !out || len < 1) return -1;
+    while (got < len && s->pos < s->size) {
+        uint32_t idx = s->pos / s->clus_size;
+        uint32_t off = s->pos % s->clus_size;
+        uint32_t n = s->clus_size - off;
+        if (n > (uint32_t)(len - got)) n = (uint32_t)(len - got);
+        if (s->pos + n > s->size) n = s->size - s->pos;
+        if (idx != s->cur_index) {
+            uint32_t k;
+            if (idx < s->cur_index) return got ? got : -1;  /* sequential only */
+            for (k = s->cur_index; k < idx; k++) {
+                s->cur_clus = fat_get(s->cur_clus);
+                if (s->cur_clus < 2 || s->cur_clus >= 0x0FFFFFF8u)
+                    return got ? got : -1;
+            }
+            s->cur_index = idx;
+            if (fat_read_cluster(s->cur_clus, s->clus_buf) != 0)
+                return got ? got : -1;
+        }
+        {
+            uint32_t i;
+            for (i = 0; i < n; i++) out[got + (int)i] = s->clus_buf[off + i];
+        }
+        got += (int)n;
+        s->pos += n;
+    }
+    return got;
+}
+static void api_stream_close(int h) {
+    if (h < 0 || h >= CE_STREAM_MAX || !ce_streams[h].used) return;
+    if (ce_streams[h].owner != proc_current_pid()) return;
+    kfree(ce_streams[h].clus_buf);
+    ce_streams[h].used = 0;
+    ce_streams[h].clus_buf = 0;
+}
 static int api_focused_widget(void) { return cde_focused_widget(); }
 static int api_win_resize(int id, int cw, int ch) { return cde_win_resize(id, cw, ch); }
 static int api_win_maximize(int id) { return cde_win_maximize(id); }
@@ -846,7 +981,13 @@ static catos_api_t ce_api = {
     /* API 2.21: device data channels */
     api_drv_attach, api_drv_push, api_drv_pull,
     /* API 2.22: interrupts + sleeping */
-    api_drv_irq_claim, api_drv_irq_poll, api_drv_irq_release, api_sleep_ticks
+    api_drv_irq_claim, api_drv_irq_poll, api_drv_irq_release, api_sleep_ticks,
+    /* API 2.23: user-mode hardware driver primitives */
+    api_pci_conf_read, api_pci_conf_write, api_mmio_map, api_virt_to_phys,
+    /* API 2.24: streamed file reads (large files, sequential) */
+    api_stream_open, api_stream_size, api_stream_read, api_stream_close,
+    /* API 2.25: physically-contiguous DMA buffer (single-base-address devices) */
+    api_dma_alloc
 };
 
 /* Runtime view of the table for the ring-3 trampoline builder.  Every

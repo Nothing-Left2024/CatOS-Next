@@ -20,6 +20,10 @@
 #define PAGE_PRESENT 0x001u
 #define PAGE_RW      0x002u
 #define PAGE_USER    0x004u
+/* x86 PTE cache attributes: needed when mapping PCI MMIO into user space so
+ * register reads are not served from a stale cache line. */
+#define PAGE_PWT     0x008u
+#define PAGE_PCD     0x010u
 /* Software bit (x86 AVL bit 9): the page is shared copy-on-write.  A
  * write raises #PF; proc_handle_cow_fault() then makes a private copy. */
 #define PAGE_COW     0x200u
@@ -61,6 +65,32 @@ int      paging_map(uint32_t pd_phys, uint32_t vaddr, uint32_t phys, uint32_t fl
 
 /* Is `vaddr` inside the per-process user window? */
 int      paging_is_user(uint32_t vaddr);
+
+/* Resolve a virtual address to its physical page in a given page directory.
+ * Returns the 4 KiB-aligned physical address, or 0 when unmapped.  Used by
+ * the user-mode driver ABI so a CE process can hand a real DMA pointer to
+ * a bus-master device. */
+uint32_t paging_virt_to_phys(uint32_t pd_phys, uint32_t vaddr);
+
+/* Map a PCI memory BAR into the current user process' private window with
+ * PAGE_USER + cache-disabled attributes, so a ring-3 driver can touch device
+ * registers directly.  Uses a reserved scratch VA range near the top of the
+ * window.  Returns the user VA, or 0 on failure. */
+uint32_t paging_map_user_mmio(uint32_t pd_phys, uint32_t phys, uint32_t size);
+
+/* Map a physically-CONTIGUOUS RAM range into the caller's user window so a
+ * bus master can DMA out of it.  This exists because proc_user_alloc() hands
+ * out pages one at a time (each with its own private mapping), so a user
+ * buffer of any size is scattered over physical memory -- fine for a CPU
+ * buffer, useless as a DMA descriptor target for devices that only take a
+ * single base address (the ES1371 has exactly one programme register).
+ *
+ * The caller must have obtained the RAM from kmalloc(): the kernel heap is
+ * one contiguous arena, and the kernel is identity-mapped, so a kmalloc
+ * pointer is already a physical address.  Uses a scratch window separate
+ * from the MMIO one so a driver can map both a BAR and a DMA buffer.
+ * Returns the user VA, or 0 on failure. */
+uint32_t paging_map_user_dma(uint32_t pd_phys, uint32_t phys, uint32_t size);
 
 /* Identity-map a physical range that is *not* RAM -- PCI MMIO such as the
  * VMware SVGA linear framebuffer at 0xE0000000.  The boot map only covers

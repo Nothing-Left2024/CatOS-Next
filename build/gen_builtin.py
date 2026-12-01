@@ -7,6 +7,7 @@ compiles this in and ce_install_builtins() copies the files onto the
 FAT32 volume (/bin, /appdevelop) after format or at boot.
 """
 import os
+import subprocess
 import sys
 
 ROOT = r"I:\Files\CatOS-grub"
@@ -38,6 +39,11 @@ FILES = [
     ("/bin/forktest.ce", os.path.join(ROOT, "extapp", "bin", "forktest.ce")),
     ("/bin/cdeclose.ce", os.path.join(ROOT, "extapp", "bin", "cdeclose.ce")),
     ("/bin/cmosdrv.ce", os.path.join(ROOT, "extapp", "bin", "cmosdrv.ce")),
+    # Self-contained audio player: brings its own Intel HDA and ES1371
+    # drivers plus a WAV/MP3 decoder, so the kernel needs no sound support.
+    # Sources live in extapp/playdrv and are built on demand (see
+    # ensure_play_ce below) because *.ce is gitignored.
+    ("/bin/play.ce",    os.path.join(ROOT, "extapp", "bin", "play.ce")),
     ("/bin/threadtest.ce", os.path.join(ROOT, "extapp", "bin", "threadtest.ce")),
     ("/bin/sensordrv.ce", os.path.join(ROOT, "extapp", "bin", "sensordrv.ce")),
     ("/bin/sh.ce",       os.path.join(ROOT, "extapp", "bin", "sh.ce")),
@@ -64,7 +70,25 @@ def fnv1a(data):
         h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
     return h
 
+def ensure_play_ce():
+    """play.ce is a build product (*.ce is gitignored), so a fresh clone has
+    no extapp/bin/play.ce.  Compile it from extapp/playdrv instead of failing
+    the whole ISO build."""
+    out = os.path.join(ROOT, "extapp", "bin", "play.ce")
+    if os.path.exists(out):
+        return
+    script = os.path.join(ROOT, "extapp", "playdrv", "build.sh")
+    if not os.path.exists(script):
+        return
+    print("gen_builtin: building extapp/bin/play.ce ...")
+    rc = subprocess.call(["sh", script])
+    if rc != 0 or not os.path.exists(out):
+        print("ERROR: could not build extapp/bin/play.ce", file=sys.stderr)
+        sys.exit(1)
+
+
 def main():
+    ensure_play_ce()
     blobs = []
     for path, src in FILES:
         if not os.path.exists(src):

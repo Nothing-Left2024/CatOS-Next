@@ -325,11 +325,43 @@ typedef struct catos_api {
     int      (*drv_irq_poll)(int irq);
     int      (*drv_irq_release)(int irq);
     void     (*sleep_ticks)(int n);
+
+    /* ---- API 2.23: hardware driver primitives (Phase 9e) --------------
+     * Everything a user-mode device driver needs, so a .ce can own its own
+     * PCI hardware (e.g. a sound card) without kernel support for that
+     * device.  Appended at the end: all older .ce binaries keep their slots.
+     *
+     * pci_conf_read/write: config space via CF8/CFC, no port claim needed.
+     * mmio_map(phys,size): map a PCI memory BAR into a scratch VA in this
+     *   process' window, uncacheable; returns the VA (0 on failure).
+     * virt_to_phys(va): physical address of a user page (for bus-master DMA). */
+    int      (*pci_conf_read)(int bus, int dev, int fn, int off);
+    void     (*pci_conf_write)(int bus, int dev, int fn, int off, int val);
+    unsigned int (*mmio_map)(unsigned int phys, int size);
+    unsigned int (*virt_to_phys)(void *ptr);
+
+    /* ---- API 2.24: streamed file reads for user-mode drivers ---------
+     * fd_open/fd_read go through the 128 KB editor view and cannot stream a
+     * real MP3.  These walk the FAT32 cluster chain directly (same reader
+     * the kernel audio player uses) and handle files of any size.  Access
+     * is strictly sequential from byte 0; handles are per-process.
+     *   stream_open(path) -> handle >= 0, -1 on error
+     *   stream_size(h)    -> total bytes
+     *   stream_read(h,dst,len) -> bytes read (0 = EOF, -1 error)
+     *   stream_close(h)   -> release handle */
+    int      (*stream_open)(const char *path);
+    int      (*stream_size)(int h);
+    int      (*stream_read)(int h, void *dst, int len);
+    void     (*stream_close)(int h);
+
+    /* API 2.25: physically-contiguous DMA buffer (see include/ce.h).
+     * Returns a user VA whose pages are physically adjacent, or 0. */
+    unsigned int (*dma_alloc)(int size);
 } catos_api_t;
 
 /* Must match include/ce.h and CE_API_SLOTS; the kernel asserts this at
  * compile time so a forgotten member cannot fail silently at runtime. */
-#define CE_ABI_SLOTS 176
+#define CE_ABI_SLOTS 185
 
 /* the kernel overwrites this slot before entry; declare it in each app */
 extern catos_api_t *__ce_api;
