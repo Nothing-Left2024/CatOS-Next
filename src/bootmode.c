@@ -93,7 +93,7 @@ void bootmode_setup_wizard(void) {
 
 /* ---- installed-system chooser --------------------------------------- */
 
-#define BOOTSEL_MAX 4
+#define BOOTSEL_MAX 8
 
 /* Version numbers are stored as integers (20 -> 0.20, 102 -> 1.02). */
 static void put_version(int v) {
@@ -155,10 +155,10 @@ void bootmode_boot_menu(void) {
         return;
     }
 
+    /* Every installed volume, newest first -- multi-disk machines used to
+     * show only the newest one, hiding the rest completely. */
     bootsel_t found[BOOTSEL_MAX];
-    int n = 0;
-    bootsel_t one;
-    if (bootselect_probe(&one)) found[n++] = one;
+    int n = bootselect_probe_all(found, BOOTSEL_MAX);
 
     /* Even with nothing installed the setup entry must be reachable, so the
      * menu never collapses to a "no system" dead end. */

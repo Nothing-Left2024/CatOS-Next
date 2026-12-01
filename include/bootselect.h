@@ -23,6 +23,10 @@ typedef struct {
  * The currently selected disk is restored before returning. */
 int  bootselect_probe(bootsel_t *out);
 
+/* Same scan, but returns EVERY installed volume (newest first) and the count.
+ * `max` caps the output array; extra volumes are counted but not stored. */
+int  bootselect_probe_all(bootsel_t *out, int max);
+
 /* Human-readable version string of the RUNNING kernel ("0.20"). */
 const char *bootselect_here(void);
 

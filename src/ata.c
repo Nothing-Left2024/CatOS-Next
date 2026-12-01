@@ -125,6 +125,62 @@ static int ata_try_identify(uint16_t base, uint16_t ctrl,
     return 0;
 }
 
+/* ---- multi-device table ---------------------------------------------- */
+
+#define ATA_MAX_DEV 4
+
+typedef struct {
+    uint16_t base, ctrl;
+    uint8_t  lba_dev;
+    uint32_t sectors;
+} ata_dev_t;
+
+static ata_dev_t ata_devs[ATA_MAX_DEV];
+static int ata_ndev;
+static int ata_cur = -1;
+
+int ata_dev_count(void) { return ata_ndev; }
+
+uint32_t ata_dev_sectors(int i) {
+    return (i >= 0 && i < ata_ndev) ? ata_devs[i].sectors : 0;
+}
+
+int ata_current(void) { return ata_cur; }
+
+int ata_use(int i) {
+    if (i < 0 || i >= ata_ndev) return -1;
+    ata_cur = i;
+    g_base = ata_devs[i].base;
+    g_ctrl = ata_devs[i].ctrl;
+    g_dev  = ata_devs[i].lba_dev;
+    return 0;
+}
+
+/* Probe all four slots and register every drive that answers. */
+int ata_scan(void) {
+    static const struct slot { uint16_t base, ctrl; uint8_t identify_dev, lba_dev; } slots[4] = {
+        { 0x1F0, 0x3F6, 0xA0, 0xE0 },   /* primary   master */
+        { 0x1F0, 0x3F6, 0xB0, 0xF0 },   /* primary   slave  */
+        { 0x170, 0x376, 0xA0, 0xE0 },   /* secondary master */
+        { 0x170, 0x376, 0xB0, 0xF0 },   /* secondary slave  */
+    };
+    ata_ndev = 0;
+    for (int i = 0; i < 4 && ata_ndev < ATA_MAX_DEV; i++) {
+        uint32_t sec = 0;
+        if (ata_try_identify(slots[i].base, slots[i].ctrl,
+                             slots[i].identify_dev, &sec) == 0 && sec > 0) {
+            ata_dev_t *d = &ata_devs[ata_ndev];
+            d->base = slots[i].base;
+            d->ctrl = slots[i].ctrl;
+            d->lba_dev = slots[i].lba_dev;
+            d->sectors = sec;
+            ata_ndev++;
+        }
+    }
+    if (ata_ndev > 0) ata_use(0);
+    return ata_ndev;
+}
+
 /* Probe all four IDE slots; remember the first working one. */
 int ata_identify(uint32_t *sectors) {
     /* identify_dev selects without LBA bit (0xA0/0xB0, traditional for
@@ -135,18 +191,12 @@ int ata_identify(uint32_t *sectors) {
         { 0x170, 0x376, 0xA0, 0xE0 },   /* secondary master */
         { 0x170, 0x376, 0xB0, 0xF0 },   /* secondary slave  */
     };
-    for (int i = 0; i < 4; i++) {
-        uint32_t sec = 0;
-        if (ata_try_identify(slots[i].base, slots[i].ctrl,
-                             slots[i].identify_dev, &sec) == 0 && sec > 0) {
-            g_base = slots[i].base;
-            g_ctrl = slots[i].ctrl;
-            g_dev  = slots[i].lba_dev;   /* LBA mode for data commands */
-            if (sectors) *sectors = sec;
-            return 0;
-        }
-    }
-    return -1;
+    (void)slots;
+    if (ata_ndev == 0) ata_scan();
+    if (ata_ndev == 0) return -1;
+    ata_use(0);
+    if (sectors) *sectors = ata_devs[0].sectors;
+    return 0;
 }
 
 static int ata_read_sectors_raw(uint32_t lba, uint8_t count, uint8_t *p);

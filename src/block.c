@@ -127,8 +127,9 @@ void block_init(void) {
         /* No usable SATA disk: try the legacy PIO path as well, so a
          * SATA/IDE disk the firmware left in IDE-compatible mode is still
          * found (and an old PATA machine keeps working). */
-        ata_identify(&ata_sectors);
-        if (ata_sectors) add_disk(BK_ATA, "ata", 0, ata_sectors);
+        int na = ata_scan();
+        for (int i = 0; i < na; i++)
+            add_disk(BK_ATA, "ata", i, ata_dev_sectors(i));
     }
 }
 
@@ -154,6 +155,7 @@ int block_read_disk(int disk, uint32_t lba, uint8_t count, void *buf) {
         if (ahci_select_port(bdevs[disk].hw) != 0) return -1;
         return ahci_read_sectors(lba, count, buf);
     case BK_ATA:
+        if (ata_use(bdevs[disk].hw) != 0) return -1;
         return ata_read_sectors(lba, count, buf);
     case BK_RAM:
         return ram_xfer(lba, count, buf, 0);
@@ -171,6 +173,7 @@ int block_write_disk(int disk, uint32_t lba, uint8_t count, const void *buf) {
         if (ahci_select_port(bdevs[disk].hw) != 0) return -1;
         return ahci_write_sectors(lba, count, buf);
     case BK_ATA:
+        if (ata_use(bdevs[disk].hw) != 0) return -1;
         return ata_write_sectors(lba, count, buf);
     case BK_RAM:
         return ram_xfer(lba, count, (void *)buf, 1);
@@ -206,6 +209,8 @@ int block_disk_count(void) { return nbdevs; }
 int block_select_disk(int index) {
     if (index < 0 || index >= nbdevs) return -1;
     if (bdevs[index].kind == BK_AHCI && ahci_select_port(bdevs[index].hw) != 0)
+        return -1;
+    if (bdevs[index].kind == BK_ATA && ata_use(bdevs[index].hw) != 0)
         return -1;
     cur_disk = index;
     return 0;

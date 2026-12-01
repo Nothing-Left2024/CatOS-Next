@@ -12,6 +12,15 @@
 #define ATA_SECTOR_SIZE 512
 
 /* Read `count` sectors (max 128) starting at LBA into buf. 0 = ok, -1 = error. */
+/* Multi-device support: the PIO path used to stop at the first drive that
+ * answered IDENTIFY, so a second disk was invisible to the whole storage
+ * stack (and the boot menu could only ever list one CatOS). */
+int      ata_scan(void);              /* probe all 4 IDE slots, returns count */
+int      ata_dev_count(void);
+uint32_t ata_dev_sectors(int index);
+int      ata_use(int index);          /* make device `index` current */
+int      ata_current(void);
+
 int ata_read_sectors(uint32_t lba, uint8_t count, void *buf);
 /* Write `count` sectors starting at LBA from buf. 0 = ok, -1 = error. */
 int ata_write_sectors(uint32_t lba, uint8_t count, const void *buf);
