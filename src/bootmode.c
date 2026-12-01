@@ -95,6 +95,56 @@ void bootmode_setup_wizard(void) {
 
 #define BOOTSEL_MAX 4
 
+/* Version numbers are stored as integers (20 -> 0.20, 102 -> 1.02). */
+static void put_version(int v) {
+    /* 20 -> "0.20", 102 -> "1.02": the integer is major*100 + minor, and the
+     * minor part is always two digits. */
+    int major = v / 100, minor = v % 100;
+    vga_write(" v");
+    if (major >= 10) vga_putc((char)('0' + (major / 10) % 10));
+    vga_putc((char)('0' + major % 10));
+    vga_putc('.');
+    vga_putc((char)('0' + minor / 10));
+    vga_putc((char)('0' + minor % 10));
+}
+
+/* The menu is redrawn on every key so the selection marker can move; a full
+ * repaint of 10 lines is cheap and avoids cursor bookkeeping. */
+static void draw_boot_menu(const bootsel_t *found, int n, int sel) {
+    vga_clear();
+    vga_set_fg(VGA_LIGHT_CYAN);
+    vga_write("CatOS Boot Menu\n\n");
+    vga_set_fg(VGA_WHITE);
+
+    for (int i = 0; i <= n; i++) {            /* item n is "CatOS Setup" */
+        int cur = (i == sel);
+        vga_set_fg(cur ? VGA_YELLOW : VGA_WHITE);
+        vga_write(cur ? "  > " : "    ");
+        vga_write("[");
+        vga_putc((char)('0' + i % 10));
+        vga_write("] ");
+
+        if (i < n) {
+            vga_write("CatOS");
+            if (found[i].version) put_version(found[i].version);
+            vga_write("   hd");
+            vga_putc((char)('0' + found[i].disk));
+            vga_write("p");
+            vga_putc((char)('0' + found[i].partition));
+        } else {
+            vga_set_fg(cur ? VGA_LIGHT_GREEN : VGA_LIGHT_GREEN);
+            vga_write("CatOS Setup          reinstall or repair");
+        }
+        vga_write("\n");
+    }
+
+    vga_set_fg(VGA_LIGHT_GREY);
+    vga_write("\n  Up/Down  choose\n");
+    vga_write("  ENTER    run the highlighted entry\n");
+    vga_write("  ESC      live session instead\n\n");
+    vga_set_fg(VGA_WHITE);
+}
+
 void bootmode_boot_menu(void) {
     /* A disk boot passes mode=boot: the user already chose this OS by
      * powering on that disk, so do not stop for a menu.  ISO boot passes
@@ -107,65 +157,64 @@ void bootmode_boot_menu(void) {
 
     bootsel_t found[BOOTSEL_MAX];
     int n = 0;
-
-    /* bootselect_probe() only returns the newest volume.  Call it repeatedly
-     * with a short exclusion is not possible without changing its contract,
-     * so for now show the one it picked: that is the normal case anyway. */
     bootsel_t one;
-    if (!bootselect_probe(&one)) {
+    if (bootselect_probe(&one)) found[n++] = one;
+
+    /* Even with nothing installed the setup entry must be reachable, so the
+     * menu never collapses to a "no system" dead end. */
+    int sel = 0;
+    for (;;) {
+        draw_boot_menu(found, n, sel);
+
+        int key = 0;
+        while (key != '\n' && key != 27 &&
+               key != KB_UP && key != KB_DOWN)
+            key = kb_getkey();
+
+        if (key == 27) return;
+        if (key == KB_UP) {
+            sel = (sel + n) % (n + 1);
+            continue;
+        }
+        if (key == KB_DOWN) {
+            sel = (sel + 1) % (n + 1);
+            continue;
+        }
+
+        if (sel < n) {
+            vga_clear();
+            vga_write("Booting CatOS from disk...\n");
+            /* The kernel already runs from that volume; a real chain-load
+             * would go through stage1 again.  Returning to the shell is the
+             * equivalent for this single-image build. */
+            return;
+        }
+
+        /* CatOS Setup: confirm, then hand over to the graphical installer. */
         vga_clear();
-        vga_write("No installed CatOS found.\n");
-        vga_write("Press any key to continue with the live session...\n");
+        vga_set_fg(VGA_LIGHT_CYAN);
+        vga_write("CatOS Setup\n\n");
+        vga_set_fg(VGA_WHITE);
+        vga_write("Install, reinstall or repair CatOS on a disk.\n");
+        vga_write("The target disk will be formatted and its data lost.\n\n");
+        vga_set_fg(VGA_LIGHT_GREY);
+        vga_write("  ENTER  start Setup\n");
+        vga_write("  ESC    back to the boot menu\n\n");
+        vga_set_fg(VGA_WHITE);
+
+        int k = 0;
+        while (k != '\n' && k != 27) k = kb_getkey();
+        if (k == 27) continue;                /* back to the menu */
+
+        install_run();
+        vga_clear();
+        vga_set_fg(VGA_LIGHT_GREEN);
+        vga_write("Setup finished.\n\n");
+        vga_set_fg(VGA_WHITE);
+        vga_write("Continuing into the live session; reboot to start the\n");
+        vga_write("installed system.\n\n");
+        vga_write("Press any key to continue...\n");
         wait_key();
         return;
     }
-    found[n++] = one;
-
-    vga_clear();
-    vga_set_fg(VGA_LIGHT_CYAN);
-    vga_write("CatOS Boot Menu\n\n");
-    vga_set_fg(VGA_WHITE);
-
-    for (int i = 0; i < n; i++) {
-        vga_write("  [");
-        if (i >= 10) vga_putc((char)('0' + i / 10));
-        vga_putc((char)('0' + i % 10));
-        vga_write("] CatOS");
-        if (found[i].version) {
-            vga_write(" v");
-            /* The version is stored as an integer (e.g. 20 -> 0.20). */
-            vga_write(found[i].version >= 10 ? "0." : "0.0");
-            if (found[i].version >= 10) {
-                if (found[i].version >= 100) vga_putc((char)('0' + found[i].version / 100));
-                vga_putc((char)('0' + (found[i].version / 10) % 10));
-                vga_putc((char)('0' + found[i].version % 10));
-            } else {
-                vga_putc((char)('0' + found[i].version));
-            }
-        }
-        vga_write("  (hd");
-        vga_putc((char)('0' + found[i].disk));
-        vga_write("p");
-        vga_putc((char)('0' + found[i].partition));
-        vga_write(")\n");
-    }
-
-    vga_set_fg(VGA_LIGHT_GREY);
-    vga_write("\n  ENTER  boot the selected system\n");
-    vga_write("  ESC    live session instead\n\n");
-    vga_set_fg(VGA_WHITE);
-
-    int key = 0, sel = 0;
-    while (key != '\n' && key != 27) {
-        key = kb_getkey();
-        if (key == KB_UP)   { sel--; if (sel < 0) sel = n - 1; }
-        if (key == KB_DOWN) { sel++; if (sel >= n) sel = 0; }
-    }
-    if (key == 27) return;
-
-    vga_clear();
-    vga_write("Booting CatOS from disk...\n");
-    /* The kernel is already running from that volume; a real chain-load
-     * would go through stage1 again.  Returning to the shell is the
-     * equivalent for this single-image build. */
 }

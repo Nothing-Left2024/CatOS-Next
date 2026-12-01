@@ -90,6 +90,21 @@ def main():
     start()
     ok = wait_text('Boot Menu')
     r.check('reboot finds an installed system', ok, qrun.read_screen()[-250:])
+    menu = qrun.read_screen()
+    r.contains(menu, 'CatOS Setup', 'boot menu offers CatOS Setup')
+    r.contains(menu, 'v0.20', 'installed version is shown as 0.20')
+
+    # Move down to the Setup entry and open it: the confirm page must appear,
+    # and ESC must return to the menu rather than dropping to the shell.
+    qrun.mon(['sendkey down'], 0.4)
+    time.sleep(0.6)
+    qrun.type_cmd('')
+    time.sleep(1.2)
+    scr = qrun.read_screen()
+    r.contains(scr, 'reinstall or repair', 'Setup entry opens its confirm page')
+    qrun.mon(['sendkey esc'], 0.4)
+    time.sleep(1.0)
+    r.contains(qrun.read_screen(), 'Boot Menu', 'ESC returns to the menu')
 
     log = open(qrun.SERIAL, errors='replace').read()
     r.check('no faults', not any(x in log for x in ('[exc]', 'triple fault')),
