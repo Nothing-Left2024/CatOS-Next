@@ -146,6 +146,8 @@ static const help_cmd_t help_cmds[] = {
     { "irqtest",         "fire IRQ1 to test driver interrupt delivery",   1 },
     { "irqstat",         "show IRQ owners and pending counts",            1 },
     { "theme",           "list or switch the window theme",               1 },
+    { "export N=V",      "set an environment variable (PATH, HOME, ...)",  1 },
+    { "env",            "list environment variables",                    1 },
     { "jtest",           "stage an uncommitted txn then reboot (root)",   1 },
     { "users",           "list accounts (persistent /etc/passwd)",        1 },
     { "useradd N [PW]",  "create an account + /home/N (root)",            1 },
@@ -942,6 +944,178 @@ static void cmd_drvload(char *arg) {
         vga_write("drvload: the program ran but registered nothing\n");
 }
 
+/* ---- environment (Phase 20) ------------------------------------------
+ * A small NAME=VALUE table, the way a Unix shell has one.  PATH is the only
+ * variable the shell itself acts on (program lookup); HOME/USER are filled
+ * from the auth table so `echo $HOME` agrees with `whoami`, and PWD is kept
+ * in step with cd.  Everything lives in kernel memory because the shell does;
+ * /etc/profile is what makes it survive a reboot. */
+#define ENV_MAX   16
+#define ENV_NAMEL 24
+#define ENV_VALL  128
+
+static struct { char n[ENV_NAMEL]; char v[ENV_VALL]; } envs[ENV_MAX];
+static int env_n;
+
+static int same_(const char *a, const char *b) {
+    while (*a && *b && *a == *b) { a++; b++; }
+    return *a == 0 && *b == 0;
+}
+
+static const char *env_get(const char *name) {
+    for (int i = 0; i < env_n; i++)
+        if (same_(envs[i].n, name)) return envs[i].v;
+    return 0;
+}
+
+static void env_set(const char *name, const char *val) {
+    if (!name || !*name) return;
+    int k = 0;
+    while (name[k] && k < ENV_NAMEL - 1) { envs[env_n].n[k] = name[k]; k++; }
+    for (int i = 0; i < env_n; i++) {
+        if (same_(envs[i].n, name)) {
+            int j = 0;
+            while (val[j] && j < ENV_VALL - 1) { envs[i].v[j] = val[j]; j++; }
+            envs[i].v[j] = 0;
+            return;
+        }
+    }
+    if (env_n >= ENV_MAX) return;
+    {
+        int j = 0;
+        while (name[j] && j < ENV_NAMEL - 1) { envs[env_n].n[j] = name[j]; j++; }
+        envs[env_n].n[j] = 0;
+        j = 0;
+        if (val) while (val[j] && j < ENV_VALL - 1) { envs[env_n].v[j] = val[j]; j++; }
+        envs[env_n].v[j] = 0;
+        env_n++;
+    }
+}
+
+/* Defaults, then /etc/profile on top so the file always wins. */
+static void env_init(void) {
+    env_n = 0;
+    env_set("PATH", "/bin");
+    env_set("SHELL", "/bin/sh.ce");       /* name it, even though it is built in */
+    env_set("USER", auth_name());
+    env_set("HOME", auth_home());
+    env_set("PWD", "/");
+
+    char buf[512];
+    int n = fs_read_text("/etc/profile", buf, (int)sizeof(buf) - 1);
+    if (n <= 0) return;
+    buf[n] = 0;
+    char *line = buf;
+    while (*line) {
+        char *eol = line;
+        while (*eol && *eol != '\n' && *eol != '\r') eol++;
+        char save = *eol;
+        *eol = 0;
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p && *p != '#') {
+            if (p[0] == 'e' && p[1] == 'x' && p[2] == 'p' &&
+                p[3] == 'o' && p[4] == 'r' && p[5] == 't') {
+                p += 6;
+                while (*p == ' ' || *p == '\t') p++;
+            }
+            char *eq = p;
+            while (*eq && *eq != '=') eq++;
+            if (*eq == '=') {
+                *eq = 0;
+                char *v = eq + 1;
+                /* strip one layer of quotes */
+                if (*v == '"' || *v == '\'') {
+                    char q = *v++;
+                    char *end = v;
+                    while (*end && *end != q) end++;
+                    *end = 0;
+                }
+                env_set(p, v);
+                *eq = '=';
+            }
+        }
+        *eol = save;
+        line = (*eol == 0) ? eol : eol + 1;
+        if (save == 0) break;
+    }
+}
+
+/* Expand $NAME / ${NAME} in place of `src` into `dst`.  Unknown names are
+ * left as-is so a typo is visible instead of silently becoming empty. */
+static void env_expand(const char *src, char *dst, int cap) {
+    int o = 0, i = 0;
+    while (src[i] && o < cap - 1) {
+        if (src[i] == '$' && src[i + 1]) {
+            int j = i + 1, brace = 0;
+            if (src[j] == '{') { brace = 1; j++; }
+            char name[ENV_NAMEL];
+            int k = 0;
+            while (src[j] && (src[j] == '_' ||
+                              (src[j] >= 'A' && src[j] <= 'Z') ||
+                              (src[j] >= 'a' && src[j] <= 'z') ||
+                              (src[j] >= '0' && src[j] <= '9')) &&
+                   k < ENV_NAMEL - 1)
+                name[k++] = src[j++];
+            name[k] = 0;
+            if (brace && src[j] == '}') j++;
+            const char *val = k ? env_get(name) : 0;
+            if (val) {
+                for (int m = 0; val[m] && o < cap - 1; m++) dst[o++] = val[m];
+                i = j;
+                continue;
+            }
+        }
+        dst[o++] = src[i++];
+    }
+    dst[o] = 0;
+}
+static void cmd_env(void);
+
+static void cmd_export(char *arg) {
+    while (*arg == ' ') arg++;
+    if (!*arg) {
+        cmd_env();
+        return;
+    }
+    char name[ENV_NAMEL];
+    int i = 0;
+    while (arg[i] && arg[i] != '=' && arg[i] != ' ' && i < ENV_NAMEL - 1) {
+        name[i] = arg[i];
+        i++;
+    }
+    name[i] = 0;
+    if (arg[i] != '=') {
+        /* `export NAME` without a value just keeps what is already set */
+        if (env_get(name)) return;
+        vga_write("export: usage: export NAME=VALUE\n");
+        return;
+    }
+    char *val = arg + i + 1;
+    while (*val == ' ') val++;
+    char expanded[ENV_VALL];
+    env_expand(val, expanded, (int)sizeof(expanded));
+    env_set(name, expanded);
+    vga_write(name);
+    vga_write("=");
+    vga_write(env_get(name));
+    vga_write("\n");
+    /* PATH is what the shell acts on; say so when it changes */
+    if (same_(name, "PATH")) {
+        vga_write("(program lookup now uses this PATH for this session)\n");
+    }
+}
+
+static void cmd_env(void) {
+    for (int i = 0; i < env_n; i++) {
+        vga_write(envs[i].n);
+        vga_write("=");
+        vga_write(envs[i].v);
+        vga_write("\n");
+    }
+    vga_write("-- add or change: export NAME=VALUE\n");
+}
+
 static void cmd_theme(char *arg) {
     while (*arg == ' ') arg++;
     if (*arg) {
@@ -1200,6 +1374,9 @@ static void cmd_hang(void) {
 }
 
 /* ---------- filesystem commands ---------- */
+/* Environment table lives further down; cd needs to update PWD. */
+static void env_set(const char *name, const char *val);
+
 static void cmd_cd(const char *arg) {
     /* Mounting is lazy: if a volume appeared after the boot probe (fresh
      * 'format', disk swapped in) mount it now instead of refusing to move.
@@ -1220,6 +1397,11 @@ static void cmd_cd(const char *arg) {
     if (r == FS_ERR_NOENT && !fs_fs_ready() && fs_ensure_mounted())
         r = fs_chdir(arg);
     if (r == FS_OK) {
+        {
+            char np[160];
+            fs_pwd(np, sizeof(np));
+            env_set("PWD", np);
+        }
         /* entering a disk prints where we landed */
         if (arg[0] == '/' && arg[1] == 'd' && arg[2] == 'e' && arg[3] == 'v') {
             vga_write("entered ");
@@ -1582,6 +1764,8 @@ static int gui_unsafe_prog(const char *name) {
 
 /* run "cmd" as a CE program: current directory first, then /bin (PATH).
  * Returns 0 when a program ran (or failed to load), -1 when not found. */
+
+
 static int run_from_path(const char *cmd, char **argv, int argc, int nested) {
     if (!cmd || !*cmd) return -1;
     if (!fs_fs_ready()) return -1;
@@ -1607,7 +1791,34 @@ static int run_from_path(const char *cmd, char **argv, int argc, int nested) {
         else        { report_status(rc); }
         return 0;
     }
-    /* 2) PATH: /bin */
+    /* 2) every directory in $PATH, in order */
+    const char *pathvar = env_get("PATH");
+    if (!pathvar || !*pathvar) pathvar = "/bin";
+    {
+        const char *d = pathvar;
+        while (*d) {
+            const char *e = d;
+            while (*e && *e != ':') e++;
+            char dir[128];
+            int dl = (int)(e - d);
+            if (dl > (int)sizeof(dir) - 1) dl = (int)sizeof(dir) - 1;
+            for (int i = 0; i < dl; i++) dir[i] = d[i];
+            dir[dl] = 0;
+            if (dl > 0) {
+                path_cat(p, sizeof(p), dir, cmd, ".ce");
+                if (fs_resolve_file(p, &c, &s) == 0) {
+                    vga_clear();
+                    argv[0] = p;
+                    int rc = nested ? ce_run_nested(p, argc, argv)
+                                    : ce_run(p, argc, argv);
+                    if (rc < 0) { vga_write("run: cannot load '"); vga_write(p); vga_write("'\n"); }
+                    else        { report_status(rc); }
+                    return 0;
+                }
+            }
+            d = (*e == ':') ? e + 1 : e;
+        }
+    }
     path_cat(p, sizeof(p), "/bin", cmd, ".ce");
     if (fs_resolve_file(p, &c, &s) == 0) {
         vga_clear();
@@ -2648,6 +2859,9 @@ void shell_run(void) {
     klog_load_prev();
     auth_load();                /* persistent accounts from /etc/passwd */
     perm_load();                /* Phase 12: file owner/mode table */
+    /* After the account table: HOME/USER are read from it, and /etc/profile
+     * is applied on top of the built-in defaults. */
+    env_init();
     /* Phase 9b: run every driver recorded in /etc/drivers.conf */
     {
         int nd = driver_autoload();
@@ -2762,7 +2976,11 @@ int shell_exec_line(const char *line, int nested) {
 
         if (!strcmp_(cmd, "help"))          { vga_page_begin(); cmd_help(arg); vga_page_end(); }
         else if (!strcmp_(cmd, "clear"))      vga_clear();
-        else if (!strcmp_(cmd, "echo"))      { vga_write(arg); vga_write("\n"); }
+        else if (!strcmp_(cmd, "echo")) {
+            char eb[256];
+            env_expand(arg, eb, (int)sizeof(eb));
+            vga_write(eb); vga_write("\n");
+        }
         else if (!strcmp_(cmd, "about"))      cmd_about();
         else if (!strcmp_(cmd, "uname"))      cmd_uname();
         else if (!strcmp_(cmd, "date"))       cmd_date();
@@ -2807,6 +3025,8 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "irqtest"))     cmd_irqtest();
         else if (!strcmp_(cmd, "irqstat"))     cmd_irqstat();
         else if (!strcmp_(cmd, "theme"))       cmd_theme(arg);
+        else if (!strcmp_(cmd, "export"))      cmd_export(arg);
+        else if (!strcmp_(cmd, "env"))         cmd_env();
         else if (!strcmp_(cmd, "jtest"))      cmd_jtest();
         else if (!strcmp_(cmd, "ps"))         { vga_page_begin(); proc_list(); vga_page_end(); }
         else if (!strcmp_(cmd, "kill"))        cmd_kill(arg);

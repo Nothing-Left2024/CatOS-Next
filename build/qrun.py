@@ -19,7 +19,19 @@ SERIAL = os.path.join(ROOT, 'build', 'serial.log')
 DETACHED = 0x00000008
 
 KEYMAP = {' ': 'spc', '/': 'slash', '.': 'dot', '-': 'minus', '_': 'shift-minus',
-          ':': 'shift-semicolon', ';': 'semicolon', '=': 'equal', ',': 'comma'}
+          ':': 'shift-semicolon', ';': 'semicolon', '=': 'equal', ',': 'comma',
+          # shell syntax needs these; without them `echo $HOME` and
+          # `export FOO=bar` silently lose characters in tests
+          '$': 'shift-4', '!': 'shift-1', '?': 'shift-slash',
+          '"': 'shift-apostrophe', "'": 'apostrophe', '#': 'shift-3',
+          '*': 'shift-8', '(': 'shift-9', ')': 'shift-0',
+          '~': 'shift-grave', '|': 'shift-backslash', '+': 'shift-equal',
+          '\\': 'backslash', '[': 'bracket_left', ']': 'bracket_right'}
+
+# Uppercase letters must be injected as shift+lowercase; passing "F" to
+# QEMU's sendkey does nothing at all.
+for _c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ':
+    KEYMAP[_c] = 'shift-' + _c.lower()
 
 
 def stop():

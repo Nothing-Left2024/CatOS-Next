@@ -585,6 +585,20 @@ static void do_install(void) {
         #define BS_STR(x)  BS_STR2(x)
         static const char vnum[] = BS_STR(CATOS_VERSION_NUM);
         fs_write_raw("/etc/version", vnum, sizeof(vnum) - 1);
+
+        /* Shell profile: this is what makes PATH survive a reboot.  The
+         * shell also has built-in defaults, so a hand-deleted profile just
+         * falls back to /bin instead of leaving the system unusable. */
+        {
+            static const char prof[] =
+                "# CatOS shell profile - applied at every boot\r\n"
+                "# Syntax: NAME=VALUE (an optional leading 'export' is ignored)\r\n"
+                "PATH=/bin:/usr/bin\r\n"
+                "export PATH\r\n";
+            fs_mkdir("/usr");
+            fs_mkdir("/usr/bin");
+            fs_write_raw("/etc/profile", prof, sizeof(prof) - 1);
+        }
         #undef BS_STR
         #undef BS_STR2
     }
