@@ -109,6 +109,13 @@ typedef struct {
 /* kernel-side core declarations (used by src/ce.c wrappers) */
 int  cde_enter(const char *title);   /* 1 = desktop up, 0 = no graphics */
 void cde_exit(void);
+
+/* Window chrome theme (Phase 19): "classic" (square, Win95), "modern"
+ * (rounded corners + gradient caption), "dark".  Applies live. */
+int  cde_set_theme(const char *name);
+const char *cde_theme_name(void);
+int  cde_theme_count(void);
+const char *cde_theme_at(int i);
 int  cde_is_active(void);
 
 /* ---- desktop widgets (legacy, absolute screen coordinates) ---- */

@@ -64,6 +64,16 @@ void gfx_line(int x0, int y0, int x1, int y1, uint8_t color);
 void gfx_rect(int x, int y, int w, int h, uint8_t color);
 void gfx_fill_rect(int x, int y, int w, int h, uint8_t color);
 void gfx_circle(int cx, int cy, int r, uint8_t color);
+
+/* ---- themed window drawing (Phase 19) --------------------------------
+ * The 320x200 desktop uses 16 fixed colours, so a "gradient" is dithered
+ * rather than blended, and a shadow is a checkerboard of black -- both read
+ * as smooth at this size and cost nothing. */
+void gfx_fill_round_rect(int x, int y, int w, int h, int r, uint8_t color);
+void gfx_round_rect(int x, int y, int w, int h, int r, uint8_t color);
+void gfx_vgradient(int x, int y, int w, int h, uint8_t top, uint8_t bot);
+void gfx_vgradient_round(int x, int y, int w, int h, int r, uint8_t top, uint8_t bot);
+void gfx_shadow(int x, int y, int w, int h);
 void gfx_fill_circle(int cx, int cy, int r, uint8_t color);
 
 /* bitmap text: 8 pixels wide, gfx_text_height() = 12 tall.  The glyphs are

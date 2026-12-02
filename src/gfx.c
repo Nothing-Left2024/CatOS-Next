@@ -909,6 +909,100 @@ void gfx_fill_rect(int x, int y, int w, int h, uint8_t color) {
         px_run(x, y + j, w, color);
 }
 
+/* ---- rounded / shaded primitives (Phase 19) ------------------------- */
+
+static int isqrt_(int v) {
+    int s = 0;
+    while ((s + 1) * (s + 1) <= v) s++;
+    return s;
+}
+
+void gfx_fill_round_rect(int x, int y, int w, int h, int r, uint8_t color) {
+    if (w <= 0 || h <= 0) return;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    if (r <= 0) { gfx_fill_rect(x, y, w, h, color); return; }
+
+    gfx_fill_rect(x, y + r, w, h - 2 * r, color);
+    for (int i = 0; i < r; i++) {
+        int dy = r - 1 - i;
+        int dx = r - isqrt_(r * r - dy * dy);
+        gfx_hline(x + dx, y + i, w - 2 * dx, color);
+        gfx_hline(x + dx, y + h - 1 - i, w - 2 * dx, color);
+    }
+}
+
+void gfx_round_rect(int x, int y, int w, int h, int r, uint8_t color) {
+    if (w <= 0 || h <= 0) return;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    if (r <= 0) { gfx_rect(x, y, w, h, color); return; }
+
+    gfx_hline(x + r, y, w - 2 * r, color);
+    gfx_hline(x + r, y + h - 1, w - 2 * r, color);
+    gfx_vline(x, y + r, h - 2 * r, color);
+    gfx_vline(x + w - 1, y + r, h - 2 * r, color);
+    for (int i = 0; i < r; i++) {
+        int dy = r - 1 - i;
+        int dx = r - isqrt_(r * r - dy * dy);
+        if (dx <= 0) continue;
+        gfx_pixel(x + dx, y + i, color);
+        gfx_pixel(x + w - 1 - dx, y + i, color);
+        gfx_pixel(x + dx, y + h - 1 - i, color);
+        gfx_pixel(x + w - 1 - dx, y + h - 1 - i, color);
+    }
+}
+
+/* Two-tone vertical band with a dithered transition: 16 colours cannot be
+ * blended, but alternating 2-pixel runs at increasing density reads as a
+ * gradient at this resolution. */
+void gfx_vgradient(int x, int y, int w, int h, uint8_t top, uint8_t bot) {
+    if (w <= 0 || h <= 0) return;
+    for (int j = 0; j < h; j++) {
+        int lvl = (h > 1) ? (j * 8 / (h - 1)) : 0;    /* 0..8 */
+        if (lvl <= 1)      gfx_hline(x, y + j, w, top);
+        else if (lvl >= 7) gfx_hline(x, y + j, w, bot);
+        else {
+            for (int i = 0; i < w; i++)
+                gfx_pixel(x + i, y + j,
+                          (((i / 2) % 4) < lvl - 1) ? top : bot);
+        }
+    }
+}
+
+/* Same band, but the top corners follow the window radius so it can be used
+ * as a title bar on a rounded frame. */
+void gfx_vgradient_round(int x, int y, int w, int h, int r, uint8_t top, uint8_t bot) {
+    if (w <= 0 || h <= 0) return;
+    if (r > w / 2) r = w / 2;
+    if (r > h) r = h;
+    for (int j = 0; j < h; j++) {
+        int dx = 0;
+        if (j < r) {
+            int dy = r - 1 - j;
+            dx = r - isqrt_(r * r - dy * dy);
+        }
+        int lvl = (h > 1) ? (j * 8 / (h - 1)) : 0;
+        int ww = w - 2 * dx;
+        if (ww <= 0) continue;
+        if (lvl <= 1)      gfx_hline(x + dx, y + j, ww, top);
+        else if (lvl >= 7) gfx_hline(x + dx, y + j, ww, bot);
+        else {
+            for (int i = 0; i < ww; i++)
+                gfx_pixel(x + dx + i, y + j, (((i / 2) % 4) < lvl - 1) ? top : bot);
+        }
+    }
+}
+
+/* Checkerboard black outside a window edge: no alpha channel exists, but at
+ * 2-pixel spacing the eye fills it in as a soft drop shadow. */
+void gfx_shadow(int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    for (int j = 0; j < h; j++)
+        for (int i = (j & 1); i < w; i += 2)
+            gfx_pixel(x + i, y + j, GFX_BLACK);
+}
+
 void gfx_circle(int cx, int cy, int r, uint8_t color) {
     if (r <= 0) { gfx_pixel(cx, cy, color); return; }
     int x = r, y = 0, err = 0;

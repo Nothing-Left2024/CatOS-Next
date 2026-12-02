@@ -230,6 +230,29 @@ static int  pref_wheel_lines = 3;       /* rows scrolled per wheel notch */
 static int  pref_taskbar_fold = CDE_FOLD_FULL;
 static int  pref_desk_color = GFX_CYAN;
 
+/* ---- theme (Phase 19) ------------------------------------------------
+ * Window chrome is driven from here instead of hard-coded colours.  A theme
+ * only controls the frame: corner radius, caption gradient and whether a
+ * drop shadow is drawn.  "classic" reproduces the original Windows 95 look
+ * exactly, so switching themes cannot regress the old appearance. */
+typedef struct {
+    const char *name;
+    int      corner;        /* 0 = square corners */
+    uint8_t  title_top;     /* caption colour (or gradient start) */
+    uint8_t  title_bot;     /* gradient end */
+    uint8_t  title_idle;    /* caption colour when unfocused */
+    int      gradient;
+    int      shadow;
+} cde_theme_t;
+
+static const cde_theme_t cde_themes[] = {
+    { "classic", 0, GFX_BLUE,     GFX_BLUE,    GFX_GREY,     0, 1 },
+    { "modern",  3, GFX_BLUE,     GFX_LCYAN,   GFX_DARKGREY, 1, 1 },
+    { "dark",    3, GFX_DARKGREY, GFX_BLACK,   GFX_DARKGREY, 1, 1 },
+};
+#define CDE_THEME_N ((int)(sizeof(cde_themes) / sizeof(cde_themes[0])))
+static int cde_theme;
+
 /* Client buffers may now be larger than the screen (a window is allowed to
  * hang off any edge), but they still have to fit in the kernel heap. */
 #define WIN_MAX_BUF (256u * 1024u)
@@ -772,20 +795,71 @@ static void paint_dropdown(cde_win_t *w) {
     }
 }
 
+static int name_eq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b && *a == *b) { a++; b++; }
+    return *a == 0 && *b == 0;
+}
+
+int cde_theme_count(void) { return CDE_THEME_N; }
+
+const char *cde_theme_at(int i) {
+    return (i >= 0 && i < CDE_THEME_N) ? cde_themes[i].name : 0;
+}
+
+const char *cde_theme_name(void) { return cde_themes[cde_theme].name; }
+
+int cde_set_theme(const char *name) {
+    if (!name || !*name) return -1;
+    for (int i = 0; i < CDE_THEME_N; i++) {
+        if (name_eq(name, cde_themes[i].name)) {
+            cde_theme = i;
+            if (cde_is_active()) cde_redraw();
+            return 0;
+        }
+    }
+    return -1;
+}
+
 static void paint_win_frame(cde_win_t *w) {
     if (!w->used || w->minimized) return;
     int gl = guest_layer_begin(w->guest);   /* guest windows are chrome */
     int fw = win_fw(w), fh = win_fh(w);
     int active = w->focused;
 
-    /* soft drop shadow */
-    gfx_fill_rect(w->x + 2, w->y + 2, fw, fh, GFX_DARKGREY);
+    const cde_theme_t *th = &cde_themes[cde_theme];
+    int r = th->corner;
+    if (r > fw / 2) r = fw / 2;
+    if (r > fh / 2) r = fh / 2;
+
+    if (th->shadow) {
+        if (r) {
+            gfx_shadow(w->x + fw,     w->y + 2,  2, fh);
+            gfx_shadow(w->x + 2,      w->y + fh, fw, 2);
+        } else {
+            gfx_fill_rect(w->x + 2, w->y + 2, fw, fh, GFX_DARKGREY);
+        }
+    }
 
     /* frame + caption */
-    gfx_fill_rect(w->x, w->y, fw, fh, GFX_GREY);
-    gfx_fill_rect(w->x + 1, w->y + 1, w->cw, TITLE_H,
-                  active ? GFX_BLUE : GFX_GREY);
-    gfx_rect(w->x, w->y, fw, fh, GFX_BLACK);
+    if (r) {
+        gfx_fill_round_rect(w->x, w->y, fw, fh, r, GFX_BLACK);
+        gfx_fill_round_rect(w->x + 1, w->y + 1, fw - 2, fh - 2,
+                            r > 1 ? r - 1 : 1, GFX_GREY);
+        /* captions on a rounded frame get the radius on their top corners */
+        if (th->gradient && active)
+            gfx_vgradient_round(w->x + 1, w->y + 1, w->cw, TITLE_H + r,
+                                r > 1 ? r - 1 : 1, th->title_top, th->title_bot);
+        else
+            gfx_fill_round_rect(w->x + 1, w->y + 1, w->cw, TITLE_H + r,
+                                r > 1 ? r - 1 : 1,
+                                active ? th->title_top : th->title_idle);
+    } else {
+        gfx_fill_rect(w->x, w->y, fw, fh, GFX_GREY);
+        gfx_fill_rect(w->x + 1, w->y + 1, w->cw, TITLE_H,
+                      active ? th->title_top : th->title_idle);
+        gfx_rect(w->x, w->y, fw, fh, GFX_BLACK);
+    }
 
     /* caption buttons, right to left: close, maximise, minimise */
     int bx = w->x + fw - 2 - CAP_BTN;

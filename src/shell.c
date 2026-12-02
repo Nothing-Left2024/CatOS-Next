@@ -145,6 +145,7 @@ static const help_cmd_t help_cmds[] = {
     { "drvconf",         "list drivers installed for boot",              1 },
     { "irqtest",         "fire IRQ1 to test driver interrupt delivery",   1 },
     { "irqstat",         "show IRQ owners and pending counts",            1 },
+    { "theme",           "list or switch the window theme",               1 },
     { "jtest",           "stage an uncommitted txn then reboot (root)",   1 },
     { "users",           "list accounts (persistent /etc/passwd)",        1 },
     { "useradd N [PW]",  "create an account + /home/N (root)",            1 },
@@ -939,6 +940,27 @@ static void cmd_drvload(char *arg) {
         vga_write("drvload: installed - `drivers` now lists it\n");
     else
         vga_write("drvload: the program ran but registered nothing\n");
+}
+
+static void cmd_theme(char *arg) {
+    while (*arg == ' ') arg++;
+    if (*arg) {
+        if (cde_set_theme(arg) != 0) {
+            vga_write("theme: no such theme '"); vga_write(arg);
+            vga_write("'\n");
+            return;
+        }
+        vga_write("theme: "); vga_write(cde_theme_name()); vga_write("\n");
+        return;
+    }
+    vga_write("window themes (* = active):\n");
+    for (int i = 0; i < cde_theme_count(); i++) {
+        int cur = cde_theme_name() && !strcmp_(cde_theme_name(), cde_theme_at(i));
+        vga_write(cur ? "  * " : "    ");
+        vga_write(cde_theme_at(i));
+        vga_write("\n");
+    }
+    vga_write("usage: theme <classic|modern|dark>   (takes effect on the desktop)\n");
 }
 
 static void cmd_irqstat(void) {
@@ -2784,6 +2806,7 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "drvconf"))      cmd_drvconf();
         else if (!strcmp_(cmd, "irqtest"))     cmd_irqtest();
         else if (!strcmp_(cmd, "irqstat"))     cmd_irqstat();
+        else if (!strcmp_(cmd, "theme"))       cmd_theme(arg);
         else if (!strcmp_(cmd, "jtest"))      cmd_jtest();
         else if (!strcmp_(cmd, "ps"))         { vga_page_begin(); proc_list(); vga_page_end(); }
         else if (!strcmp_(cmd, "kill"))        cmd_kill(arg);
