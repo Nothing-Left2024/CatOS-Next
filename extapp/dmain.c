@@ -178,7 +178,112 @@ int run_ce_path(const char *path) {
 /* shell commands (Start menu + desktop icons)                         */
 /* ------------------------------------------------------------------ */
 
+/* ---- desktop icons from /etc/desktop.icons (Phase 21) ----------------
+ * One line per icon:   label|program|kind
+ *   program: @fm @term @editor @docs @settings, or a path like /bin/calc.ce
+ *   kind:    0 computer, 1 terminal, 2 editor, 3 folder (default 3)
+ * The kernel-side CDE only stores an integer tag per icon, so external
+ * programs get ICON_PROG_BASE + index and the path lives in icon_progs[].
+ * A missing file falls back to the four built-ins. */
+#define ICON_PROG_BASE 1000
+#define ICON_PROG_MAX  8
+#define ICONS_PATH     "/etc/desktop.icons"
+
+static char icon_progs[ICON_PROG_MAX][72];
+static int  icon_prog_n;
+
+/* Kinds are 1..5 (see cde.h): 1 computer, 2 folder, 3 terminal,
+ * 4 editor, 5 generic app. */
+static int icon_kind_from(const char *s) {
+    int v = 0;
+    if (!s) return CDE_ICON_FOLDER;
+    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+    if (v < CDE_ICON_COMPUTER || v > CDE_ICON_APP) v = CDE_ICON_FOLDER;
+    return v;
+}
+
+static int builtin_tag(const char *p) {
+    catos_api_t *api = CE_API();
+    if (api->strcmp(p, "@fm") == 0)       return CMD_FM;
+    if (api->strcmp(p, "@term") == 0)     return CMD_TERM;
+    if (api->strcmp(p, "@editor") == 0)   return CMD_EDITOR;
+    if (api->strcmp(p, "@docs") == 0)     return CMD_DOCS;
+    if (api->strcmp(p, "@settings") == 0) return CMD_SETTINGS;
+    if (api->strcmp(p, "@dev") == 0)      return CMD_DEV;
+    if (api->strcmp(p, "@home") == 0)     return CMD_HOME;
+    return -1;
+}
+
+static void icons_load(catos_api_t *api) {
+    static char b[512];
+    icon_prog_n = 0;
+
+    int n = api->cat(ICONS_PATH, b, sizeof(b) - 1);
+    if (n > 0) {
+        b[n] = 0;
+        /* Four rows per column, then start a new column: the icon area is
+         * ~190 px tall, so a single column would clip the fifth icon. */
+        int y = 4, col = 0, any = 0;
+        char *p = b;
+        while (*p) {
+            char *e = p;
+            while (*e && *e != '\n' && *e != '\r') e++;
+            char sv = *e;
+            *e = 0;
+            if (*p && *p != '#') {
+                char *label = p, *prog = 0, *kind = 0, *q = p;
+                while (*q && *q != '|') q++;
+                if (*q == '|') {
+                    *q = 0;
+                    prog = q + 1;
+                    q = prog;
+                    while (*q && *q != '|') q++;
+                    if (*q == '|') { *q = 0; kind = q + 1; }
+                }
+                if (prog && *prog) {
+                    int tag = builtin_tag(prog);
+                    if (tag < 0) {
+                        if (icon_prog_n < ICON_PROG_MAX) {
+                            api->strcpy(icon_progs[icon_prog_n], prog);
+                            tag = ICON_PROG_BASE + icon_prog_n;
+                            icon_prog_n++;
+                        } else {
+                            tag = -1;
+                        }
+                    }
+                    if (tag >= 0) {
+                        api->cde_desk_icon(6 + col * 92, y,
+                                           icon_kind_from(kind), label, tag);
+                        y += 42;
+                        if (y > 130) { y = 4; col++; }
+                        any = 1;
+                    }
+                }
+            }
+            *e = sv;
+            if (sv == 0) break;
+            p = e + 1;
+        }
+        if (any) return;
+    }
+
+    /* No config (fresh install): the original four. */
+    api->cde_desk_icon(6, 4,   CDE_ICON_COMPUTER, "My Computer", CMD_FM);
+    api->cde_desk_icon(6, 46,  CDE_ICON_TERMINAL, "Terminal",    CMD_TERM);
+    api->cde_desk_icon(6, 88,  CDE_ICON_EDITOR,   "Editor",      CMD_EDITOR);
+    api->cde_desk_icon(6, 130, CDE_ICON_FOLDER,   "Documents",   CMD_DOCS);
+}
+
 static void shell_cmd(int tag) {
+    /* Desktop icon pointing at a real program: start it as a job so the
+     * desktop keeps repainting while it runs.  Handled before the switch
+     * because the tag space is an index, not a command id. */
+    if (tag >= ICON_PROG_BASE) {
+        int idx = tag - ICON_PROG_BASE;
+        if (idx >= 0 && idx < icon_prog_n)
+            CE_API()->cde_job_start(USER_HOME, icon_progs[idx], "");
+        return;
+    }
     switch (tag) {
     case CMD_FM:       fm_open_path(USER_HOME); break;
     case CMD_TERM:     term_open(USER_HOME); break;
@@ -370,10 +475,7 @@ int ce_main(int argc, char **argv) {
     cfg_load();
     cfg_apply();
 
-    api->cde_desk_icon(6, 4,   CDE_ICON_COMPUTER, "My Computer", CMD_FM);
-    api->cde_desk_icon(6, 46,  CDE_ICON_TERMINAL, "Terminal",    CMD_TERM);
-    api->cde_desk_icon(6, 88,  CDE_ICON_EDITOR,   "Editor",      CMD_EDITOR);
-    api->cde_desk_icon(6, 130, CDE_ICON_FOLDER,   "Documents",   CMD_DOCS);
+    icons_load(api);
 
     api->cde_start_button("Start");
     api->cde_start_clear();

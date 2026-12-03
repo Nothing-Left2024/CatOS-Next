@@ -26,7 +26,8 @@ KEYMAP = {' ': 'spc', '/': 'slash', '.': 'dot', '-': 'minus', '_': 'shift-minus'
           '"': 'shift-apostrophe', "'": 'apostrophe', '#': 'shift-3',
           '*': 'shift-8', '(': 'shift-9', ')': 'shift-0',
           '~': 'shift-grave', '|': 'shift-backslash', '+': 'shift-equal',
-          '\\': 'backslash', '[': 'bracket_left', ']': 'bracket_right'}
+          '\\': 'backslash', '[': 'bracket_left', ']': 'bracket_right',
+          '&': 'shift-7'}
 
 # Uppercase letters must be injected as shift+lowercase; passing "F" to
 # QEMU's sendkey does nothing at all.

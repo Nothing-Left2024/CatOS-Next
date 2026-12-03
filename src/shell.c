@@ -148,6 +148,9 @@ static const help_cmd_t help_cmds[] = {
     { "theme",           "list or switch the window theme",               1 },
     { "export N=V",      "set an environment variable (PATH, HOME, ...)",  1 },
     { "env",            "list environment variables",                    1 },
+    { "deskadd L PROG", "add a desktop icon (PROG = @fm or /bin/app.ce)", 1 },
+    { "desklist",       "list the desktop icons",                        1 },
+    { "deskdel LABEL",  "remove a desktop icon",                         1 },
     { "jtest",           "stage an uncommitted txn then reboot (root)",   1 },
     { "users",           "list accounts (persistent /etc/passwd)",        1 },
     { "useradd N [PW]",  "create an account + /home/N (root)",            1 },
@@ -957,6 +960,10 @@ static void cmd_drvload(char *arg) {
 static struct { char n[ENV_NAMEL]; char v[ENV_VALL]; } envs[ENV_MAX];
 static int env_n;
 
+/* Exit status of the last command ($?).  report_status() is the single place
+ * that learns a program's result, so it is also the place that stores it. */
+static int g_status;
+
 static int same_(const char *a, const char *b) {
     while (*a && *b && *a == *b) { a++; b++; }
     return *a == 0 && *b == 0;
@@ -1046,6 +1053,21 @@ static void env_init(void) {
 static void env_expand(const char *src, char *dst, int cap) {
     int o = 0, i = 0;
     while (src[i] && o < cap - 1) {
+        if (src[i] == '$' && src[i + 1] == '?') {
+            int v = g_status < 0 ? -g_status : g_status;
+            char num[12];
+            int k = 0;
+            if (v == 0) num[k++] = '0';
+            while (v > 0 && k < (int)sizeof(num) - 1) {
+                /* fill backwards below */
+                num[k++] = (char)('0' + v % 10);
+                v /= 10;
+            }
+            if (g_status < 0 && o < cap - 1) dst[o++] = '-';
+            while (k > 0 && o < cap - 1) dst[o++] = num[--k];
+            i += 2;
+            continue;
+        }
         if (src[i] == '$' && src[i + 1]) {
             int j = i + 1, brace = 0;
             if (src[j] == '{') { brace = 1; j++; }
@@ -1071,6 +1093,172 @@ static void env_expand(const char *src, char *dst, int cap) {
     dst[o] = 0;
 }
 static void cmd_env(void);
+
+/* ---- desktop icon list (/etc/desktop.icons) -------------------------- */
+static int split_words(char *s, char **out, int max);   /* defined below */
+
+#define DESK_ICONS_PATH "/etc/desktop.icons"
+#define DESK_ICONS_MAX  8
+
+static int desk_icons_read(char *buf, int cap) {
+    int n = fs_read_text(DESK_ICONS_PATH, buf, cap - 1);
+    if (n < 0) n = 0;
+    buf[n] = 0;
+    return n;
+}
+
+static void cmd_deskadd(char *arg) {
+    char *w[3] = { 0, 0, 0 };
+    int nw = split_words(arg, w, 3);
+    if (nw < 2) {
+        vga_write("usage: deskadd LABEL PROGRAM [KIND]\n");
+        vga_write("  PROGRAM: @fm @term @editor @docs @settings, or /bin/app.ce\n");
+        vga_write("  KIND   : 1 computer, 2 folder, 3 terminal, 4 editor, 5 app\n");
+        return;
+    }
+    const char *kind = nw >= 3 ? w[2] : "2";
+
+    static char buf[640];
+    int n = desk_icons_read(buf, sizeof(buf));
+
+    /* First icon on a fresh system: start from the built-in four so adding
+     * one icon does not silently hide the defaults. */
+    if (n == 0) {
+        static const char seed[] =
+            "My Computer|@fm|1\n"
+            "Terminal|@term|3\n"
+            "Editor|@editor|4\n"
+            "Documents|@docs|2\n";
+        for (int i = 0; seed[i] && n < (int)sizeof(buf) - 1; i++) buf[n++] = seed[i];
+        buf[n] = 0;
+    } else {
+        /* Re-adding an existing label replaces it instead of duplicating:
+         * walk the list and drop any line whose label matches. */
+        static char keep[640];
+        int ko = 0, skip = 0;
+        char *p2 = buf;
+        while (*p2) {
+            char *e2 = p2;
+            while (*e2 && *e2 != '\n') e2++;
+            char sv2 = *e2;
+            *e2 = 0;
+            char *q2 = p2;
+            while (*q2 && *q2 != '|') q2++;
+            char sc2 = *q2;
+            *q2 = 0;
+            skip = same_(p2, w[0]);
+            *q2 = sc2;
+            if (!skip && *p2) {
+                for (int i = 0; p2[i] && ko < (int)sizeof(keep) - 1; i++)
+                    keep[ko++] = p2[i];
+                if (ko < (int)sizeof(keep) - 1) keep[ko++] = '\n';
+            }
+            *e2 = sv2;
+            if (sv2 == 0) break;
+            p2 = e2 + 1;
+        }
+        keep[ko] = 0;
+        for (int i = 0; i <= ko && i < (int)sizeof(buf) - 1; i++) buf[i] = keep[i];
+        n = ko;
+    }
+    /* count existing entries to honour the desktop's 8-slot budget */
+    int lines = 0;
+    for (int i = 0; i < n; i++) if (buf[i] == '\n') lines++;
+    if (lines >= DESK_ICONS_MAX) {
+        vga_write("deskadd: the desktop shows at most ");
+        print_int(DESK_ICONS_MAX);
+        vga_write(" icons; remove one first (deskdel LABEL)\n");
+        return;
+    }
+    /* verify the program exists unless it is a built-in */
+    if (w[1][0] != '@' && !vfs_exists(w[1])) {
+        vga_write("deskadd: no such program: ");
+        vga_write(w[1]);
+        vga_write("\n");
+        return;
+    }
+    int o = n;
+    if (o && buf[o - 1] != '\n') buf[o++] = '\n';
+    for (int i = 0; w[0][i] && o < (int)sizeof(buf) - 1; i++) buf[o++] = w[0][i];
+    if (o < (int)sizeof(buf) - 1) buf[o++] = '|';
+    for (int i = 0; w[1][i] && o < (int)sizeof(buf) - 1; i++) buf[o++] = w[1][i];
+    if (o < (int)sizeof(buf) - 1) buf[o++] = '|';
+    for (int i = 0; kind[i] && o < (int)sizeof(buf) - 1; i++) buf[o++] = kind[i];
+    if (o < (int)sizeof(buf) - 1) buf[o++] = '\n';
+    buf[o] = 0;
+
+    if (fs_write_raw(DESK_ICONS_PATH, buf, (uint32_t)o) != 0) {
+        vga_write("deskadd: cannot write ");
+        vga_write(DESK_ICONS_PATH);
+        vga_write("\n");
+        return;
+    }
+    vga_write("desktop icon added: ");
+    vga_write(w[0]);
+    vga_write(" -> ");
+    vga_write(w[1]);
+    vga_write("\n  run 'desktop' again to see it\n");
+}
+
+static void cmd_desklist(void) {
+    static char buf[640];
+    int n = desk_icons_read(buf, sizeof(buf));
+    if (n <= 0) {
+        vga_write("no desktop icon file (");
+        vga_write(DESK_ICONS_PATH);
+        vga_write("); the desktop is using its built-in four\n");
+        return;
+    }
+    vga_write(DESK_ICONS_PATH);
+    vga_write(":\n");
+    vga_write(buf);
+}
+
+static void cmd_deskdel(char *arg) {
+    while (*arg == ' ') arg++;
+    if (!*arg) { vga_write("usage: deskdel LABEL\n"); return; }
+
+    static char buf[640];
+    int n = desk_icons_read(buf, sizeof(buf));
+    if (n <= 0) { vga_write("deskdel: nothing to remove\n"); return; }
+
+    static char out[640];
+    int o = 0, removed = 0;
+    char *p = buf;
+    while (*p) {
+        char *e = p;
+        while (*e && *e != '\n') e++;
+        char sv = *e;
+        *e = 0;
+        /* match the part before the first '|' */
+        char *q = p;
+        while (*q && *q != '|') q++;
+        char sc = *q;
+        *q = 0;
+        int hit = same_(p, arg);
+        *q = sc;
+        if (hit) {
+            removed = 1;
+        } else if (*p) {
+            for (int i = 0; p[i] && o < (int)sizeof(out) - 1; i++) out[o++] = p[i];
+            if (o < (int)sizeof(out) - 1) out[o++] = '\n';
+        }
+        *e = sv;
+        if (sv == 0) break;
+        p = e + 1;
+    }
+    out[o] = 0;
+    if (!removed) {
+        vga_write("deskdel: no icon named ");
+        vga_write(arg);
+        vga_write("\n");
+        return;
+    }
+    fs_write_raw(DESK_ICONS_PATH, out, (uint32_t)o);
+    vga_write("desktop icon removed: ");
+    vga_write(arg);
+    vga_write("\n");
+}
 
 static void cmd_export(char *arg) {
     while (*arg == ' ') arg++;
@@ -1707,6 +1895,7 @@ static void path_cat(char *out, int cap, const char *dir,
  * normal program may return any int -- the old `rc >= 128` test misread
  * add.ce's 350 as "signal 222". */
 static void report_status(int rc) {
+    g_status = rc;
     if (((uint32_t)rc & 0xFFFFFF00u) == PROC_EXIT_KILLED) {
         vga_set_fg(VGA_LIGHT_RED);
         vga_write("[killed: signal ");
@@ -2915,12 +3104,54 @@ void shell_run(void) {
 /* Execute one command line.  Both the text console and the GUI terminal
  * (via sys_shell's capture) come through here, so the terminal really is
  * the full shell rather than a look-alike with a reimplemented subset. */
+static int chain_depth;
+
 int shell_exec_line(const char *line, int nested) {
     char local[512];
     int li = 0;
     if (!line) return -1;
     for (; li < (int)sizeof(local) - 1 && line[li]; li++) local[li] = line[li];
     local[li] = 0;
+
+    /* `cmd1 && cmd2` and `cmd1 || cmd2`: split at the first separator that
+     * is not inside quotes, run the left side, then decide about the right.
+     * Recursion depth is capped so a pathological line cannot blow the
+     * kernel stack. */
+    if (chain_depth < 8) {
+        char *sep = 0;
+        int is_and = 0;
+        for (char *p = local; *p; p++) {
+            if (*p == '"' || *p == '\'') {
+                char q = *p++;
+                while (*p && *p != q) p++;
+                if (!*p) break;
+                continue;
+            }
+            if (p[0] == '&' && p[1] == '&') { sep = p; is_and = 1; break; }
+            if (p[0] == '|' && p[1] == '|') { sep = p; is_and = 0; break; }
+        }
+        if (sep) {
+            char rest[512];
+            char *r = sep + 2;
+            int k = 0;
+            *sep = 0;
+            while (*r == ' ') r++;
+            while (r[k] && k < (int)sizeof(rest) - 1) { rest[k] = r[k]; k++; }
+            rest[k] = 0;
+
+            g_status = 0;
+            chain_depth++;
+            shell_exec_line(local, nested);
+            int st = g_status;
+            chain_depth--;
+            if (is_and && st != 0) return st;      /* skip: left failed */
+            if (!is_and && st == 0) return st;     /* skip: left succeeded */
+            chain_depth++;
+            shell_exec_line(rest, nested);
+            chain_depth--;
+            return g_status;
+        }
+    }
 
     {
         /* Split first token */
@@ -3027,6 +3258,9 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "theme"))       cmd_theme(arg);
         else if (!strcmp_(cmd, "export"))      cmd_export(arg);
         else if (!strcmp_(cmd, "env"))         cmd_env();
+        else if (!strcmp_(cmd, "deskadd"))     cmd_deskadd(arg);
+        else if (!strcmp_(cmd, "desklist"))    cmd_desklist();
+        else if (!strcmp_(cmd, "deskdel"))     cmd_deskdel(arg);
         else if (!strcmp_(cmd, "jtest"))      cmd_jtest();
         else if (!strcmp_(cmd, "ps"))         { vga_page_begin(); proc_list(); vga_page_end(); }
         else if (!strcmp_(cmd, "kill"))        cmd_kill(arg);
