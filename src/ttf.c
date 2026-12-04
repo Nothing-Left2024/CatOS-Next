@@ -12,7 +12,11 @@
 #include "vga.h"
 #include "klog.h"
 
-#define TTF_MAX_FILE    (512u << 10)
+/* No fixed font-size cap: the kernel heap is 16 MiB and a modern CJK TTF
+ * can be several MiB.  We bound the allocation by the actual heap size
+ * (minus a reserve for the rest of the system) instead of an arbitrary
+ * constant, and kmalloc() itself rejects anything that will not fit. */
+#define TTF_HEAP_RESERVE (1024u * 1024u)
 #define TTF_MAX_POINTS  512
 #define TTF_MAX_EDGES   (TTF_MAX_POINTS * 2)
 
@@ -377,10 +381,14 @@ int ttf_apply(uint8_t out[][10], int rows, int glyph_w) {
     if (fs_resolve_file(path, &cluster, &size) != 0 || size < 12) {
         say("ttf file not found"); return 0;
     }
-    if (size > TTF_MAX_FILE) { say("ttf too large (512 KiB max)"); return 0; }
+    uint32_t arena = kheap_arena();
+    uint32_t budget = (arena > TTF_HEAP_RESERVE) ? arena - TTF_HEAP_RESERVE : 0;
+    if (size > budget) { say("ttf exceeds kernel heap budget"); return 0; }
 
-    ttf_data = (uint8_t *)kmalloc(size);
-    if (!ttf_data) { say("out of memory"); return 0; }
+    /* fat_read_file() terminates with out[got] = 0, so allocate one extra
+     * byte even though size is the exact file length. */
+    ttf_data = (uint8_t *)kmalloc(size + 1);
+    if (!ttf_data) { say("out of memory (font larger than free heap)"); return 0; }
     if (fat_read_file(cluster, size, (char *)ttf_data) != 0) {
         say("ttf read failed"); ttf_close(); return 0;
     }
