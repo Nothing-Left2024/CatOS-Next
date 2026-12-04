@@ -8,6 +8,8 @@
  */
 
 #include "gfx.h"
+#include "ttf.h"
+#include "klog.h"
 #include "io.h"
 #include "paging.h"
 #include "mm.h"
@@ -553,29 +555,30 @@ static int     rt_font_ok = 0;
  * while shrinking the cell by 25%.  Downsampling (OR-ing neighbouring rows
  * or sampling every other line) was tried here before and turned 'e' into
  * 'o' / 'V' into 'U' -- never do that.  Glyph width is still 8 px. */
-/* UI text is 8x8 so a 320x200 screen fits 25 rows instead of 16.  We use
- * font8_rt (the squashed-from-VGA 8x8 built above), not the built-in
- * gfx_font8 table: that one is a 9px downsample whose lowercase letters
- * collapse into blobs. */
-/* Declared here, filled in by build_runtime_font() below. */
-static uint8_t font8_rt[95][8];
-static int     font8_ok;
-
-#define UI_FONT_H 8
+/* UI text height.  The old 8x8 was made by OR-ing rows of the VGA 8x16
+ * glyph (4+5, 7+8, 12+13+14), which squeezed strokes together and made
+ * letters look warped.  Cropping 10 consecutive rows (3..12) keeps every
+ * stroke exactly as the VGA font drew it -- no merging, no distortion --
+ * while still fitting 20 rows on a 320x200 screen.  A TTF font, when one
+ * is configured in /etc/font.cfg, replaces this table entirely. */
+#define UI_FONT_H 10
 static uint8_t ui_font[95][UI_FONT_H];
 static int     ui_font_ok = 0;
+
+/* Row offset into rt_font for the built-in cropped face. */
+#define UI_GLYPH_TOP 3
 
 static void build_ui_font(void) {
     for (int g = 0; g < 95; g++)
         for (int r = 0; r < UI_FONT_H; r++)
-            ui_font[g][r] = font8_ok ? font8_rt[g][r] : gfx_font8[g][r];
+            ui_font[g][r] = rt_font_ok ? rt_font[g][UI_GLYPH_TOP + r]
+                                       : (r < 8 ? gfx_font8[g][r] : 0);
     ui_font_ok = 1;
+    /* /etc/font.cfg can point at a .ttf; on any failure keep the above. */
+    if (ttf_apply(ui_font, UI_FONT_H, 8))
+        klog_add("FONT", ttf_status());
 }
 
-/* 8x8 variant derived from the same VGA font: OR two 16-px rows into one
- * so ascenders and descenders both survive.  The built-in gfx_font8 table
- * is a 9px downsample whose lowercase letters collapse into blobs, which
- * is why CDE text looked garbled; this keeps the crisp VGA shapes. */
 static uint8_t rev8(uint8_t b) {
     b = (uint8_t)((b >> 4) | (b << 4));
     b = (uint8_t)(((b & 0xCC) >> 2) | ((b & 0x33) << 2));
@@ -607,27 +610,7 @@ static void build_runtime_font(void) {
     /* a real font has ink in most glyphs; an empty plane 2 means the BIOS
      * did not leave its font where we read it from */
     rt_font_ok = (ink > 600);
-    if (rt_font_ok) {
-        /* The VGA glyph body spans rows 2..11 with descenders in 12..14.
-         * Squash that range into 8 rows instead of blindly sampling every
-         * other line (which turned 'e' into 'o' and 'V' into 'U'):
-         *   8: 2 3 4+5 6 7+8 9 10+11 12+13+14
-         * The last row is the descender line, so g/j/p/q/y keep their tails. */
-        static const uint8_t map[8][3] = {
-            { 2, 255, 255 }, { 3, 255, 255 }, { 4, 5, 255 }, { 6, 255, 255 },
-            { 7, 8, 255 },   { 9, 255, 255 }, { 10, 11, 255 }, { 12, 13, 14 }
-        };
-        for (int g = 0; g < 95; g++)
-            for (int r = 0; r < 8; r++) {
-                uint8_t v = 0;
-                for (int k = 0; k < 3; k++)
-                    if (map[r][k] < 16) v |= rt_font[g][map[r][k]];
-                /* rt_font is already LSB-first; a second rev8() here
-                 * mirrored every glyph -- one cause of the old 8x8 garbage. */
-                font8_rt[g][r] = v;
-            }
-        font8_ok = 1;
-    }
+
 }
 
 int gfx_text_height(void) { return UI_FONT_H; }
@@ -637,7 +620,7 @@ int gfx_enter_mode13h(void) {
     save_text_state();
     build_runtime_font();             /* VGA 8x16 glyphs */
     build_ui_font();                  /* cropped 8x12 UI glyphs */
-    gfx_trace(font8_ok ? "font=vga8x8" : "font=builtin8x8");
+    gfx_trace("font=ui");
 
     fb = vga_fb;
     pitch = GFX_W;
@@ -1116,7 +1099,7 @@ void gfx_text8(int x, int y, uint8_t color, const char *s) {
     while (*s) {
         unsigned char c = (unsigned char)*s++;
         if (c >= 32 && c <= 126) {
-            const uint8_t *g = font8_ok ? font8_rt[c - 32] : gfx_font8[c - 32];
+            const uint8_t *g = gfx_font8[c - 32];
             for (int row = 0; row < 8; row++) {
                 uint8_t bits = g[row];
                 for (int col = 0; col < 8; col++)
