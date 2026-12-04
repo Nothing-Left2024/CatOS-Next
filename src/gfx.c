@@ -529,16 +529,22 @@ static int     rt_font_ok = 0;
  * while shrinking the cell by 25%.  Downsampling (OR-ing neighbouring rows
  * or sampling every other line) was tried here before and turned 'e' into
  * 'o' / 'V' into 'U' -- never do that.  Glyph width is still 8 px. */
-#define UI_FONT_H 12
+/* UI text is 8x8 so a 320x200 screen fits 25 rows instead of 16.  We use
+ * font8_rt (the squashed-from-VGA 8x8 built above), not the built-in
+ * gfx_font8 table: that one is a 9px downsample whose lowercase letters
+ * collapse into blobs. */
+/* Declared here, filled in by build_runtime_font() below. */
+static uint8_t font8_rt[95][8];
+static int     font8_ok;
+
+#define UI_FONT_H 8
 static uint8_t ui_font[95][UI_FONT_H];
 static int     ui_font_ok = 0;
 
 static void build_ui_font(void) {
     for (int g = 0; g < 95; g++)
         for (int r = 0; r < UI_FONT_H; r++)
-            /* fallback path: the built-in 8x8 table, bottom 4 rows blank */
-            ui_font[g][r] = rt_font_ok ? rt_font[g][r + 2]
-                                       : (r < 8 ? gfx_font8[g][r] : 0);
+            ui_font[g][r] = font8_ok ? font8_rt[g][r] : gfx_font8[g][r];
     ui_font_ok = 1;
 }
 
@@ -546,9 +552,6 @@ static void build_ui_font(void) {
  * so ascenders and descenders both survive.  The built-in gfx_font8 table
  * is a 9px downsample whose lowercase letters collapse into blobs, which
  * is why CDE text looked garbled; this keeps the crisp VGA shapes. */
-static uint8_t font8_rt[95][8];
-static int     font8_ok = 0;
-
 static uint8_t rev8(uint8_t b) {
     b = (uint8_t)((b >> 4) | (b << 4));
     b = (uint8_t)(((b & 0xCC) >> 2) | ((b & 0x33) << 2));
@@ -610,7 +613,7 @@ int gfx_enter_mode13h(void) {
     save_text_state();
     build_runtime_font();             /* VGA 8x16 glyphs */
     build_ui_font();                  /* cropped 8x12 UI glyphs */
-    gfx_trace(rt_font_ok ? "font=vga8x12" : "font=builtin8x8");
+    gfx_trace(font8_ok ? "font=vga8x8" : "font=builtin8x8");
 
     fb = vga_fb;
     pitch = GFX_W;

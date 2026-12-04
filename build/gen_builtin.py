@@ -52,6 +52,9 @@ FILES = [
     ("/bin/ld.ce",       os.path.join(ROOT, "extapp", "bin", "ld.ce")),
     ("/appdevelop/API.TXT",      os.path.join(ROOT, "extapp", "docs", "API.txt")),
     ("/appdevelop/CEFORMAT.TXT", os.path.join(ROOT, "extapp", "docs", "CEFORMAT.txt")),
+    ("/appdevelop/README.TXT",   os.path.join(ROOT, "extapp", "docs", "README.TXT")),
+    ("/appdevelop/HELLO.C",      os.path.join(ROOT, "extapp", "docs", "HELLO.C")),
+    ("/appdevelop/TEMPLATE.C",   os.path.join(ROOT, "extapp", "docs", "TEMPLATE.C")),
 ]
 
 def c_ident(path):
