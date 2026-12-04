@@ -84,7 +84,11 @@ static int gscale = 1;
 static int gmode  = 0;          /* 0 = text, 1 = vga13h, 2 = svga */
 
 
+static int screen_bpp = 8;         /* pixel format of the framebuffer */
+static int fb_bpp     = 8;         /* pixel format of the CURRENT target */
+
 static void set_screen_target(void) {
+    fb_bpp = screen_bpp;
     if (back) { draw = back; draw_pitch = back_pitch; }
     else      { draw = fb;   draw_pitch = pitch;     }
     draw_w = GFX_W;
@@ -113,10 +117,13 @@ void gfx_dirty(int x, int y, int w, int h) {
 static void blit_rect(int lx, int ly, int lw, int lh) {
     int sx = lx * gscale, sy = ly * gscale;
     int sw = lw * gscale, sh = lh * gscale;
+    /* The screen, not the current draw target: gfx_flush() may run while a
+     * guest buffer (8bpp) is still the active target. */
+    int bytes = screen_bpp / 8;
     for (int r = 0; r < sh; r++) {
-        uint8_t *d = fb + (sy + r) * pitch + sx;
-        const uint8_t *s = back + (sy + r) * back_pitch + sx;
-        for (int i = 0; i < sw; i++) d[i] = s[i];
+        uint8_t *d = fb + (uint32_t)(sy + r) * (uint32_t)pitch + (uint32_t)sx * (uint32_t)bytes;
+        const uint8_t *s = back + (uint32_t)(sy + r) * (uint32_t)back_pitch + (uint32_t)sx * (uint32_t)bytes;
+        for (int i = 0; i < sw * bytes; i++) d[i] = s[i];
     }
 }
 
@@ -283,6 +290,23 @@ static void load_dac_palette(void) {
 #define SVGA_PALETTE_BASE        1024     /* 256 colours * 3 bytes */
 
 static uint16_t svga_io = 0;             /* index port of the I/O BAR */
+
+/* Truecolour support.  8 = palette mode (VGA/SVGA 8bpp), 32 = BGRX linear
+ * framebuffer.  32bpp is what makes alpha blending possible: with 16
+ * palette entries a translucent surface would have to share one of 16
+ * colours with whatever is behind it, which is exactly the effect the
+ * glass look needs to avoid. */
+static uint32_t pal32[16];
+
+static void build_pal32(void) {
+    static const uint32_t ega[16] = {
+        0x000000, 0x0000AA, 0x00AA00, 0x00AAAA,
+        0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,
+        0x555555, 0x5555FF, 0x55FF55, 0x55FFFF,
+        0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF,
+    };
+    for (int i = 0; i < 16; i++) pal32[i] = ega[i];
+}
 static uint32_t svga_fb_bar = 0;         /* framebuffer BAR (physical) */
 static int      svga_present = -1;       /* -1 unknown, 0 no, 1 yes */
 static int      svga_active = 0;         /* 1 while we own the SVGA mode */
@@ -336,7 +360,7 @@ static int svga_probe(void) {
 
 /* Put the device into a w*h*8bpp linear-framebuffer mode.  Returns 1 on
  * success and leaves fb/pitch pointing at the device framebuffer. */
-static int svga_enter_8bpp(int w, int h) {
+static int svga_enter(int w, int h, int bpp) {
     if (!svga_probe() || !svga_fb_bar) return 0;
 
     /* The BAR lives in PCI MMIO space, well above the RAM the kernel
@@ -354,12 +378,12 @@ static int svga_enter_8bpp(int w, int h) {
     svga_wr(SVGA_REG_ENABLE, 0);                 /* reprogram while idle */
     svga_wr(SVGA_REG_WIDTH, (uint32_t)w);
     svga_wr(SVGA_REG_HEIGHT, (uint32_t)h);
-    svga_wr(SVGA_REG_DEPTH, 8);
-    svga_wr(SVGA_REG_BITS_PER_PIXEL, 8);
+    svga_wr(SVGA_REG_DEPTH, (uint32_t)bpp);
+    svga_wr(SVGA_REG_BITS_PER_PIXEL, (uint32_t)bpp);
 
-    if (svga_rd(SVGA_REG_BITS_PER_PIXEL) != 8) {
-        gfx_trace("svga: 8bpp refused");
-        return 0;                                /* 32bpp-only device */
+    if (svga_rd(SVGA_REG_BITS_PER_PIXEL) != (uint32_t)bpp) {
+        gfx_trace(bpp == 32 ? "svga: 32bpp refused" : "svga: 8bpp refused");
+        return 0;
     }
     uint32_t bpl = svga_rd(SVGA_REG_BYTES_PER_LINE);
     if (!bpl || bpl > 4096u) {
@@ -630,13 +654,25 @@ int gfx_enter_mode13h(void) {
      *                       same UI drawn at 2x, so nothing is lost)
      *  3. VGA mode 13h     (plain VGA / QEMU)
      *  4. nothing          (restore the text console and report) */
-    if (svga_enter_8bpp(GFX_W, GFX_H)) {
-        gscale = 1;
-        gmode = 2;
+    build_pal32();
+    /* 32bpp: the device accepts the mode and the pitch is right, but the
+     * picture never comes out (QEMU keeps scanning out text mode), so this
+     * stays behind a switch until the write path is verified -- a black
+     * desktop is worse than a 16-colour one. */
+#ifdef GFX_TRY_32BPP
+    if (svga_enter(GFX_W, GFX_H, 32)) {
+        screen_bpp = 32; gscale = 1; gmode = 2;
+        gfx_trace("mode=svga 320x200x32 linear");
+    } else if (svga_enter(GFX_W * 2, GFX_H * 2, 32)) {
+        screen_bpp = 32; gscale = 2; gmode = 2;
+        gfx_trace("mode=svga 640x400x32 linear (2x)");
+    } else
+#endif
+    if (svga_enter(GFX_W, GFX_H, 8)) {
+        screen_bpp = 8; gscale = 1; gmode = 2;
         gfx_trace("mode=svga 320x200x8 linear");
-    } else if (svga_enter_8bpp(GFX_W * 2, GFX_H * 2)) {
-        gscale = 2;
-        gmode = 2;
+    } else if (svga_enter(GFX_W * 2, GFX_H * 2, 8)) {
+        screen_bpp = 8; gscale = 2; gmode = 2;
         gfx_trace("mode=svga 640x400x8 linear (2x)");
     } else {
         /* Fallback: plain VGA mode 13h through the CRTC.  No real-mode
@@ -656,6 +692,7 @@ int gfx_enter_mode13h(void) {
             gfx_restore_text();
             return 0;
         }
+        screen_bpp = 8;
         gscale = 1;
         gmode = 1;
     }
@@ -665,7 +702,7 @@ int gfx_enter_mode13h(void) {
     /* off-screen buffer for double buffering.  On a machine too small to
      * hold it the primitives transparently fall back to writing video RAM
      * directly (set_screen_target picks fb); gfx_flush() then does nothing. */
-    back_pitch = GFX_W * gscale;
+    back_pitch = GFX_W * gscale * (fb_bpp / 8);
     back = (uint8_t *)kmalloc((uint32_t)back_pitch * (GFX_H * gscale));
     base_tgt = 0;                 /* a new mode invalidates any base target */
     set_screen_target();
@@ -694,10 +731,10 @@ int gfx_set_scale(int scale) {
      * 320x200 by the CRTC table; trying to reprogram it live broke the
      * display on real VGA, so refuse instead of leaving a black screen. */
     if (!svga_active) return -1;
-    if (!svga_enter_8bpp(GFX_W * scale, GFX_H * scale)) return -1;
+    if (!svga_enter(GFX_W * scale, GFX_H * scale, screen_bpp)) return -1;
     gscale = scale;
     if (back) kfree(back);
-    back_pitch = GFX_W * gscale;
+    back_pitch = GFX_W * gscale * (screen_bpp / 8);
     back = (uint8_t *)kmalloc((uint32_t)back_pitch * (GFX_H * gscale));
     base_tgt = 0;
     set_screen_target();
@@ -850,6 +887,15 @@ static void px_run(int x, int y, int w, uint8_t color) {
     if (w <= 0 || y < clip_y0 || y > clip_y1) return;
     dirty_touch(x, y, w, 1);
     int sx = x * gscale, sy = y * gscale, sw = w * gscale;
+    if (fb_bpp == 32) {
+        uint32_t c = pal32[color & 15];
+        for (int r = 0; r < gscale; r++) {
+            uint32_t *p = (uint32_t *)(draw + (uint32_t)(sy + r) * (uint32_t)draw_pitch +
+                                       (uint32_t)sx * 4u);
+            for (int i = 0; i < sw; i++) p[i] = c;
+        }
+        return;
+    }
     for (int r = 0; r < gscale; r++) {
         uint8_t *p = draw + (sy + r) * draw_pitch + sx;
         for (int i = 0; i < sw; i++) p[i] = color;
@@ -1097,6 +1143,7 @@ int gfx_text8_height(void) { return 8; }
  * pixels (CDE window client areas).  gfx_end_target() restores the screen. */
 void gfx_set_target(uint8_t *buf, int w, int h) {
     if (!buf || w <= 0 || h <= 0) return;
+    fb_bpp = 8;                    /* guest/client buffers hold indices */
     draw = buf;
     draw_pitch = w * gscale;
     draw_w = w;
@@ -1143,7 +1190,12 @@ void gfx_blit(const uint8_t *src, int src_pitch, int dx, int dy, int w, int h) {
     for (int j = 0; j < sh; j++) {
         uint8_t *d = draw + (dy * gscale + j) * draw_pitch + sx;
         const uint8_t *s = src + (soy + j) * src_pitch + sox;
-        for (int i = 0; i < sw; i++) d[i] = s[i];
+        if (fb_bpp == 32) {
+            uint32_t *d32 = (uint32_t *)d;
+            for (int i = 0; i < sw; i++) d32[i] = pal32[s[i] & 15];
+        } else {
+            for (int i = 0; i < sw; i++) d[i] = s[i];
+        }
     }
     if (draw == back) gfx_dirty(dx, dy, w, h);
 }
