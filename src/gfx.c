@@ -179,6 +179,10 @@ static void tr_h2(uint8_t v) {
     const char *d = "0123456789ABCDEF";
     tr_c(d[(v >> 4) & 0xF]); tr_c(d[v & 0xF]);
 }
+static void tr_h32(uint32_t v) {
+    tr_h2((uint8_t)(v >> 24)); tr_h2((uint8_t)(v >> 16));
+    tr_h2((uint8_t)(v >> 8));  tr_h2((uint8_t)v);
+}
 static void gfx_trace(const char *tag) {
     tr_s("[gfx] "); tr_s(tag);
     tr_s(" MIS="); tr_h2(inb(0x3CC));
@@ -328,7 +332,97 @@ static uint32_t pci_cfg32(uint8_t dev, uint8_t fn, uint8_t off) {
     return inl(0xCFC);
 }
 
+static void pci_cfg32w(uint8_t dev, uint8_t fn, uint8_t off, uint32_t v) {
+    outl(0xCF8, 0x80000000u | ((uint32_t)dev << 11) |
+                ((uint32_t)fn << 8) | (off & 0xFCu));
+    outl(0xCFC, v);
+}
+
 /* 1 when an SVGA device was found and svga_io / svga_fb_bar are valid */
+/* ---- Bochs VBE (the QEMU "-vga std" device) -------------------------
+ * Two ports: 0x1CE selects a register, 0x1CF reads/writes it.  Unlike the
+ * VMware SVGA device there is no ID handshake or config ring to set up:
+ * write XRES/YRES/BPP, flip the enable bit and the card starts scanning
+ * out the linear framebuffer.  This is the reliable path to 32bpp. */
+#define VBE_INDEX   0x1CE
+#define VBE_DATA    0x1CF
+#define VBE_REG_ID  0
+#define VBE_XRES    1
+#define VBE_YRES    2
+#define VBE_BPP     3
+#define VBE_ENABLE  4
+#define VBE_VIRT_W  6
+#define VBE_VIRT_H  7
+
+static uint16_t vbe_read(uint16_t idx) {
+    outw(VBE_INDEX, idx);
+    return inw(VBE_DATA);
+}
+static void vbe_write(uint16_t idx, uint16_t v) {
+    outw(VBE_INDEX, idx);
+    outw(VBE_DATA, v);
+}
+
+static int vbe_present(void) {
+    uint16_t id = vbe_read(VBE_REG_ID);
+    return (id & 0xFFF0u) == 0xB0C0u || (id & 0xFFF0u) == 0xB5C0u;
+}
+
+static uint32_t gfx_vga_bar;
+
+static uint32_t vbe_lfb(void) {
+    /* QEMU/Bochs VGA: vendor 1234h device 1111h, BAR0 = framebuffer */
+    for (int dev = 0; dev < 32; dev++)
+        for (int fn = 0; fn < 8; fn++) {
+            uint32_t id = pci_cfg32((uint8_t)dev, (uint8_t)fn, 0);
+            if ((id & 0xFFFFu) == 0x1234u && (id >> 16) == 0x1111u) {
+                /* Memory space must be enabled or every write to the BAR
+                 * is silently dropped -- the mode set succeeds, the screen
+                 * stays black. */
+                uint32_t cmd = pci_cfg32((uint8_t)dev, (uint8_t)fn, 0x04);
+                if (!(cmd & 0x2u))
+                    pci_cfg32w((uint8_t)dev, (uint8_t)fn, 0x04, cmd | 0x2u);
+                uint32_t bar = pci_cfg32((uint8_t)dev, (uint8_t)fn, 0x10) & 0xFFFFFFF0u;
+                if (bar) return bar;
+            }
+        }
+    return 0xE0000000u;
+}
+
+static int vbe_enter(int w, int h, int bpp) {
+    if (!vbe_present()) return 0;
+    vbe_write(VBE_ENABLE, 0);
+    vbe_write(VBE_XRES, (uint16_t)w);
+    vbe_write(VBE_YRES, (uint16_t)h);
+    vbe_write(VBE_BPP, (uint16_t)bpp);
+    vbe_write(VBE_VIRT_W, (uint16_t)w);
+    vbe_write(VBE_VIRT_H, (uint16_t)h);
+    vbe_write(VBE_ENABLE, 0x41);        /* enable | linear framebuffer */
+    if (vbe_read(VBE_XRES) != (uint16_t)w) {
+        gfx_trace("vbe: xres refused");
+        return 0;
+    }
+    if (vbe_read(VBE_BPP) != (uint16_t)bpp) {
+        gfx_trace("vbe: bpp refused");
+        return 0;
+    }
+
+    uint32_t lfb = vbe_lfb();
+    uint32_t span = (uint32_t)w * (uint32_t)h * (uint32_t)(bpp / 8);
+    if (!span) return 0;
+    span = (span + 4095u) & ~4095u;
+    if (paging_enabled() && paging_map_mmio(lfb, span) != 0) {
+        gfx_trace("vbe: cannot map the framebuffer");
+        return 0;
+    }
+
+    fb = (uint8_t *)lfb;
+    pitch = w * (bpp / 8);
+    svga_active = 1;                    /* we own a linear framebuffer */
+
+    return 1;
+}
+
 static int svga_probe(void) {
     if (svga_present >= 0) return svga_present;
     svga_present = 0;
@@ -638,20 +732,13 @@ int gfx_enter_mode13h(void) {
      *  3. VGA mode 13h     (plain VGA / QEMU)
      *  4. nothing          (restore the text console and report) */
     build_pal32();
-    /* 32bpp: the device accepts the mode and the pitch is right, but the
-     * picture never comes out (QEMU keeps scanning out text mode), so this
-     * stays behind a switch until the write path is verified -- a black
-     * desktop is worse than a 16-colour one. */
-#ifdef GFX_TRY_32BPP
-    if (svga_enter(GFX_W, GFX_H, 32)) {
-        screen_bpp = 32; gscale = 1; gmode = 2;
-        gfx_trace("mode=svga 320x200x32 linear");
-    } else if (svga_enter(GFX_W * 2, GFX_H * 2, 32)) {
-        screen_bpp = 32; gscale = 2; gmode = 2;
-        gfx_trace("mode=svga 640x400x32 linear (2x)");
-    } else
-#endif
-    if (svga_enter(GFX_W, GFX_H, 8)) {
+    if (vbe_enter(GFX_W, GFX_H, 32)) {
+        screen_bpp = 32; gscale = 1; gmode = 1;
+        gfx_trace("mode=vbe 32bpp linear");
+    } else if (vbe_enter(GFX_W, GFX_H, 8)) {
+        screen_bpp = 8; gscale = 1; gmode = 1;
+        gfx_trace("mode=vbe 8bpp linear");
+    } else if (svga_enter(GFX_W, GFX_H, 8)) {
         screen_bpp = 8; gscale = 1; gmode = 2;
         gfx_trace("mode=svga 320x200x8 linear");
     } else if (svga_enter(GFX_W * 2, GFX_H * 2, 8)) {
@@ -685,8 +772,15 @@ int gfx_enter_mode13h(void) {
     /* off-screen buffer for double buffering.  On a machine too small to
      * hold it the primitives transparently fall back to writing video RAM
      * directly (set_screen_target picks fb); gfx_flush() then does nothing. */
-    back_pitch = GFX_W * gscale * (fb_bpp / 8);
+    /* screen_bpp, not fb_bpp: fb_bpp still holds the *previous* target's
+     * format here, so a 32bpp mode would get an 8bpp-sized buffer and every
+     * row would overrun into the next one. */
+    back_pitch = GFX_W * gscale * (screen_bpp / 8);
     back = (uint8_t *)kmalloc((uint32_t)back_pitch * (GFX_H * gscale));
+    if (back) {
+        uint32_t n = (uint32_t)back_pitch * (uint32_t)(GFX_H * gscale);
+        for (uint32_t i = 0; i < n; i++) back[i] = 0;
+    }
     base_tgt = 0;                 /* a new mode invalidates any base target */
     set_screen_target();
 
@@ -798,6 +892,9 @@ void gfx_restore_text(void) {
      * the screen and the VGA register replay below has no visible
      * effect.  The VGA state itself is untouched in that path. */
     svga_disable();
+    /* The VBE device keeps scanning out its framebuffer too; leaving it
+     * enabled means the text-mode replay below is never visible. */
+    if (vbe_present()) vbe_write(VBE_ENABLE, 0);
     /* replay the BIOS text-mode snapshot captured at enter time */
     if (snap_done) {
         /* 1. stop video output while the controller is reprogrammed */
@@ -1171,7 +1268,10 @@ void gfx_blit(const uint8_t *src, int src_pitch, int dx, int dy, int w, int h) {
     int sx = dx * gscale, sw = w * gscale, sh = h * gscale;
     int sox = sxoff * gscale, soy = syoff * gscale;
     for (int j = 0; j < sh; j++) {
-        uint8_t *d = draw + (dy * gscale + j) * draw_pitch + sx;
+        /* destination offset is in BYTES: a 32bpp pixel is four of them.
+         * Using the logical x directly here squeezed every row by 4x, which
+         * looked like four copies of the desktop side by side. */
+        uint8_t *d = draw + (dy * gscale + j) * draw_pitch + sx * (fb_bpp / 8);
         const uint8_t *s = src + (soy + j) * src_pitch + sox;
         if (fb_bpp == 32) {
             uint32_t *d32 = (uint32_t *)d;
