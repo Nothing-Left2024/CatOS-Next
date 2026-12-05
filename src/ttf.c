@@ -217,41 +217,113 @@ static void add_edge(int x0, int y0, int x1, int y1) {
     nedges++;
 }
 
-static void flatten(ttf_point a, ttf_point c, int scale, int xoff, int rows) {
-    /* Both endpoints off-curve: insert the implied midpoint first. */
-    if (!a.on && !c.on) {
-        ttf_point mid;
-        mid.x = (int16_t)((a.x + c.x) / 2);
-        mid.y = (int16_t)((a.y + c.y) / 2);
-        mid.on = 1;
-        a = mid;
-    }
-    int ax = xoff + ((a.x * scale) >> 6);
-    int ay = rows - 1 - ((a.y * scale) >> 6);
-    int cx = xoff + ((c.x * scale) >> 6);
-    int cy = rows - 1 - ((c.y * scale) >> 6);
+/* ---- contour flattening (16.16 fixed point) --------------------------
+ * The previous version walked point pairs and mishandled runs of
+ * off-curve points plus the closing segment, which collapsed glyphs such
+ * as 'g' and '?'.  This is the standard TrueType decomposition:
+ *   1. rotate the contour so it starts on an on-curve point, or use the
+ *      implied midpoint when every point is off-curve
+ *   2. insert the implied midpoint between consecutive off-curve points
+ *   3. close the loop on the starting anchor
+ * The result is an alternating on/off list that maps directly onto line
+ * and quadratic segments. */
 
-    if (a.on && c.on) { add_edge(ax, ay, cx, cy); return; }
+static int g_scale;          /* 16.16: font units -> pixels */
+static int g_asc;            /* ascender, for the baseline mapping */
 
-    /* one control point between two on-curve points, or a final off-curve
-     * point whose control is the first point of the contour */
-    ttf_point b = c.on ? a : c;
-    if (!c.on) { b = c; }
-    ttf_point start = a.on ? a : c;
-    ttf_point end   = c.on ? c : a;
-    if (!a.on) { start = a; end = c; b = a; }
+static void dev_pt(int16_t x, int16_t y, int *ox, int *oy) {
+    /* x grows right, y grows up in font space and down on screen; row 0
+     * is the ascender line so capitals sit at the top of the cell */
+    *ox = (int)((((int)x) * g_scale) >> 16);
+    *oy = (int)((((int)g_asc - (int)y) * g_scale) >> 16);
+}
 
-    int bx = xoff + ((b.x * scale) >> 6);
-    int by = rows - 1 - ((b.y * scale) >> 6);
-    (void)start; (void)end;
+static void add_edge_d(int x0, int y0, int x1, int y1) {
+    if (nedges >= TTF_MAX_EDGES) return;
+    if (y0 == y1) return;
+    edges[nedges].x0 = x0; edges[nedges].y0 = y0;
+    edges[nedges].x1 = x1; edges[nedges].y1 = y1;
+    nedges++;
+}
 
-    int px = ax, py = ay;
-    for (int t = 1; t <= 6; t++) {
-        int inv = 6 - t;
-        int qx = (inv * inv * ax + 2 * inv * t * bx + t * t * cx) / 36;
-        int qy = (inv * inv * ay + 2 * inv * t * by + t * t * cy) / 36;
-        add_edge(px, py, qx, qy);
+static void quad_to(int x0, int y0, int x1, int y1, int x2, int y2) {
+    int px = x0, py = y0;
+    for (int t = 1; t <= 8; t++) {
+        int iv = 8 - t;
+        int qx = (iv * iv * x0 + 2 * iv * t * x1 + t * t * x2) / 64;
+        int qy = (iv * iv * y0 + 2 * iv * t * y1 + t * t * y2) / 64;
+        add_edge_d(px, py, qx, qy);
         px = qx; py = qy;
+    }
+}
+
+static void contour_edges(int first, int last) {
+    int n = last - first + 1;
+    static ttf_point q[TTF_MAX_POINTS + TTF_MAX_POINTS / 2 + 4];
+    int nq = 0;
+
+    int fo = -1;
+    for (int i = 0; i < n; i++)
+        if (pts[first + i].on) { fo = i; break; }
+
+    if (fo < 0) {
+        /* every point is off-curve: the implied midpoint of the last and
+         * first points becomes the anchor */
+        ttf_point m;
+        m.x = (int16_t)((pts[last].x + pts[first].x) / 2);
+        m.y = (int16_t)((pts[last].y + pts[first].y) / 2);
+        m.on = 1;
+        q[nq++] = m;
+        for (int k = 0; k < n; k++) {
+            if (k > 0 && !pts[first + k].on && !pts[first + k - 1].on) {
+                ttf_point mm;
+                mm.x = (int16_t)((pts[first + k - 1].x + pts[first + k].x) / 2);
+                mm.y = (int16_t)((pts[first + k - 1].y + pts[first + k].y) / 2);
+                mm.on = 1;
+                q[nq++] = mm;
+            }
+            q[nq++] = pts[first + k];
+        }
+    } else {
+        q[nq++] = pts[first + fo];
+        for (int k = 1; k < n; k++) {
+            int i  = (fo + k) % n;
+            int ip = (fo + k - 1) % n;
+            if (!pts[first + i].on && !pts[first + ip].on) {
+                ttf_point mm;
+                mm.x = (int16_t)((pts[first + ip].x + pts[first + i].x) / 2);
+                mm.y = (int16_t)((pts[first + ip].y + pts[first + i].y) / 2);
+                mm.on = 1;
+                q[nq++] = mm;
+            }
+            q[nq++] = pts[first + i];
+        }
+    }
+    /* close: an off-curve tail curves back to the first anchor, and the
+     * walk always needs an anchor at the end */
+    if (nq > 0 && !q[nq - 1].on) q[nq++] = q[0];
+    if (nq < (int)(sizeof(q) / sizeof(q[0]))) q[nq++] = q[0];
+
+    int cx, cy;
+    dev_pt(q[0].x, q[0].y, &cx, &cy);
+    int i = 0;
+    while (i + 1 < nq) {
+        if (q[i].on && q[i + 1].on) {
+            int nx, ny;
+            dev_pt(q[i + 1].x, q[i + 1].y, &nx, &ny);
+            add_edge_d(cx, cy, nx, ny);
+            cx = nx; cy = ny;
+            i++;
+        } else if (q[i].on && !q[i + 1].on && i + 2 < nq) {
+            int mx, my, ex, ey;
+            dev_pt(q[i + 1].x, q[i + 1].y, &mx, &my);
+            dev_pt(q[i + 2].x, q[i + 2].y, &ex, &ey);
+            quad_to(cx, cy, mx, my, ex, ey);
+            cx = ex; cy = ey;
+            i += 2;
+        } else {
+            i++;
+        }
     }
 }
 
@@ -290,30 +362,12 @@ static int render_glyph(const uint8_t *loca, int locfmt, uint16_t gid,
     const uint8_t *g = glyph_ptr(loca, locfmt, gid, &gsize);
     if (!g || !parse_glyph(g, gsize)) return 0;
 
+    g_scale = scale;
     nedges = 0;
-    int start = 0;
+    int first = 0;
     for (int c = 0; c < ncontours; c++) {
-        int end = ends[c];
-        int first = -1, prev = -1;
-        for (int i = start; i <= end; i++) {
-            if (pts[i].on) {
-                if (prev >= 0) flatten(pts[prev], pts[i], scale, 0, rows);
-                prev = i;
-                if (first < 0) first = i;
-            } else if (prev >= 0) {
-                flatten(pts[prev], pts[i], scale, 0, rows);
-                prev = i;                 /* becomes the control point */
-                pts[i].on = 1;            /* treat it as an anchor for next */
-            } else {
-                /* leading off-curve point: control is the last point */
-                flatten(pts[end], pts[i], scale, 0, rows);
-                prev = i;
-                pts[i].on = 1;
-            }
-        }
-        if (prev >= 0 && first >= 0 && prev != first)
-            flatten(pts[prev], pts[first], scale, 0, rows);
-        start = end + 1;
+        contour_edges(first, ends[c]);
+        first = ends[c] + 1;
     }
     raster_into(bmp, glyph_w, rows);
     return 1;
@@ -419,9 +473,13 @@ int ttf_apply(uint8_t out[][10], int rows, int glyph_w) {
     if (locfmt < 0 || locfmt > 1) { say("bad loca format"); ttf_close(); return 0; }
     int ng = be16(maxp + 4);
 
-    /* 16.6 fixed scale: ascender maps to row 0, descender below the cell */
-    int scale = ((rows - 1) << 6) / (asc - desc);
-    if (scale < 1) { say("scale too small"); ttf_close(); return 0; }
+    /* 16.16 fixed scale: the ascender..descender span maps onto `rows`
+     * pixels.  The old 16.6 formula truncated to 0 for every realistic
+     * font (576/2288), so ttf_apply always bailed out and the desktop
+     * silently kept the fallback face. */
+    int scale = (rows << 16) / (asc - desc);
+    if (scale < 1) { say("font metrics too large for this height"); ttf_close(); return 0; }
+    g_asc = asc;
 
     static char line2[48];
     int n = 0;
