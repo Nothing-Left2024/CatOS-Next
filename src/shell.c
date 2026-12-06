@@ -115,6 +115,7 @@ static const help_cmd_t help_cmds[] = {
     { "echo TEXT",       "print TEXT back",                             1 },
     { "about",           "system banner",                               1 },
     { "uname",           "OS name, version and build stamp",            1 },
+    { "clock",           "monotonic clock: source, rate, uptime",        1 },
     { "date",            "show the RTC date/time",                      1 },
     { "mem",             "RAM size, page frames, kernel heap",          1 },
     { "disk",            "block backend + MBR/GPT partition table",     1 },
@@ -511,6 +512,35 @@ static void cmd_cpu(void) {
      * locks around every global -- and this cannot be validated on the
      * single-CPU test machine, so it stays an explicitly documented gap. */
     vga_write("scheduler    : UP-only (APs idle; SMP scheduling not enabled)\n");
+}
+
+/* Plan N1.1 acceptance: two clock calls five seconds apart must agree with
+ * a wall clock to within 50 ms.  Printed as s.mmm so the millisecond field
+ * is directly comparable. */
+static void cmd_clock(void) {
+    extern uint64_t time_ms(void);
+    extern uint32_t hpet_hz(void);
+    extern int      hpet_active(void);
+
+    /* Stay inside 32 bits: the kernel has no libgcc, and a uint64_t divide
+     * here would pull in __udivdi3.  49 days of milliseconds fits in u32,
+     * which is plenty for an uptime readout. */
+    uint32_t ms = (uint32_t)time_ms();
+    vga_write("source : ");
+    vga_write(hpet_active() ? "HPET\n" : "PIT fallback (10 ms)\n");
+    vga_write("rate   : ");
+    print_int((int)hpet_hz());
+    vga_write(" Hz\n");
+    vga_write("uptime : ");
+    print_int((int)(ms / 1000u));
+    vga_write(".");
+    uint32_t frac = ms % 1000u;
+    if (frac < 100) vga_write("0");
+    if (frac < 10)  vga_write("0");
+    print_int((int)frac);
+    vga_write(" s  (");
+    print_int((int)ms);
+    vga_write(" ms)\n");
 }
 
 static void cmd_mem(void) {
@@ -3214,6 +3244,7 @@ int shell_exec_line(const char *line, int nested) {
         }
         else if (!strcmp_(cmd, "about"))      cmd_about();
         else if (!strcmp_(cmd, "uname"))      cmd_uname();
+        else if (!strcmp_(cmd, "clock"))      cmd_clock();
         else if (!strcmp_(cmd, "date"))       cmd_date();
         else if (!strcmp_(cmd, "mem"))        cmd_mem();
         else if (!strcmp_(cmd, "disk"))       cmd_disk(arg);
