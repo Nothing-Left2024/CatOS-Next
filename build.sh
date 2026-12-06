@@ -109,7 +109,7 @@ else
 fi
 if [ "$need_gen" = 1 ]; then
     if [ -n "$PY" ]; then
-        "$PY" build/gen_builtin.py && touch build/.appgen
+        "$PY" build/gen_builtin.py && touch -r src/builtin_apps.inc build/.appgen
     else
         echo "ERROR: no python found for gen_builtin.py" >&2
         exit 1
@@ -174,6 +174,12 @@ needs_build() {
     for h in include/*.h; do
         [ "$h" -nt "$obj" ] && return 0
     done
+    # generated data files only affect the one source that includes them;
+    # a blanket src/*.inc check rebuilt all 51 objects on every app change
+    case "$src" in
+        src/builtin_apps.c) [ src/builtin_apps.inc -nt "$obj" ] && return 0 ;;
+        src/ksym.c)         [ src/ksym_tab.inc   -nt "$obj" ] && return 0 ;;
+    esac
     return 1
 }
 

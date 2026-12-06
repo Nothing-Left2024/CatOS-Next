@@ -252,10 +252,14 @@ static void icons_load(catos_api_t *api) {
                         }
                     }
                     if (tag >= 0) {
-                        api->cde_desk_icon(6 + col * 92, y,
+                        /* 640x480: labels are wider than the old 92px
+                         * pitch allowed, so space the columns out and let a
+                         * column run almost to the taskbar instead of
+                         * breaking at row 4 like the 320x200 layout did. */
+                        api->cde_desk_icon(8 + col * 112, y,
                                            icon_kind_from(kind), label, tag);
-                        y += 42;
-                        if (y > 130) { y = 4; col++; }
+                        y += 52;
+                        if (y > 380) { y = 8; col++; }
                         any = 1;
                     }
                 }

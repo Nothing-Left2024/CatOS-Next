@@ -16,8 +16,13 @@
  * primitives bounds-check their coordinates.
  */
 
-#define GFX_W 320
-#define GFX_H 200
+/* Logical screen.  Raised from 320x200 to 640x480 once the Bochs VBE
+ * truecolour path worked: the old size left no room for a 16px font or
+ * any Aero-style translucency.  The guest surface inside CDE keeps its
+ * own 320x200 space and is scaled into a window, so CE programs drawn
+ * against the old size still render correctly. */
+#define GFX_W 640
+#define GFX_H 480
 
 enum gfx_color {
     GFX_BLACK = 0,   GFX_BLUE = 1,    GFX_GREEN = 2,    GFX_CYAN = 3,
