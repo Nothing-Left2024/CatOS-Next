@@ -70,9 +70,18 @@ fi
 mkdir -p build
 
 echo "== building CE apps (extapp) =="
+# Only rebuild an app when its source, ce_abi.h or cde.h changed.  Each
+# build_ce.sh run costs ~0.5s (gcc + ld + objcopy + the Python header
+# wrapper), so unconditionally rebuilding 27 apps dominated the whole build.
+apps_built=0
 for app in hello calc sysinfo demo curl netinfo add execdemo middle nestdemo bigwrite stacktest cde_demo gfxdemo snake crashtest spin exitcode win_demo iptest_ce stackguard forktest cdeclose cmosdrv threadtest sensordrv sh; do
-    sh extapp/build_ce.sh extapp/$app.c
+    src="extapp/$app.c"; ce="extapp/bin/$app.ce"
+    if [ -f "$ce" ] && [ ! "$src" -nt "$ce" ] &&        [ ! extapp/ce_abi.h -nt "$ce" ] && [ ! include/cde.h -nt "$ce" ]; then
+        continue
+    fi
+    sh extapp/build_ce.sh "$app.c" && apps_built=$((apps_built+1))
 done
+echo "   ($apps_built rebuilt, rest up to date)"
 # the desktop shell is six modules sharing desktop.h, not one file
 sh extapp/build_desktop.sh
 echo "== building in-guest toolchain (nasm/gcc/ld) =="
@@ -86,11 +95,27 @@ else
 fi
 
 echo "== generating built-in app blobs =="
-if [ -n "$PY" ]; then
-    "$PY" build/gen_builtin.py
+# Only regenerate when an app or a bundled doc is newer than the blob
+# source: regenerating rewrites a multi-megabyte C file, which forces a
+# full recompile of builtin_apps.c on every build (that alone cost ~10s).
+need_gen=0
+if [ ! -f src/builtin_apps.c ]; then
+    need_gen=1
 else
-    echo "ERROR: no python found for gen_builtin.py" >&2
-    exit 1
+    newest_app=$(ls -t extapp/bin/*.ce extapp/docs/* 2>/dev/null | head -1)
+    if [ -z "$newest_app" ] || [ ! -f build/.appgen ] || [ "$newest_app" -nt build/.appgen ]; then
+        need_gen=1
+    fi
+fi
+if [ "$need_gen" = 1 ]; then
+    if [ -n "$PY" ]; then
+        "$PY" build/gen_builtin.py && touch build/.appgen
+    else
+        echo "ERROR: no python found for gen_builtin.py" >&2
+        exit 1
+    fi
+else
+    echo "   (app blobs up to date)"
 fi
 
 # The fault-backtrace table is regenerated from the linked kernel; a stub
@@ -134,18 +159,63 @@ $LD -m i386pe -T boot/smp_tramp.ld -o build/smp_tramp.pe build/smp_tramp.o 2>/de
 $OBJCOPY -O binary build/smp_tramp.pe build/smp_tramp.bin
 $CC -m32 -c boot/smp_tramp_blob.s -o build/smp_tramp_blob.o
 
-if [ -z "$LINK_ONLY" ]; then
-for src in src/kernel.c src/vga.c src/keyboard.c src/rtc.c src/shell.c src/fs.c src/devfs.c src/ata.c src/atapi.c src/fat.c src/iso.c src/vfs.c src/ce.c src/net.c src/builtin_apps.c src/idt.c src/bsod.c src/gdt.c src/paging.c src/proc.c src/job.c src/sync.c src/ipc.c src/auth.c src/klog.c src/fsck.c src/recovery.c src/sysmode.c src/journal.c src/bootsplash.c src/bootselect.c src/bootmode.c src/ttf.c src/driver.c src/perm.c src/syscall.c src/gfx_font.c src/mouse.c src/cde.c src/mm.c src/ksym.c src/pci.c src/ahci.c src/block.c src/part.c src/hwinfo.c src/smp.c src/usb.c src/vol.c src/install.c; do
-    obj="build/$(basename $src .c).o"
-    echo "== compiling $src =="
-    $CC $CFLAGS -c $src -o $obj
-done
+# Incremental + parallel compile (plan step L1.3 / milestone A1).
+#   default : recompile only files whose .c or any include/*.h is newer
+#   FULL=1  : rebuild everything
+# Objects are independent, so they all compile at once; each writes its own
+# log and the first failing one is reported at the end.
+SRCS="src/kernel.c src/vga.c src/keyboard.c src/rtc.c src/shell.c src/fs.c src/devfs.c src/ata.c src/atapi.c src/fat.c src/iso.c src/vfs.c src/ce.c src/net.c src/builtin_apps.c src/idt.c src/bsod.c src/gdt.c src/paging.c src/proc.c src/job.c src/sync.c src/ipc.c src/auth.c src/klog.c src/fsck.c src/recovery.c src/sysmode.c src/journal.c src/bootsplash.c src/bootselect.c src/bootmode.c src/ttf.c src/driver.c src/perm.c src/syscall.c src/gfx_font.c src/mouse.c src/cde.c src/mm.c src/ksym.c src/pci.c src/ahci.c src/block.c src/part.c src/hwinfo.c src/smp.c src/usb.c src/vol.c src/install.c src/gfx.c"
 
-# gfx.c: tight per-pixel loops are compiled at -O0 so the optimizer cannot
-# inline/restructure/stride-pack the drawing primitives (the -O2 builds were
-# mis-generating the line/rectangle/circle loops).
-echo "== compiling src/gfx.c (O0) =="
-$CC ${CFLAGS/-O2/-O0} -c src/gfx.c -o build/gfx.o
+needs_build() {
+    src="$1"; obj="$2"
+    [ "$FULL" = "1" ] && return 0
+    [ ! -f "$obj" ] && return 0
+    [ "$src" -nt "$obj" ] && return 0
+    for h in include/*.h; do
+        [ "$h" -nt "$obj" ] && return 0
+    done
+    return 1
+}
+
+if [ -z "$LINK_ONLY" ]; then
+    FULL=${FULL:-0}
+    mkdir -p build/logs
+    todo=""
+    skipped=0
+    for src in $SRCS; do
+        obj="build/$(basename $src .c).o"
+        if needs_build "$src" "$obj"; then todo="$todo $src"; else skipped=$((skipped+1)); fi
+    done
+
+    if [ -n "$todo" ]; then
+        n=$(echo $todo | wc -w)
+        echo "== compiling $n file(s) in parallel ($skipped up to date) =="
+        pids=""
+        for src in $todo; do
+            obj="build/$(basename $src .c).o"
+            log="build/logs/$(basename $src .c).log"
+            # gfx.c keeps -O0: its per-pixel loops miscompile at -O2.
+            if [ "$src" = "src/gfx.c" ]; then
+                ( $CC ${CFLAGS/-O2/-O0} -c $src -o $obj > "$log" 2>&1 ) &
+            else
+                ( $CC $CFLAGS -c $src -o $obj > "$log" 2>&1 ) &
+            fi
+            pids="$pids $!"
+        done
+        fail=0
+        for pid in $pids; do wait $pid || fail=1; done
+        if [ $fail -ne 0 ]; then
+            echo "!! compile failed:"
+            for f in build/logs/*.log; do
+                if grep -q "error:" "$f" 2>/dev/null; then
+                    echo "--- $f"; grep "error:" "$f" | head -3
+                fi
+            done
+            exit 1
+        fi
+    else
+        echo "== all object files up to date =="
+    fi
 else
     echo "== LINK_ONLY=1: reusing existing object files =="
 fi
@@ -162,10 +232,15 @@ $LD -m i386pe -T pe.ld -o build/kernel.pe $LINK_OBJS
 # Regenerate the fault-backtrace symbol table from the linked image and
 # relink once so the table matches this exact kernel.
 if [ -n "$PY" ]; then
+    cp -f src/ksym_tab.inc build/ksym_prev.inc 2>/dev/null || true
     "$PY" build/gen_ksym.py build/kernel.pe src/ksym_tab.inc
-    echo "== recompiling ksym.c with the fresh table =="
-    $CC $CFLAGS -c src/ksym.c -o build/ksym.o
-    $LD -m i386pe -T pe.ld -o build/kernel.pe $LINK_OBJS
+    if ! cmp -s src/ksym_tab.inc build/ksym_prev.inc; then
+        echo "== recompiling ksym.c with the fresh table =="
+        $CC $CFLAGS -c src/ksym.c -o build/ksym.o
+        $LD -m i386pe -T pe.ld -o build/kernel.pe $LINK_OBJS
+    else
+        echo "   (symbol table unchanged, skipping relink)"
+    fi
 fi
 
 echo "== extracting flat binary =="
