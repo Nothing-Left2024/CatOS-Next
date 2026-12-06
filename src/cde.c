@@ -46,7 +46,7 @@
 #define TASKBAR_H    16
 
 #define CAP_BTN       9
-#define LIST_ROW     12
+#define LIST_ROW     16
 #define MENU_ITEM_H  13
 #define MENU_SEP_H    5
 #define WORK_H       (GFX_H - TASKBAR_H)
@@ -480,6 +480,30 @@ static void list_row_text(int x, int y, int maxw, int term, uint8_t fg,
     text_clip(x + pn * 8, y, maxw - pn * 8, fg, rest);
 }
 
+/* A 10x10 row icon for file lists.  Directories are marked by a trailing
+ * '/' in the item text, which keeps cde_list_items() unchanged for every
+ * existing caller. */
+static void paint_row_icon(int x, int y, int is_dir) {
+    if (is_dir) {
+        /* folder: tab plus body, with a darker seam under the tab */
+        gfx_fill_rect(x,     y + 3, 14, 10, GFX_YELLOW);
+        gfx_fill_rect(x + 1, y + 1,  6,  3, GFX_YELLOW);
+        gfx_rect(x,     y + 3, 14, 10, GFX_BLACK);
+        gfx_rect(x + 1, y + 1,  6,  3, GFX_BLACK);
+        gfx_fill_rect(x, y + 5, 14, 1, GFX_BROWN);
+    } else {
+        /* document: page with ruled lines and a folded top-right corner */
+        gfx_fill_rect(x + 1, y + 1, 11, 13, GFX_WHITE);
+        gfx_rect(x + 1, y + 1, 11, 13, GFX_BLACK);
+        gfx_pixel(x + 10, y + 1, GFX_BLACK);
+        gfx_pixel(x + 11, y + 1, GFX_WHITE);
+        gfx_pixel(x + 11, y + 2, GFX_BLACK);
+        gfx_pixel(x + 10, y + 2, GFX_BLACK);
+        for (int r = 5; r <= 12; r += 2)
+            gfx_fill_rect(x + 3, y + r, 7, 1, GFX_GREY);
+    }
+}
+
 static void paint_list(cde_widget_t *w) {
     int term = (w->style == CDE_STYLE_TERM);
     uint8_t paper = term ? GFX_BLACK : GFX_WHITE;
@@ -496,13 +520,18 @@ static void paint_list(cde_widget_t *w) {
         int idx = w->scroll_top + i;
         if (idx >= w->list_n) break;
         int ry = w->y + 1 + i * LIST_ROW;
+        const char *s = w->list_items[idx];
+        int n = 0;
+        while (s[n]) n++;
+        int is_dir = (n > 0 && s[n - 1] == '/');
+        if (!term) paint_row_icon(w->x + 2, ry + 1, is_dir);
+        int tx = term ? w->x + 3 : w->x + 19;
+        int tw = term ? inner_w - 4 : inner_w - 20;
         if (idx == w->list_sel) {
             gfx_fill_rect(w->x + 1, ry, inner_w, LIST_ROW, GFX_BLUE);
-            text_clip(w->x + 3, ry + 1, inner_w - 4, GFX_WHITE,
-                      w->list_items[idx]);
+            text_clip(tx, ry + 1, tw, GFX_WHITE, s);
         } else {
-            list_row_text(w->x + 3, ry + 1, inner_w - 4, term, ink,
-                          w->list_items[idx]);
+            list_row_text(tx, ry + 1, tw, term, ink, s);
         }
     }
     if (w->list_n == 0)
