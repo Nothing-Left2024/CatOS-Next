@@ -63,6 +63,7 @@ int      gfx_pitch(void);
 /* primitives */
 void gfx_clear(uint8_t color);
 void gfx_pixel(int x, int y, uint8_t color);
+void gfx_hline_rgb(int x, int y, int w, uint32_t rgb);
 void gfx_hline(int x, int y, int w, uint8_t color);
 void gfx_vline(int x, int y, int h, uint8_t color);
 void gfx_line(int x0, int y0, int x1, int y1, uint8_t color);

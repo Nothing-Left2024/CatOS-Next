@@ -1320,6 +1320,28 @@ static uint8_t snap_quantise(uint32_t v) {
     return (uint8_t)best;
 }
 
+
+/* Truecolour horizontal run.  The palette-driven primitives can only
+ * express 16 colours, which is why the desktop background could never
+ * look like a wallpaper.  This writes raw RGB on a 32bpp target and
+ * quantises back to the palette on an 8bpp one. */
+void gfx_hline_rgb(int x, int y, int w, uint32_t rgb) {
+    if (!gfx_on || w <= 0) return;
+    if (y < clip_y0 || y > clip_y1) return;
+    if (x < clip_x0) { w -= clip_x0 - x; x = clip_x0; }
+    if (x + w > clip_x1 + 1) w = clip_x1 + 1 - x;
+    if (w <= 0) return;
+    int bytes = fb_bpp / 8;
+    uint8_t *p = draw + (y * gscale) * draw_pitch + (x * gscale) * bytes;
+    if (fb_bpp == 32) {
+        uint32_t *q = (uint32_t *)p;
+        for (int i = 0; i < w * gscale; i++) q[i] = rgb;
+    } else {
+        uint8_t idx = snap_quantise(rgb);
+        for (int i = 0; i < w * gscale; i++) p[i] = idx;
+    }
+    if (draw == back) gfx_dirty(x, y, w, 1);
+}
 void gfx_snapshot(int x, int y, int w, int h, uint8_t *out) {
     if (!out || w <= 0 || h <= 0) return;
     int bytes = fb_bpp / 8;

@@ -40,10 +40,10 @@
 
 /* ---- layout metrics (all derived from the compact 8x12 UI font) ---- */
 #define UI_H         12
-#define TITLE_H      15
+#define TITLE_H      20
 #define MENU_H       13
 #define STATUS_H     13
-#define TASKBAR_H    16
+#define TASKBAR_H    24
 
 #define CAP_BTN       9
 #define LIST_ROW     16
@@ -504,6 +504,19 @@ static void paint_row_icon(int x, int y, int is_dir) {
     }
 }
 
+/* A real desktop background: dark blue gradient from the top down to
+ * the taskbar.  16 palette entries cannot express this, so it goes
+ * through gfx_hline_rgb (raw RGB on 32bpp, quantised on 8bpp). */
+static void paint_desktop_bg(void) {
+    for (int y = 0; y < WORK_H; y++) {
+        int t = (y * 255) / WORK_H;
+        int r = 32 - (t * 22) / 255;
+        int g = 62 - (t * 46) / 255;
+        int b = 104 - (t * 62) / 255;
+        gfx_hline_rgb(0, y, GFX_W,
+                      ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b);
+    }
+}
 static void paint_list(cde_widget_t *w) {
     int term = (w->style == CDE_STYLE_TERM);
     uint8_t paper = term ? GFX_BLACK : GFX_WHITE;
@@ -1557,7 +1570,7 @@ static void compose(void) {
         guest_paint();            /* scale the surface into the host buffer */
     }
 
-    gfx_clear(desk_bg);
+    paint_desktop_bg();
     paint_icons();
     for (int i = 0; i < widget_n; i++)
         if (!widgets[i].guest && widgets[i].win < 0) paint_widget(&widgets[i]);
