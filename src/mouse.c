@@ -27,6 +27,7 @@
 #include "mouse.h"
 #include "keyboard.h"
 #include "io.h"
+#include "gfx.h"
 
 #define MOUSE_PORT_DATA  0x60
 #define MOUSE_PORT_STAT  0x64
@@ -241,10 +242,12 @@ void mouse_irq(void) {
 }
 
 static void clamp_pos(void) {
+    /* The screen grew to 640x480 (see gfx.h); clamping to the old 320x200
+     * box confined the pointer to the top-left quarter. */
     if (m_x < 0) m_x = 0;
-    if (m_x >= 320) m_x = 319;
+    if (m_x >= GFX_W) m_x = GFX_W - 1;
     if (m_y < 0) m_y = 0;
-    if (m_y >= 200) m_y = 199;
+    if (m_y >= GFX_H) m_y = GFX_H - 1;
 }
 
 /* Apply one PS/2 movement count pair with the configured scaling. */

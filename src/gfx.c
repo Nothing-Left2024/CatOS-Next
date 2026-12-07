@@ -1303,8 +1303,26 @@ void gfx_bitmap_masked(int x, int y, int w, int h, const uint8_t *pix) {
 
 /* read a logical rectangle of the CURRENT target back into `out`
  * (row-major, w*h bytes).  Useful for save-under effects and tests. */
+/* Nearest palette entry for a 32bpp pixel.  The snapshot buffer is one
+ * byte per pixel (it feeds gfx_bitmap on restore), so a truecolour target
+ * has to be quantised back to the 16-colour palette here. */
+static uint8_t snap_quantise(uint32_t v) {
+    int best = 0, bd = 1 << 30;
+    for (int i = 0; i < 16; i++) {
+        uint32_t c = pal32[i];
+        int dr = (int)((v >> 16) & 0xFF) - (int)((c >> 16) & 0xFF);
+        int dg = (int)((v >>  8) & 0xFF) - (int)((c >>  8) & 0xFF);
+        int db = (int)( v        & 0xFF) - (int)( c        & 0xFF);
+        int d = dr * dr + dg * dg + db * db;
+        if (d < bd) { bd = d; best = i; }
+        if (!d) break;
+    }
+    return (uint8_t)best;
+}
+
 void gfx_snapshot(int x, int y, int w, int h, uint8_t *out) {
     if (!out || w <= 0 || h <= 0) return;
+    int bytes = fb_bpp / 8;
     for (int j = 0; j < h; j++) {
         int yy = y + j;
         if (yy < clip_y0 || yy > clip_y1) {
@@ -1314,7 +1332,12 @@ void gfx_snapshot(int x, int y, int w, int h, uint8_t *out) {
         for (int i = 0; i < w; i++) {
             int xx = x + i;
             if (xx < clip_x0 || xx > clip_x1) { out[j * w + i] = 0; continue; }
-            out[j * w + i] = draw[(yy * gscale) * draw_pitch + xx * gscale];
+            /* One pixel is `bytes` bytes wide, not one.  Indexing by the
+             * pixel count read the blue channel of a neighbour and the
+             * restore painted solid blocks. */
+            uint8_t *p = draw + (yy * gscale) * draw_pitch + (xx * gscale) * bytes;
+            if (fb_bpp == 32) out[j * w + i] = snap_quantise(*(uint32_t *)p);
+            else              out[j * w + i] = *p;
         }
     }
 }
