@@ -1465,6 +1465,20 @@ static void cmd_drvunload(const char *arg) {
 
 /* Phase 8: kernel + volume version. */
 static void cmd_version(void) {
+    /* Fingerprint of the ISO this volume was installed from (commit + time),
+     * so a running system can always be traced back to a build. */
+    if (fs_fs_ready()) {
+        char bid[64];
+        int bn = fs_read_text("/etc/buildid", bid, (int)sizeof(bid) - 1);
+        if (bn > 0) {
+            int i = 0;
+            while (i < bn && bid[i] != 13 && bid[i] != 10) i++;
+            bid[i] = 0;
+            vga_write("image: ");
+            vga_write(bid);
+            vga_write("\n");
+        }
+    }
     vga_write("CatOS ");
     vga_write(CATOS_VERSION);
     vga_write(" (build ");

@@ -586,6 +586,15 @@ static void do_install(void) {
         static const char vnum[] = BS_STR(CATOS_VERSION_NUM);
         fs_write_raw("/etc/version", vnum, sizeof(vnum) - 1);
 
+        /* Build fingerprint (commit + UTC time), so a running system can
+         * always be traced to the source it was built from. */
+        #include "buildid.inc"
+        {
+            int blen = 0;
+            while (catos_build_id[blen]) blen++;
+            fs_write_raw("/etc/buildid", catos_build_id, (uint32_t)blen);
+        }
+
         /* Shell profile: this is what makes PATH survive a reboot.  The
          * shell also has built-in defaults, so a hand-deleted profile just
          * falls back to /bin instead of leaving the system unusable. */
