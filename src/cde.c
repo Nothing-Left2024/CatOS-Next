@@ -510,9 +510,9 @@ static void paint_row_icon(int x, int y, int is_dir) {
 static void paint_desktop_bg(void) {
     for (int y = 0; y < WORK_H; y++) {
         int t = (y * 255) / WORK_H;
-        int r = 32 - (t * 22) / 255;
-        int g = 62 - (t * 46) / 255;
-        int b = 104 - (t * 62) / 255;
+        int r = 20 - (t * 14) / 255;
+        int g = 49 - (t * 33) / 255;
+        int b = 140 - (t * 110) / 255;
         gfx_hline_rgb(0, y, GFX_W,
                       ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b);
     }
