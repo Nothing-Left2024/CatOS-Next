@@ -738,6 +738,13 @@ int gfx_enter_mode13h(void) {
     } else if (vbe_enter(GFX_W, GFX_H, 8)) {
         screen_bpp = 8; gscale = 1; gmode = 1;
         gfx_trace("mode=vbe 8bpp linear");
+    } else if (svga_enter(GFX_W, GFX_H, 32)) {
+        /* Real VMware SVGA II scans out 32bpp; QEMU has a VBE compatibility layer
+         * so it never reaches this branch.  svga_enter verifies
+         * BITS_PER_PIXEL, geometry, FB_OFFSET and that the LFB is
+         * writable, and bails to the 8bpp branch below on refusal. */
+        screen_bpp = 32; gscale = 1; gmode = 2;
+        gfx_trace("mode=svga 32bpp linear");
     } else if (svga_enter(GFX_W, GFX_H, 8)) {
         screen_bpp = 8; gscale = 1; gmode = 2;
         gfx_trace("mode=svga 320x200x8 linear");
