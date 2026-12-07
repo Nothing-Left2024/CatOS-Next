@@ -59,6 +59,7 @@ uint8_t *gfx_fb(void);
  * SVGA device reports otherwise) -- needed by code that saves/restores
  * pixels directly instead of through the primitives */
 int      gfx_pitch(void);
+int      gfx_bpp(void);
 
 /* primitives */
 void gfx_clear(uint8_t color);

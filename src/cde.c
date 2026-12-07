@@ -508,6 +508,17 @@ static void paint_row_icon(int x, int y, int is_dir) {
  * the taskbar.  16 palette entries cannot express this, so it goes
  * through gfx_hline_rgb (raw RGB on 32bpp, quantised on 8bpp). */
 static void paint_desktop_bg(void) {
+    /* 32bpp gets a real gradient.  8bpp has no intermediate blues in
+     * the 16-colour palette, so a gradient quantises into BLUE /
+     * DARKGREY / BLACK bands -- plainly ugly on screen.  Use the
+     * palette blue steps instead: LBLUE -> BLUE -> BLACK. */
+    if (gfx_bpp() == 8) {
+        int h3 = WORK_H / 3;
+        gfx_fill_rect(0, 0, GFX_W, h3, GFX_LBLUE);
+        gfx_fill_rect(0, h3, GFX_W, h3, GFX_BLUE);
+        gfx_fill_rect(0, h3 * 2, GFX_W, WORK_H - h3 * 2, GFX_BLACK);
+        return;
+    }
     for (int y = 0; y < WORK_H; y++) {
         int t = (y * 255) / WORK_H;
         int r = 20 - (t * 14) / 255;

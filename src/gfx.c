@@ -793,6 +793,7 @@ int gfx_enter_mode13h(void) {
 
 int gfx_mode(void)      { return gmode; }
 int gfx_scale(void)     { return gscale; }
+int gfx_bpp(void)       { return screen_bpp; }
 int gfx_width(void)     { return GFX_W * gscale; }
 int gfx_height(void)    { return GFX_H * gscale; }
 const char *gfx_mode_name(void) {
