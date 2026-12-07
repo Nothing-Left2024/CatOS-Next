@@ -3438,6 +3438,14 @@ int cde_get_taskbar_fold(void) { return pref_taskbar_fold; }
 
 int cde_set_resolution(int scale) {
     if (!cde_active) return -1;
+    /* The logical desktop is already GFX_W x GFX_H (640x480) and the
+     * display mode matches it.  Asking for scale 2 would need a
+     * 1280x960x32 back buffer and a VBE mode most cards do not expose;
+     * when the driver accepted the mode but could not scan it out, the
+     * desktop stayed at the old coordinates and every window painted
+     * outside its frame.  Reject anything but the native scale so the
+     * Settings radio cannot put the shell into that state. */
+    if (scale != 1) return -1;
     if (gfx_set_scale(scale) != 0) return -1;
     /* Window client buffers are gscale-sized; rebuild each at the new
      * scale so blitting and hit-testing stay in sync. */
