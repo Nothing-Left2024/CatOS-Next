@@ -738,6 +738,9 @@ int gfx_enter_mode13h(void) {
     } else if (vbe_enter(GFX_W, GFX_H, 8)) {
         screen_bpp = 8; gscale = 1; gmode = 1;
         gfx_trace("mode=vbe 8bpp linear");
+    } else if (svga_enter(GFX_W, GFX_H, 32)) {
+        screen_bpp = 32; gscale = 1; gmode = 2;
+        gfx_trace("mode=svga 32bpp linear");
     } else if (svga_enter(GFX_W, GFX_H, 8)) {
         screen_bpp = 8; gscale = 1; gmode = 2;
         gfx_trace("mode=svga 320x200x8 linear");
