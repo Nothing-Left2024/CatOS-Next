@@ -31,6 +31,7 @@ static inline px_t blend(px_t src, px_t dst) {
 void px_fill(int x, int y, int w, int h, px_t c);
 void px_blit(int dx, int dy, int w, int h, const px_t *src, int src_pitch);
 void px_get(int x, int y, px_t *out);
+void px_round_rect(int x, int y, int w, int h, int r, px_t c);
 
 
 /*
