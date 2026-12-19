@@ -289,7 +289,11 @@ static void load_dac_palette(void) {
 #define SVGA_REG_DEPTH           6
 #define SVGA_REG_BITS_PER_PIXEL  7
 #define SVGA_REG_PSEUDOCOLOR     8
+#define SVGA_REG_RED_MASK        9
+#define SVGA_REG_GREEN_MASK      10
+#define SVGA_REG_BLUE_MASK       11
 #define SVGA_REG_BYTES_PER_LINE  12
+#define SVGA_ID_2                0x90000002u
 #define SVGA_REG_FB_START        13
 #define SVGA_REG_FB_OFFSET       14
 #define SVGA_REG_VRAM_SIZE       15
@@ -450,8 +454,13 @@ static int svga_probe(void) {
 
             svga_io = base;
             svga_fb_bar = bar1 & 0xFFFFFFF0u;
+            /* Negotiate the SVGA-II register set.  Without writing ID_2 the
+             * device stays in the legacy register set where BITS_PER_PIXEL,
+             * DEPTH and the RGB masks are not defined -- on real VMware that
+             * made 640x480x32 programming read back as 8bpp/refused. */
+            svga_wr(SVGA_REG_ID, SVGA_ID_2);
             svga_present = 1;
-            gfx_trace("svga found");
+            gfx_trace("svga found id2");
         }
     }
     if (!svga_present) gfx_trace("no svga");
@@ -467,27 +476,42 @@ static int svga_enter(int w, int h, int bpp) {
      * identity-maps at boot.  Without an explicit mapping every write to
      * the framebuffer raises #PF, which looks exactly like a black screen
      * (the mode switch succeeded, so the text console is gone as well). */
-    uint32_t vram = svga_rd(SVGA_REG_VRAM_SIZE);
-    if (vram < (4u << 20))  vram = 4u << 20;
-    if (vram > (64u << 20)) vram = 64u << 20;
-    if (paging_enabled() && paging_map_mmio(svga_fb_bar, vram) != 0) {
-        gfx_trace("svga: cannot map the framebuffer BAR");
-        return 0;
-    }
-
     svga_wr(SVGA_REG_ENABLE, 0);                 /* reprogram while idle */
+    /* In SVGA-II the memory pixel format is BITS_PER_PIXEL=32 while the
+     * colour depth is 24 (RGB888 in a 32-bit word).  Some VMware builds
+     * refuse DEPTH=32 while accepting 24. */
+    uint32_t depth = (bpp == 32) ? 24u : (uint32_t)bpp;
     svga_wr(SVGA_REG_WIDTH, (uint32_t)w);
     svga_wr(SVGA_REG_HEIGHT, (uint32_t)h);
-    svga_wr(SVGA_REG_DEPTH, (uint32_t)bpp);
+    svga_wr(SVGA_REG_DEPTH, depth);
     svga_wr(SVGA_REG_BITS_PER_PIXEL, (uint32_t)bpp);
+    if (bpp == 32) {
+        svga_wr(SVGA_REG_PSEUDOCOLOR, 0);
+        svga_wr(SVGA_REG_RED_MASK,   0x00FF0000u);
+        svga_wr(SVGA_REG_GREEN_MASK, 0x0000FF00u);
+        svga_wr(SVGA_REG_BLUE_MASK,  0x000000FFu);
+    }
 
     if (svga_rd(SVGA_REG_BITS_PER_PIXEL) != (uint32_t)bpp) {
         gfx_trace(bpp == 32 ? "svga: 32bpp refused" : "svga: 8bpp refused");
         return 0;
     }
     uint32_t bpl = svga_rd(SVGA_REG_BYTES_PER_LINE);
-    if (!bpl || bpl > 4096u) {
+    if (!bpl || bpl > 8192u) {
         gfx_trace("svga: bad pitch");
+        return 0;
+    }
+
+    /* Map only the framebuffer range this mode actually uses: the VMware
+     * VRAM BAR can be 256 MiB and mapping all of it is wasteful (and some
+     * firmware leaves VRAM_SIZE larger than the PTE range available). */
+    uint32_t off = svga_rd(SVGA_REG_FB_OFFSET);
+    uint32_t need = off + bpl * (uint32_t)h;
+    if (need < off) need = 4096u;
+    need = (need + 4095u) & ~4095u;
+    if (need < 4096u) need = 4096u;
+    if (paging_enabled() && paging_map_mmio(svga_fb_bar, need) != 0) {
+        gfx_trace("svga: cannot map the framebuffer BAR");
         return 0;
     }
 
@@ -504,7 +528,6 @@ static int svga_enter(int w, int h, int bpp) {
         return 0;
     }
 
-    uint32_t off = svga_rd(SVGA_REG_FB_OFFSET);
     uint8_t *linear = (uint8_t *)(svga_fb_bar + off);
 
     /* the mapping must really be there before we hand it to the UI */
@@ -812,8 +835,14 @@ int gfx_bpp(void)       { return screen_bpp; }
 int gfx_width(void)     { return GFX_W * gscale; }
 int gfx_height(void)    { return GFX_H * gscale; }
 const char *gfx_mode_name(void) {
-    if (gmode == 2) return gscale == 2 ? "svga 640x400x8 (2x)" : "svga 320x200x8";
-    if (gmode == 1) return "vga mode13h 320x200x8";
+    if (gmode == 2)
+        return gscale == 2 ? (screen_bpp == 32 ? "svga 640x480x32 (2x)"
+                                               : "svga 640x480x8 (2x)")
+                           : (screen_bpp == 32 ? "svga 320x240x32" : "svga 320x240x8");
+    if (gmode == 1)
+        return gscale == 2 ? (screen_bpp == 32 ? "vbe 640x480x32 (2x)"
+                                               : "vbe 640x480x8 (2x)")
+                           : "vbe 320x240";
     return "text";
 }
 
@@ -967,10 +996,25 @@ void gfx_restore_text(void) {
 
 void gfx_clear(uint8_t color) {
     int w = draw_w * gscale;
-    if (w > draw_pitch) w = draw_pitch;
-    for (int y = 0; y < draw_h * gscale; y++) {
-        uint8_t *row = draw + (uint32_t)(y * draw_pitch);
-        for (int x = 0; x < w; x++) row[x] = color;
+    int h = draw_h * gscale;
+    if (fb_bpp == 32) {
+        /* Truecolour target: every pixel is 4 bytes.  The old loop wrote
+         * w single bytes per row, i.e. cleared only the first quarter of
+         * each line and left the previous frame's glyphs behind on the
+         * right three quarters -- which is what garbled the setup pages. */
+        int wp = w;
+        if (wp > draw_pitch / 4) wp = draw_pitch / 4;
+        uint32_t c = pal32[color & 15];
+        for (int y = 0; y < h; y++) {
+            uint32_t *row = (uint32_t *)(draw + (uint32_t)y * (uint32_t)draw_pitch);
+            for (int x = 0; x < wp; x++) row[x] = c;
+        }
+    } else {
+        if (w > draw_pitch) w = draw_pitch;
+        for (int y = 0; y < h; y++) {
+            uint8_t *row = draw + (uint32_t)(y * draw_pitch);
+            for (int x = 0; x < w; x++) row[x] = color;
+        }
     }
     if (draw == back) gfx_dirty(0, 0, GFX_W, GFX_H);
 }
