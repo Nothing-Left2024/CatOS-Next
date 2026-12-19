@@ -18,7 +18,7 @@
  * a VMware SVGA device, its linear framebuffer.  `pitch` is the bytes per
  * scanline of the active target; both are set up by gfx_enter_mode13h(). */
 static uint8_t *fb = (uint8_t *)0xA0000;
-static int      pitch = GFX_W;
+static int      pitch = 320;
 /* where gfx_end_target() returns to; 0 = the screen */
 static uint8_t *base_tgt;
 static int      base_w, base_h;
@@ -302,16 +302,20 @@ static uint16_t svga_io = 0;             /* index port of the I/O BAR */
  * palette entries a translucent surface would have to share one of 16
  * colours with whatever is behind it, which is exactly the effect the
  * glass look needs to avoid. */
+int gfx_w = 320, gfx_h = 240;
 static uint32_t pal32[16];
 
 static void build_pal32(void) {
-    static const uint32_t ega[16] = {
-        0x000000, 0x0000AA, 0x00AA00, 0x00AAAA,
-        0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,
-        0x555555, 0x5555FF, 0x55FF55, 0x55FFFF,
-        0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF,
+    /* Aero-ish 16-colour table (A5).  The old EGA palette was what made
+     * every UI element look Win95; the indices stay the same so all the
+     * uint8_t APIs keep working. */
+    static const uint32_t pal_rgb[16] = {
+        0x000000, 0x1E3A8A, 0x0B6E4F, 0x0E7490,
+        0xB91C1C, 0x7E22CE, 0x92400E, 0x9CA3AF,
+        0x4B5563, 0x60A5FA, 0x34D399, 0x67E8F9,
+        0xF87171, 0xD8B4FE, 0xFDE68A, 0xFFFFFF,
     };
-    for (int i = 0; i < 16; i++) pal32[i] = ega[i];
+    for (int i = 0; i < 16; i++) pal32[i] = pal_rgb[i];
 }
 static uint32_t svga_fb_bar = 0;         /* framebuffer BAR (physical) */
 static int      svga_present = -1;       /* -1 unknown, 0 no, 1 yes */
@@ -1299,6 +1303,85 @@ void gfx_blit(const uint8_t *src, int src_pitch, int dx, int dy, int w, int h) {
 /* Raw (32-bit) save-under: unlike gfx_snapshot() this keeps the exact
  * pixel value instead of quantising to the 16-colour palette, so a
  * restore over a gradient does not leave visible blocks. */
+
+/* ---- 32bpp truecolour primitives (A5) -----------------------------
+ * They write raw premultiplied ARGB straight into the draw target
+ * and honour gscale (each logical pixel becomes a gscale x gscale
+ * block on screen).
+ */
+static uint8_t snap_quantise(uint32_t v);
+
+static inline uint32_t *px_row(int ly) {
+    return (uint32_t *)(draw + (uint32_t)(ly * gscale) *
+                        (uint32_t)draw_pitch);
+}
+
+void px_fill(int x, int y, int w, int h, px_t c) {
+    if (!gfx_on || w <= 0 || h <= 0) return;
+    if (x < clip_x0) { w -= clip_x0 - x; x = clip_x0; }
+    if (y < clip_y0) { h -= clip_y0 - y; y = clip_y0; }
+    if (x + w > clip_x1 + 1) w = clip_x1 + 1 - x;
+    if (y + h > clip_y1 + 1) h = clip_y1 + 1 - y;
+    if (w <= 0 || h <= 0) return;
+    dirty_touch(x, y, w, h);
+    if (fb_bpp != 32) {
+        /* palette target: map to the nearest index */
+        uint8_t idx = snap_quantise(c);
+        for (int r = 0; r < h * gscale; r++) {
+            uint8_t *p = draw + (uint32_t)((y * gscale) + r) * (uint32_t)draw_pitch +
+                          (uint32_t)((x) * gscale);
+            for (int i = 0; i < w * gscale; i++) p[i] = idx;
+        }
+        return;
+    }
+    for (int r = 0; r < h; r++) {
+        for (int rr = 0; rr < gscale; rr++) {
+            uint32_t *p = (uint32_t *)(draw + (uint32_t)((y + r) * gscale + rr) * (uint32_t)draw_pitch) + (x * gscale);
+            for (int i = 0; i < w * gscale; i++) p[i] = c;
+        }
+    }
+}
+
+void px_blit(int dx, int dy, int w, int h, const px_t *src, int src_pitch) {
+    if (!gfx_on || !src || w <= 0 || h <= 0) return;
+    dirty_touch(dx, dy, w, h);
+    for (int j = 0; j < h; j++) {
+        int ly = dy + j;
+        if (ly < clip_y0 || ly > clip_y1) continue;
+        for (int i = 0; i < w; i++) {
+            int lx = dx + i;
+            if (lx < clip_x0 || lx > clip_x1) continue;
+            px_t c = src[j * src_pitch + i];
+            if (fb_bpp == 32) {
+                for (int rr = 0; rr < gscale; rr++) {
+                    uint32_t *p = px_row(ly * gscale + rr) + lx * gscale;
+                    for (int cc = 0; cc < gscale; cc++) p[cc] = c;
+                }
+            } else {
+                uint8_t idx = snap_quantise(c);
+                for (int rr = 0; rr < gscale; rr++) {
+                    uint8_t *p = draw + (uint32_t)(ly * gscale + rr) * (uint32_t)draw_pitch +
+                                  (uint32_t)(lx * gscale);
+                    for (int cc = 0; cc < gscale; cc++) p[cc] = idx;
+                }
+            }
+        }
+    }
+}
+
+void px_get(int x, int y, px_t *out) {
+    if (!out) return;
+    *out = 0;
+    if (!gfx_on || x < clip_x0 || x > clip_x1 || y < clip_y0 || y > clip_y1) return;
+    if (fb_bpp == 32) {
+        uint32_t *p = px_row(y);
+        *out = p[x * gscale];
+    } else {
+        uint8_t *p = draw + (uint32_t)(y * gscale) * (uint32_t)draw_pitch +
+                      (uint32_t)(x * gscale);
+        *out = pal32[*p & 15];
+    }
+}
 void gfx_snapshot_rgb(int x, int y, int w, int h, uint32_t *out) {
     if (!out || w <= 0 || h <= 0) return;
     int bytes = fb_bpp / 8;

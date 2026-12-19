@@ -1,7 +1,27 @@
 #ifndef GFX_H_GUARD
 #define GFX_H_GUARD
-
 #include <stdint.h>
+
+/* ---- 32bpp truecolour (A5) ------------------------------------- */
+typedef uint32_t px_t;
+/* premultiplied ARGB */
+#define PX_A(p)  ((uint32_t)((p) >> 24))
+#define PX_R(p)  ((uint32_t)(((p) >> 16) & 0xFF))
+#define PX_G(p)  ((uint32_t)(((p) >>  8) & 0xFF))
+#define PX_B(p)  ((uint32_t)( (p)       & 0xFF))
+static inline px_t px_premul(uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+    if (a == 255) return (0xFFu << 24) | (r << 16) | (g << 8) | b;
+    return (a << 24) | (((r * a + 127) / 255) << 16) |
+           (((g * a + 127) / 255) << 8) | ((b * a + 127) / 255);
+}
+#define RGB(r,g,b)    px_premul((r),(g),(b),255)
+#define ARGB(a,r,g,b) px_premul((r),(g),(b),(a))
+
+/* 32bpp primitives (gfx.c) */
+void px_fill(int x, int y, int w, int h, px_t c);
+void px_blit(int dx, int dy, int w, int h, const px_t *src, int src_pitch);
+void px_get(int x, int y, px_t *out);
+
 
 /*
  * CatOS graphics layer - 320x200, 256-colour indexed raster.
@@ -21,8 +41,9 @@
  * any Aero-style translucency.  The guest surface inside CDE keeps its
  * own 320x200 space and is scaled into a window, so CE programs drawn
  * against the old size still render correctly. */
-#define GFX_W 320
-#define GFX_H 240
+extern int gfx_w, gfx_h;
+#define GFX_W (gfx_w)
+#define GFX_H (gfx_h)
 
 enum gfx_color {
     GFX_BLACK = 0,   GFX_BLUE = 1,    GFX_GREEN = 2,    GFX_CYAN = 3,
