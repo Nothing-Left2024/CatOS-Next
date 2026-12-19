@@ -350,7 +350,13 @@ int driver_autoload(void) {
     for (int i = 0; i < conf_n; i++) {
         char *argv[2];
         argv[0] = conf_path[i];
-        if (ce_run_nested(conf_path[i], 1, argv) >= 0) ok++;
+        argv[1] = 0;
+        /* Spawn each driver in its own ring-3 process.  A resident driver
+         * (one that claims an IRQ/channel and loops forever) used to block
+         * the boot inside ce_run_nested(); a background process lets the
+         * shell come up while the driver keeps running. */
+        int pid = proc_spawn(conf_path[i], 1, argv);
+        if (pid > 0) ok++;
     }
     return ok;
 }

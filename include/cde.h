@@ -210,6 +210,7 @@ void cde_win_status(int win, const char *text);
 
 void cde_desktop_color(int color);      /* wallpaper (palette index) */
 int  cde_desk_icon(int x, int y, int kind, const char *label, int tag);
+void cde_desk_clear(void);                  /* remove all icons (refresh) */
 int  cde_start_button(const char *label);
 void cde_start_clear(void);
 int  cde_start_item(const char *label, int tag, int flags);

@@ -79,7 +79,7 @@ for app in hello calc sysinfo demo curl netinfo add execdemo middle nestdemo big
     if [ -f "$ce" ] && [ ! "$src" -nt "$ce" ] &&        [ ! extapp/ce_abi.h -nt "$ce" ] && [ ! include/cde.h -nt "$ce" ]; then
         continue
     fi
-    sh extapp/build_ce.sh "$app.c" && apps_built=$((apps_built+1))
+    sh extapp/build_ce.sh "$src" && apps_built=$((apps_built+1))
 done
 echo "   ($apps_built rebuilt, rest up to date)"
 # the desktop shell is six modules sharing desktop.h, not one file

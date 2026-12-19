@@ -357,11 +357,16 @@ typedef struct catos_api {
     /* API 2.25: physically-contiguous DMA buffer (see include/ce.h).
      * Returns a user VA whose pages are physically adjacent, or 0. */
     unsigned int (*dma_alloc)(int size);
+
+    /* API 2.26: desktop file icons + filesystem navigation helpers */
+    void     (*cde_desk_clear)(void);
+    int      (*fs_chdir)(const char *path);
+    void     (*fs_volume_name)(char *out, int max);
 } catos_api_t;
 
 /* Must match include/ce.h and CE_API_SLOTS; the kernel asserts this at
  * compile time so a forgotten member cannot fail silently at runtime. */
-#define CE_ABI_SLOTS 185
+#define CE_ABI_SLOTS 188
 
 /* the kernel overwrites this slot before entry; declare it in each app */
 extern catos_api_t *__ce_api;

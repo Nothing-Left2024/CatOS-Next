@@ -214,16 +214,40 @@ static int builtin_tag(const char *p) {
     return -1;
 }
 
+#define DESK_DIR        "/home/user/Desktop"
+#define ICON_FILE_BASE  2000
+#define ICON_FILE_MAX   16
+#define ICON_SLOTS      12          /* 3 columns x 4 rows in the 320x240 grid */
+
+static char icon_files[ICON_FILE_MAX][PATH_MAX];
+static int  icon_file_isdir[ICON_FILE_MAX];
+static int  icon_file_n;
+
+static struct {
+    char label[64];
+    int  kind;
+    int  tag;
+} icon_seeds[ICON_SLOTS];
+static int icon_seed_n;
+
+static void icon_seed_add(const char *label, int kind, int tag) {
+    if (icon_seed_n >= ICON_SLOTS || !label || !*label) return;
+    scpy_n(icon_seeds[icon_seed_n].label, label, 64);
+    icon_seeds[icon_seed_n].kind = kind;
+    icon_seeds[icon_seed_n].tag = tag;
+    icon_seed_n++;
+}
+
 static void icons_load(catos_api_t *api) {
     static char b[512];
     icon_prog_n = 0;
+    icon_file_n = 0;
+    icon_seed_n = 0;
 
     int n = api->cat(ICONS_PATH, b, sizeof(b) - 1);
+    int any = 0;
     if (n > 0) {
         b[n] = 0;
-        /* Four rows per column, then start a new column: the icon area is
-         * ~190 px tall, so a single column would clip the fifth icon. */
-        int y = 4, col = 0, any = 0;
         char *p = b;
         while (*p) {
             char *e = p;
@@ -252,14 +276,7 @@ static void icons_load(catos_api_t *api) {
                         }
                     }
                     if (tag >= 0) {
-                        /* 640x480: labels are wider than the old 92px
-                         * pitch allowed, so space the columns out and let a
-                         * column run almost to the taskbar instead of
-                         * breaking at row 4 like the 320x200 layout did. */
-                        api->cde_desk_icon(6 + col * 92, y,
-                                           icon_kind_from(kind), label, tag);
-                        y += 42;
-                        if (y > 190) { y = 4; col++; }
+                        icon_seed_add(label, icon_kind_from(kind), tag);
                         any = 1;
                     }
                 }
@@ -268,17 +285,79 @@ static void icons_load(catos_api_t *api) {
             if (sv == 0) break;
             p = e + 1;
         }
-        if (any) return;
+    }
+    if (!any) {
+        icon_seed_add("My Computer", CDE_ICON_COMPUTER, CMD_FM);
+        icon_seed_add("Terminal",    CDE_ICON_TERMINAL, CMD_TERM);
+        icon_seed_add("Editor",      CDE_ICON_EDITOR,   CMD_EDITOR);
+        icon_seed_add("Documents",   CDE_ICON_FOLDER,   CMD_DOCS);
     }
 
-    /* No config (fresh install): the original four. */
-    api->cde_desk_icon(6, 4,   CDE_ICON_COMPUTER, "My Computer", CMD_FM);
-    api->cde_desk_icon(6, 46,  CDE_ICON_TERMINAL, "Terminal",    CMD_TERM);
-    api->cde_desk_icon(6, 88,  CDE_ICON_EDITOR,   "Editor",      CMD_EDITOR);
-    api->cde_desk_icon(6, 130, CDE_ICON_FOLDER,   "Documents",   CMD_DOCS);
+    /* Desktop folder contents become icons as well.  Users drop files into
+     * /home/user/Desktop (through My Computer or the shell); each one is an
+     * icon whose tag encodes its index in icon_files[]. */
+    static struct ls_buf dl;
+    dl.n = 0;
+    if (api->ls(DESK_DIR, ui_ls_cb, &dl) == 0) {
+        ls_sort(&dl);
+        for (int i = 0; i < dl.n && icon_seed_n < ICON_SLOTS; i++) {
+            if (scmp(dl.name[i], "..") == 0 || scmp(dl.name[i], ".") == 0)
+                continue;
+            if (icon_file_n >= ICON_FILE_MAX) break;
+            int idx = icon_file_n;
+            path_join(icon_files[idx], DESK_DIR, dl.name[i]);
+            icon_file_isdir[idx] = dl.dir[i];
+            icon_file_n++;
+            int kind = dl.dir[i] ? CDE_ICON_FOLDER
+                       : (is_ce(dl.name[i]) ? CDE_ICON_APP : CDE_ICON_EDITOR);
+            icon_seed_add(dl.name[i], kind, ICON_FILE_BASE + idx);
+        }
+    }
+
+    /* 3 columns x 4 rows: cell 100 x 50; icon glyph x = 38 + col*100, y = 4 + row*50.
+     * The icon glyph is 24 wide; label lines (max 11 chars = 88 px) centre on
+     * the glyph centre so nothing overlaps the next column. */
+    int col = 0, row = 0;
+    for (int i = 0; i < icon_seed_n; i++) {
+        if (col >= 3) break;
+        api->cde_desk_icon(38 + col * 100, 4 + row * 50,
+                           icon_seeds[i].kind, icon_seeds[i].label,
+                           icon_seeds[i].tag);
+        row++;
+        if (row >= 4) { row = 0; col++; }
+    }
+}
+
+static unsigned int desk_dir_sig(catos_api_t *api) {
+    static struct ls_buf sl;
+    sl.n = 0;
+    if (api->ls(DESK_DIR, ui_ls_cb, &sl) != 0) return 0;
+    ls_sort(&sl);
+    unsigned int h = 2166136261u;
+    for (int i = 0; i < sl.n; i++) {
+        if (scmp(sl.name[i], "..") == 0 || scmp(sl.name[i], ".") == 0)
+            continue;
+        const char *p = sl.name[i];
+        while (*p) { h = (h ^ (unsigned char)*p++) * 16777619u; }
+        h = (h ^ (unsigned)(sl.dir[i] ? 0x55 : 0xAA)) * 16777619u;
+    }
+    return h;
 }
 
 static void shell_cmd(int tag) {
+    /* Desktop file icon: open the file in the editor, run a .ce, or enter a
+     * directory in My Computer. */
+    if (tag >= ICON_FILE_BASE && tag < ICON_FILE_BASE + ICON_FILE_MAX) {
+        int idx = tag - ICON_FILE_BASE;
+        if (idx >= 0 && idx < icon_file_n) {
+            if (icon_file_isdir[idx]) {
+                fm_open_path(icon_files[idx]);
+            } else if (!run_ce_path(icon_files[idx])) {
+                ed_open(icon_files[idx]);
+            }
+        }
+        return;
+    }
     /* Desktop icon pointing at a real program: start it as a job so the
      * desktop keeps repainting while it runs.  Handled before the switch
      * because the tag space is an index, not a command id. */
@@ -308,6 +387,15 @@ static void shell_cmd(int tag) {
             term_put("CatOS 0.17 / CDE 0.17 / desktop 0.17");
             term_put("file manager + rename + menus,");
             term_put("program windows for GUI apps");
+            {
+                char vol[24];
+                vol[0] = 0;
+                if (CE_API()->fs_volume_name) CE_API()->fs_volume_name(vol, sizeof(vol));
+                if (vol[0]) {
+                    term_put("boot volume: ");
+                    term_put(vol);
+                }
+            }
             cur = keep;
         }
         break;
@@ -335,6 +423,8 @@ static void desktop_menu(int x, int y) {
     menu_sep();
     menu_item("&Settings...", CTX_D_SET);
     menu_item("&Home folder", CTX_D_HOME);
+    menu_item("Open &Desktop folder", CTX_D_DESK);
+    menu_item("&Refresh Desktop", CTX_D_REFRESH);
     menu_sep();
     menu_item("Shut &Down...", CTX_D_SHUT);
     menu_show();
@@ -350,6 +440,12 @@ static void ctx_dispatch(int tag) {
     case CTX_D_EDITOR: ed_open(""); break;
     case CTX_D_SET:    set_open(); break;
     case CTX_D_HOME:   fm_open_path(USER_HOME); break;
+    case CTX_D_DESK:   fm_open_path(DESK_DIR); break;
+    case CTX_D_REFRESH:
+        CE_API()->cde_desk_clear();
+        icons_load(CE_API());
+        CE_API()->cde_redraw();
+        break;
     case CTX_D_SHUT:   CE_API()->poweroff(); break;
     /* file manager */
     case CTX_FM_OPEN:
@@ -479,7 +575,15 @@ int ce_main(int argc, char **argv) {
     cfg_load();
     cfg_apply();
 
+    /* make sure the user Desktop folder exists (silently ignore EEXIST) */
+    api->mkdir(DESK_DIR);
+
     icons_load(api);
+    {
+        unsigned int sig0 = desk_dir_sig(api);
+        unsigned int poll_at = api->ticks();
+        (void)sig0; (void)poll_at;
+    }
 
     api->cde_start_button("Start");
     api->cde_start_clear();
@@ -516,6 +620,26 @@ int ce_main(int argc, char **argv) {
         /* Programs and shell commands run as background jobs; their output
          * and exit codes are collected here, between events. */
         term_pump();
+
+        /* Drop a file into /home/user/Desktop and it appears without a
+         * restart: poll the directory signature about every 2 seconds. */
+        {
+            static unsigned int sig_last;
+            static unsigned int sig_at;
+            static int sig_init;
+            unsigned int nowt = api->ticks();
+            if (!sig_init) { sig_last = desk_dir_sig(api); sig_at = nowt; sig_init = 1; }
+            else if ((unsigned int)(nowt - sig_at) >= 200) {
+                sig_at = nowt;
+                unsigned int sg = desk_dir_sig(api);
+                if (sg != sig_last) {
+                    sig_last = sg;
+                    api->cde_desk_clear();
+                    icons_load(api);
+                    api->cde_redraw();
+                }
+            }
+        }
 
         cde_event_t ev;
         int had_event = 0;

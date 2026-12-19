@@ -219,7 +219,7 @@ const char *devfs_name(int i) {
 int devfs_node_is_dir(int i) {
     int kind, disk, part;
     if (node_at(i, &kind, &disk, &part) != 0) return 0;
-    return kind == NK_DISK;
+    return kind == NK_DISK || kind == NK_PART;
 }
 
 /* Read the first FAT partition's boot sector (read-only, no mount) and say

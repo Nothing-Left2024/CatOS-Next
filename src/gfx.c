@@ -1404,9 +1404,15 @@ static void px_blend_px(int x, int y, px_t c, uint32_t a) {
     if (!gfx_on || a == 0) return;
     if (x < clip_x0 || x > clip_x1 || y < clip_y0 || y > clip_y1) return;
     if (fb_bpp != 32) return;
-    px_t src = ARGB(a, PX_R(c), PX_G(c), PX_B(c));
-    for (int rr = 0; rr < gscale; rr++) {
-        uint32_t *q = (uint32_t *)(draw + (uint32_t)(y * gscale + rr) * (uint32_t)draw_pitch) + x * gscale;
+    if (a > 255) a = 255;
+    /* c is premultiplied: scale all four channels by the coverage a. */
+    uint32_t aa = (PX_A(c) * a) / 255;
+    uint32_t rr = (PX_R(c) * a) / 255;
+    uint32_t gg = (PX_G(c) * a) / 255;
+    uint32_t bb = (PX_B(c) * a) / 255;
+    px_t src = (aa << 24) | (rr << 16) | (gg << 8) | bb;
+    for (int rr2 = 0; rr2 < gscale; rr2++) {
+        uint32_t *q = (uint32_t *)(draw + (uint32_t)(y * gscale + rr2) * (uint32_t)draw_pitch) + x * gscale;
         for (int cc = 0; cc < gscale; cc++) q[cc] = blend(src, q[cc]);
     }
 }
@@ -1428,12 +1434,10 @@ void px_round_rect(int x, int y, int w, int h, int r, px_t c) {
     /* four corners from the mask, mirrored */
     int n = r * 2;
     const uint8_t *m = corner_mask[idx];
-    uint32_t ca = PX_A(c);
     for (int cy = 0; cy < n; cy++) {
         for (int cx = 0; cx < n; cx++) {
             uint32_t a = m[cy * n + cx];
             if (a == 0) continue;
-            a = (a * ca) >> 8;
             px_blend_px(x + cx,             y + cy,             c, a);
             px_blend_px(x + w - 1 - cx,     y + cy,             c, a);
             px_blend_px(x + cx,             y + h - 1 - cy,     c, a);

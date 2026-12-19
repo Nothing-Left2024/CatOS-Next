@@ -681,6 +681,17 @@ static unsigned int api_dma_alloc(int size) {
                                (uint32_t)(uintptr_t)ce_dma_arena, need);
 }
 
+/* API 2.26: helpers for desktop file icons and /dev volumes. */
+static void api_desk_clear(void) { cde_desk_clear(); }
+static int  api_fs_chdir(const char *p) { return fs_chdir(p); }
+static void api_fs_volume_name(char *out, int max) {
+    if (!out || max <= 0) return;
+    const char *v = fs_volume_name();
+    int i = 0;
+    if (v) while (v[i] && i < max - 1) { out[i] = v[i]; i++; }
+    out[i] = 0;
+}
+
 /* API 2.24: streamed file reads for user-mode drivers.  The editor-view
  * fd_open/fd_read path is capped at FS_BUFFER_MAX (128 KB) and has no seek
  * offset, so a self-contained player cannot read a real MP3 that way.  These
@@ -987,7 +998,9 @@ static catos_api_t ce_api = {
     /* API 2.24: streamed file reads (large files, sequential) */
     api_stream_open, api_stream_size, api_stream_read, api_stream_close,
     /* API 2.25: physically-contiguous DMA buffer (single-base-address devices) */
-    api_dma_alloc
+    api_dma_alloc,
+    /* API 2.26: desktop icon refresh + volume navigation */
+    api_desk_clear, api_fs_chdir, api_fs_volume_name
 };
 
 /* Runtime view of the table for the ring-3 trampoline builder.  Every

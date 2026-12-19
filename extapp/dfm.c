@@ -38,11 +38,19 @@ static struct ls_buf ls_tmp;
 
 static void fm_status(void) {
     if (w_fm < 0) return;
-    char b[72];
+    char b[112];
+    catos_api_t *api = CE_API();
     const char *p = fm_path;
     int n = slen(p);
     if (n > 26) p += n - 26;              /* show the tail of a deep path */
     scpy_n(b, p, 40);
+    /* the mounted volume name is what tells /dev/hd0p1 apart from /dev/hd1p1 */
+    if (api->fs_volume_name) {
+        char vol[24];
+        vol[0] = 0;
+        api->fs_volume_name(vol, sizeof(vol));
+        if (vol[0]) { scat(b, " @"); scat(b, vol); }
+    }
     scat(b, "  ");
     app_uint(b, (unsigned)fm_count);
     scat(b, fm_count == 1 ? " item" : " items");
@@ -51,7 +59,7 @@ static void fm_status(void) {
         scat(b, fm_raw[fm_sel]);
         scat(b, "]");
     }
-    CE_API()->cde_win_status(w_fm, b);
+    api->cde_win_status(w_fm, b);
 }
 
 void fm_load(const char *path) {
@@ -116,7 +124,33 @@ void fm_open_row(int row) {
 
     char np[PATH_MAX];
     path_join(np, fm_path, name);
-    if (fm_isdir[row]) { fm_load(np); return; }
+    if (fm_isdir[row]) {
+        /* /dev/hd0, /dev/hd0p1, ... are volume entry points: switch the
+         * mounted volume and show its root in this window. */
+        if (np[0] == '/' && np[1] == 'd' && np[2] == 'e' && np[3] == 'v' &&
+            np[4] == '/' && np[5]) {
+            if (CE_API()->fs_chdir && CE_API()->fs_chdir(np) == 0) {
+                char dev[PATH_MAX];
+                scpy(dev, np);
+                fm_load("/");
+                if (w_fm >= 0) {
+                    char b[80];
+                    scpy(b, "Opened ");
+                    scat(b, dev);
+                    CE_API()->cde_win_status(w_fm, b);
+                    CE_API()->cde_redraw();
+                }
+            } else {
+                if (w_fm >= 0) {
+                    CE_API()->cde_win_status(w_fm, "No FAT volume on that device");
+                    CE_API()->cde_redraw();
+                }
+            }
+            return;
+        }
+        fm_load(np);
+        return;
+    }
 
     /* a .ce is a program: the shell decides how to give it a face */
     if (is_ce(name)) {

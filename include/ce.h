@@ -392,11 +392,16 @@ typedef struct catos_api {
      * contents do not survive a process restart.  Write PCM through the
      * returned pointer; there is no matching free (the window is reused). */
     unsigned int (*dma_alloc)(int size);
+
+    /* API 2.26: desktop file icons + filesystem navigation helpers */
+    void     (*cde_desk_clear)(void);
+    int      (*fs_chdir)(const char *path);
+    void     (*fs_volume_name)(char *out, int max);
 } catos_api_t;
 
 /* Number of callable slots; used by the stub builder and as a compile-time
  * cross-check between the two headers (see ce.c). */
-#define CE_API_SLOTS 185
+#define CE_API_SLOTS 188
 
 /* install the API table (called once at boot) */
 void ce_init(void);

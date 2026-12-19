@@ -575,6 +575,7 @@ static void do_install(void) {
     fs_mkdir("/dev");
     fs_mkdir("/home");
     fs_mkdir("/home/user");
+    fs_mkdir("/home/user/Desktop");
     fs_mkdir("/var");
     fs_mkdir("/var/log");
     fs_mkdir("/root");
@@ -602,11 +603,20 @@ static void do_install(void) {
             static const char prof[] =
                 "# CatOS shell profile - applied at every boot\r\n"
                 "# Syntax: NAME=VALUE (an optional leading 'export' is ignored)\r\n"
-                "PATH=/bin:/usr/bin\r\n"
-                "export PATH\r\n";
+                "PATH=/bin:/usr/bin:/usr/local/bin\r\n"
+                "HOME=/home/user\r\n"
+                "SHELL=/bin/sh.ce\r\n"
+                "EDITOR=/bin/editor.ce\r\n"
+                "export PATH HOME SHELL EDITOR\r\n";
+            static const char autostart[] =
+                "# CatOS boot autostart - one program path per line.\r\n"
+                "# Lines starting with # are comments.  Examples:\r\n"
+                "# /bin/sensordrv.ce\r\n"
+                "# Drivers installed with drvinstall live in /etc/drivers.conf\r\n";
             fs_mkdir("/usr");
             fs_mkdir("/usr/bin");
             fs_write_raw("/etc/profile", prof, sizeof(prof) - 1);
+            fs_write_raw("/etc/autostart", autostart, sizeof(autostart) - 1);
         }
         #undef BS_STR
         #undef BS_STR2

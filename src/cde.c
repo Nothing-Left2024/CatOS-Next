@@ -79,10 +79,12 @@ static void text_clip(int x, int y, int maxw, uint8_t color, const char *s) {
     int n = c_len(s);
     if (n <= fit) { gfx_text(x, y, color, s); return; }
     char b[64];
-    int k = fit >= 3 ? fit - 2 : fit;
+    int dots = fit >= 4 ? 3 : (fit >= 2 ? 2 : 0);
+    int k = fit - dots;
     if (k > 60) k = 60;
+    if (k < 0) k = 0;
     for (int i = 0; i < k; i++) b[i] = s[i];
-    if (fit >= 3) { b[k++] = '.'; b[k++] = '.'; }
+    for (int d = 0; d < dots; d++) b[k++] = '.';
     b[k] = 0;
     gfx_text(x, y, color, b);
 }
@@ -430,10 +432,15 @@ static void paint_button(cde_widget_t *w) {
     if (w->pressed) {
         gfx_hline(w->x + 1, w->y + 1, w->w - 2, GFX_BLUE);
     }
+    int avail = w->w - 6;
+    int fit = avail / 8;
+    if (fit < 1) fit = 1;
     int tw = gfx_text_width(w->label);
+    if (tw > avail) tw = fit * 8;
     int tx = w->x + (w->w - tw) / 2;
+    if (tx < w->x + 2) tx = w->x + 2;
     int ty = w->y + (w->h - UI_H) / 2;
-    text_clip(tx, ty, w->w - 6, tc, w->label);
+    text_clip(tx, ty, w->x + w->w - 2 - tx, tc, w->label);
     if (focus_widget == w->id) {
         /* inner focus frame: a dotted underline used to cut through the
          * 12-px glyphs, so the focused control is marked with a frame */
@@ -548,11 +555,12 @@ static void paint_list(cde_widget_t *w) {
         int n = 0;
         while (s[n]) n++;
         int is_dir = (n > 0 && s[n - 1] == '/');
+        int selected = (idx == w->list_sel);
+        if (selected) gfx_fill_rect(w->x + 1, ry, inner_w, LIST_ROW, GFX_BLUE);
         if (!term) paint_row_icon(w->x + 2, ry + 1, is_dir);
         int tx = term ? w->x + 3 : w->x + 19;
         int tw = term ? inner_w - 4 : inner_w - 20;
-        if (idx == w->list_sel) {
-            gfx_fill_rect(w->x + 1, ry, inner_w, LIST_ROW, GFX_BLUE);
+        if (selected) {
             text_clip(tx, ry + 1, tw, GFX_WHITE, s);
         } else {
             list_row_text(tx, ry + 1, tw, term, ink, s);
@@ -739,14 +747,27 @@ static int menu_label_w(const char *s) {
 
 static void menu_label(int x, int y, int maxw, uint8_t color, const char *s) {
     if (!s) return;
-    int cx = x, accel = 0;
-    for (; *s; s++) {
+    int fit = maxw / 8;
+    if (fit <= 0) return;
+    int vis = 0;
+    for (const char *q = s; *q; q++) if (*q != '&') vis++;
+    int trunc = vis > fit;
+    int show = trunc ? (fit >= 4 ? fit - 3 : fit) : vis;
+    int cx = x, accel = 0, drawn = 0;
+    for (; *s && drawn < show; s++) {
         if (*s == '&' && s[1]) { accel = 1; continue; }
-        if (cx + 8 > x + maxw) return;
         char b[2] = { *s, 0 };
         gfx_text(cx, y, color, b);
         if (accel) { gfx_hline(cx, y + 11, 8, color); accel = 0; }
         cx += 8;
+        drawn++;
+    }
+    if (trunc) {
+        int dots = fit - show;
+        for (int d = 0; d < dots; d++, cx += 8) {
+            char b[2] = { '.', 0 };
+            gfx_text(cx, y, color, b);
+        }
     }
 }
 
@@ -769,13 +790,13 @@ static void paint_menubar(cde_win_t *w, int fw) {
     gfx_hline(w->x + 1, y + MENU_H - 1, fw - 2, GFX_DARKGREY);
     int tx = w->x + 3;
     for (int i = 0; i < w->menu_n; i++) {
-        int tw = gfx_text_width(w->menu_t[i]) + 10;
+        int tw = menu_label_w(w->menu_t[i]) + 10;
         w->menu_x[i] = tx;
         if (i == w->open_menu) {
             gfx_fill_rect(tx, y + 1, tw, MENU_H - 1, GFX_BLUE);
-            gfx_text(tx + 5, y + 1, GFX_WHITE, w->menu_t[i]);
+            menu_label(tx + 5, y + 1, tw - 8, GFX_WHITE, w->menu_t[i]);
         } else {
-            gfx_text(tx + 5, y + 1, GFX_BLACK, w->menu_t[i]);
+            menu_label(tx + 5, y + 1, tw - 8, GFX_BLACK, w->menu_t[i]);
         }
         tx += tw;
     }
@@ -788,7 +809,7 @@ static void paint_menubar(cde_win_t *w, int fw) {
 static int menubar_title_x(const cde_win_t *w, int idx) {
     int tx = w->x + 3;
     for (int i = 0; i < idx && i < w->menu_n; i++)
-        tx += gfx_text_width(w->menu_t[i]) + 10;
+        tx += menu_label_w(w->menu_t[i]) + 10;
     return tx;
 }
 
@@ -895,7 +916,28 @@ static void paint_win_frame(cde_win_t *w) {
     }
 
     /* frame + caption */
-    if (r) {
+    if (gfx_bpp() == 32 && !w->guest) {
+        /* Aero glass: paint directly over what is already on the back buffer
+         * (wallpaper gradient or a lower window).  Do NOT fill the frame with
+         * an opaque colour first -- that would make the translucency blend
+         * against black instead of the desktop. */
+        if (r) {
+            px_round_rect(w->x, w->y, fw, fh, r, ARGB(150, 20, 40, 72));
+            px_round_rect(w->x + 1, w->y + 1, w->cw, TITLE_H + r,
+                          r > 1 ? r - 1 : 1,
+                          active ? ARGB(195, 80, 140, 210) : ARGB(150, 90, 105, 130));
+        } else {
+            px_fill(w->x, w->y, fw, fh, ARGB(150, 20, 40, 72));
+            px_fill(w->x + 1, w->y + 1, w->cw, TITLE_H,
+                    active ? ARGB(195, 80, 140, 210) : ARGB(150, 90, 105, 130));
+        }
+        /* top gloss highlight + subtle side/bottom edge */
+        px_fill(w->x + 3, w->y + 1 + (r ? 1 : 0), fw - 6, 1,
+                ARGB(125, 255, 255, 255));
+        px_fill(w->x, w->y + (r ? 2 : 1), 1, fh - (r ? 4 : 2), ARGB(90, 0, 0, 0));
+        px_fill(w->x + fw - 1, w->y + (r ? 2 : 1), 1, fh - (r ? 4 : 2), ARGB(90, 0, 0, 0));
+        px_fill(w->x + (r ? 2 : 1), w->y + fh - 1, fw - (r ? 4 : 2), 1, ARGB(110, 0, 0, 0));
+    } else if (r) {
         gfx_fill_round_rect(w->x, w->y, fw, fh, r, GFX_BLACK);
         gfx_fill_round_rect(w->x + 1, w->y + 1, fw - 2, fh - 2,
                             r > 1 ? r - 1 : 1, GFX_GREY);
@@ -924,7 +966,8 @@ static void paint_win_frame(cde_win_t *w) {
 
     /* title text, clipped so it never runs under the buttons */
     int tw = bx - (w->x + 4) - 2;
-    text_clip(w->x + 4, w->y + 2, tw, active ? GFX_WHITE : GFX_BLACK,
+    text_clip(w->x + 4, w->y + 2, tw,
+              (active || gfx_bpp() == 32) ? GFX_WHITE : GFX_BLACK,
               w->title[0] ? w->title : "window");
 
     if (w->menu_n) paint_menubar(w, fw);
@@ -952,9 +995,9 @@ static void paint_win_frame(cde_win_t *w) {
 
 /* ---- desktop shell: wallpaper, icons, Start menu (API 2.8) ---------- */
 
-#define CDE_MAX_ICONS 8
+#define CDE_MAX_ICONS 16
 #define CDE_START_MAX 12
-#define ICON_CELL_H   38
+#define ICON_CELL_H   50
 
 typedef struct {
     int  used;
@@ -963,7 +1006,7 @@ typedef struct {
     int  tag;
     int  id;
     int  sel;
-    char label[24];
+    char label[64];
 } cde_icon_t;
 
 static cde_icon_t icons[CDE_MAX_ICONS];
@@ -1015,7 +1058,7 @@ static struct {
 static void popup_rect(int *rx, int *ry, int *rw, int *rh) {
     int mw = 72;
     for (int i = 0; i < popm.n; i++) {
-        int l = c_len(popm.it[i].label) * 8 + 28;
+        int l = menu_label_w(popm.it[i].label) + 28;
         if (l > mw) mw = l;
     }
     if (mw > GFX_W - 8) mw = GFX_W - 8;
@@ -1049,7 +1092,7 @@ static void paint_popup(void) {
         if (hot) gfx_fill_rect(x + 2, iy, w - 4, MENU_ITEM_H - 1, GFX_BLUE);
         uint8_t col = (fl & CDE_MENU_DISABLED) ? GFX_DARKGREY
                                               : (hot ? GFX_WHITE : GFX_BLACK);
-        text_clip(x + 12, iy, w - 16, col, popm.it[i].label);
+        menu_label(x + 12, iy, w - 16, col, popm.it[i].label);
         iy += MENU_ITEM_H;
     }
 }
@@ -1342,36 +1385,99 @@ static void paint_icon_glyph(int x, int y, int kind) {
     }
 }
 
+static void icon_text_n(int x, int y, uint8_t color, const char *s, int n) {
+    for (int i = 0; i < n && s[i]; i++) {
+        char b[2] = { s[i], 0 };
+        gfx_text(x + i * 8, y, color, b);
+    }
+}
+
+/* centered one-line label around the icon centre */
+static void icon_line_center(int cx, int y, uint8_t color, const char *s, int n) {
+    if (n <= 0) return;
+    int tw = n * 8;
+    int lx = cx - tw / 2;
+    if (lx < 2) lx = 2;
+    if (lx + tw > GFX_W - 2) lx = GFX_W - 2 - tw;
+    icon_text_n(lx, y, color, s, n);
+}
+
+/* full-name tooltip drawn below/above the selected icon */
+static void icon_tooltip(cde_icon_t *ic) {
+    const char *s = ic->label;
+    int n = c_len(s);
+    if (n <= 0) return;
+    int maxc = 30;
+    int lines = (n + maxc - 1) / maxc;
+    if (lines < 1) lines = 1;
+    if (lines > 4) lines = 4;
+    int lw = (n < maxc ? n : maxc) * 8;
+    int bw = lw + 8;
+    int bh = lines * 12 + 6;
+    int bx = ic->x + 12 - bw / 2;
+    if (bx < 2) bx = 2;
+    if (bx + bw > GFX_W - 2) bx = GFX_W - 2 - bw;
+    int by = ic->y + 24 + 2;
+    if (by + bh > WORK_H - 2) by = ic->y - bh - 2;
+    if (by < 1) by = 1;
+    gfx_fill_rect(bx, by, bw, bh, GFX_BLUE);
+    gfx_rect(bx, by, bw, bh, GFX_WHITE);
+    int y = by + 3;
+    for (int ln = 0; ln < lines; ln++) {
+        int start = ln * maxc;
+        int cnt = n - start;
+        if (cnt > maxc) cnt = maxc;
+        if (cnt > 0) icon_text_n(bx + 4, y, GFX_WHITE, s + start, cnt);
+        y += 12;
+    }
+}
+
 static void paint_icon(cde_icon_t *ic) {
     paint_icon_glyph(ic->x, ic->y, ic->kind);
+    int cx = ic->x + 12;
     int n = c_len(ic->label);
-    if (n > 12) n = 12;
-    int tw = n * 8;
-    int lx = ic->x + 12 - tw / 2;
-    if (lx < 1) lx = 1;
-    if (lx + tw > GFX_W - 1) lx = GFX_W - 1 - tw;
+
     if (ic->sel) {
-        gfx_fill_rect(lx - 1, ic->y + 25, tw + 2, 12, GFX_BLUE);
-        gfx_rect(lx - 1, ic->y + 25, tw + 2, 12, GFX_WHITE);
+        /* selected: outline the icon and show the full name in a tooltip */
+        gfx_rect(ic->x - 2, ic->y - 2, 28, 28, GFX_WHITE);
+        icon_tooltip(ic);
+        return;
     }
-    for (int i = 0; i < n; i++) {
-        char b[2] = { ic->label[i], 0 };
-        gfx_text(lx + i * 8, ic->y + 25,
-                 ic->sel ? GFX_WHITE : GFX_WHITE, b);
+
+    const int MAXC = 11;
+    if (n <= MAXC) {
+        icon_line_center(cx, ic->y + 25, GFX_WHITE, ic->label, n);
+    } else {
+        icon_line_center(cx, ic->y + 25, GFX_WHITE, ic->label, MAXC);
+        int remain = n - MAXC;
+        if (remain <= MAXC) {
+            icon_line_center(cx, ic->y + 37, GFX_WHITE, ic->label + MAXC, remain);
+        } else {
+            /* second line: show MAXC-3 chars + "..." */
+            char b[32];
+            int k = MAXC - 3;
+            int total = 0;
+            for (int i = 0; i < k && ic->label[MAXC + i]; i++) b[total++] = ic->label[MAXC + i];
+            b[total++] = '.'; b[total++] = '.'; b[total++] = '.';
+            icon_line_center(cx, ic->y + 37, GFX_WHITE, b, total);
+        }
     }
 }
 
 static void paint_icons(void) {
-    for (int i = 0; i < CDE_MAX_ICONS; i++)
-        if (icons[i].used) paint_icon(&icons[i]);
+    /* selection tooltips must be drawn last so they stay on top */
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < CDE_MAX_ICONS; i++)
+            if (icons[i].used && icons[i].sel == pass)
+                paint_icon(&icons[i]);
 }
 
 static int icon_at(int mx, int my) {
     for (int i = CDE_MAX_ICONS - 1; i >= 0; i--) {
         cde_icon_t *ic = &icons[i];
         if (!ic->used) continue;
-        if (mx >= ic->x - 3 && mx < ic->x + 27 &&
-            my >= ic->y - 1 && my < ic->y + ICON_CELL_H - 4)
+        if (mx >= ic->x - 34 && mx < ic->x + 60 &&
+            my >= ic->y - 2 && my < ic->y + 50)
             return i;
     }
     return -1;
@@ -1380,7 +1486,7 @@ static int icon_at(int mx, int my) {
 static void start_rect(int *rx, int *ry, int *rw, int *rh) {
     int mw = 96;
     for (int i = 0; i < startm.n; i++) {
-        int l = c_len(startm.it[i].label) * 8 + 32;
+        int l = menu_label_w(startm.it[i].label) + 32;
         if (l > mw) mw = l;
     }
     if (mw > GFX_W - 6) mw = GFX_W - 6;
@@ -1416,7 +1522,7 @@ static void paint_startmenu(void) {
         gfx_rect(x + 7, iy + 3, 6, 7, col);
         if (fl & CDE_MENU_CHECKED)
             gfx_hline(x + 8, iy + 6, 5, col);
-        text_clip(x + 18, iy, w - 22, col, startm.it[i].label);
+        menu_label(x + 18, iy, w - 22, col, startm.it[i].label);
         iy += MENU_ITEM_H;
     }
 }
@@ -1490,25 +1596,44 @@ static void taskbar_label(const cde_win_t *w, char *out, int max) {
 
 static void paint_taskbar(void) {
     int y = GFX_H - TASKBAR_H;
-    gfx_fill_rect(0, y, GFX_W, TASKBAR_H, GFX_GREY);
-    gfx_hline(0, y, GFX_W, GFX_WHITE);
-    gfx_hline(0, y + 1, GFX_W, GFX_DARKGREY);
+    int glass = (gfx_bpp() == 32);
+    if (glass) {
+        /* Aero glass taskbar: translucent blue gradient over the wallpaper */
+        for (int r2 = 0; r2 < TASKBAR_H; r2++) {
+            int t = (TASKBAR_H > 1) ? (r2 * 100) / (TASKBAR_H - 1) : 0;
+            int rr = 78 - (t * 46) / 100;
+            int gg = 120 - (t * 72) / 100;
+            int bb = 178 - (t * 110) / 100;
+            int aa = 205 - (t * 50) / 100;
+            px_fill(0, y + r2, GFX_W, 1, ARGB(aa, rr, gg, bb));
+        }
+        px_fill(0, y, GFX_W, 1, ARGB(160, 220, 235, 255));
+    } else {
+        gfx_fill_rect(0, y, GFX_W, TASKBAR_H, GFX_GREY);
+        gfx_hline(0, y, GFX_W, GFX_WHITE);
+        gfx_hline(0, y + 1, GFX_W, GFX_DARKGREY);
+    }
 
     /* Start button: Win95 look -- four-colour flag plus the label */
     const char *sl = startm.enabled && startm.label[0] ? startm.label : "CDE";
     start_w = c_len(sl) * 8 + 22;
     if (start_w < 40) start_w = 40;
-    box_rect(2, y + 2, start_w, 12, GFX_GREY, startm.open ? 0 : 1);
+    if (glass) {
+        px_round_rect(2, y + 2, start_w, 12, 4,
+                      startm.open ? ARGB(225, 95, 150, 220) : ARGB(185, 50, 95, 155));
+    } else {
+        box_rect(2, y + 2, start_w, 12, GFX_GREY, startm.open ? 0 : 1);
+    }
     gfx_fill_rect(5, y + 4, 3, 3, GFX_RED);
     gfx_fill_rect(8, y + 4, 3, 3, GFX_GREEN);
     gfx_fill_rect(5, y + 8, 3, 3, GFX_BLUE);
     gfx_fill_rect(8, y + 8, 3, 3, GFX_YELLOW);
-    gfx_text(16, y + 2, GFX_BLACK, sl);
+    gfx_text(16, y + 2, glass ? GFX_WHITE : GFX_BLACK, sl);
 
     /* one button per window: sunken when it is the active window.  Widths
      * are shared out so every window keeps a button on a 320px taskbar. */
     int bx = start_w + 6;
-    int clock_x = GFX_W - 44;
+    int clock_x = GFX_W - 48;
     int nwin = 0;
     for (int i = 0; i < CDE_MAX_WINS; i++) {
         table_x[i] = -1;
@@ -1531,17 +1656,28 @@ static void paint_taskbar(void) {
         table_x[i] = bx;
         table_w[i] = bw;
         int active = wins[i].focused && !wins[i].minimized;
-        uint8_t fill = wins[i].minimized ? GFX_GREY : GFX_LBLUE;
-        box_rect(bx, y + 2, bw, 12, fill, !active);
+        if (glass) {
+            px_round_rect(bx, y + 2, bw, 12, 4,
+                          active ? ARGB(225, 95, 155, 225)
+                                 : (wins[i].minimized ? ARGB(130, 45, 65, 110)
+                                                      : ARGB(165, 60, 100, 160)));
+        } else {
+            uint8_t fill = wins[i].minimized ? GFX_GREY : GFX_LBLUE;
+            box_rect(bx, y + 2, bw, 12, fill, !active);
+        }
         char lbl[32];
         taskbar_label(&wins[i], lbl, sizeof(lbl));
-        text_clip(bx + 4, y + 2, bw - 6, GFX_BLACK, lbl);
+        text_clip(bx + 4, y + 2, bw - 6, glass ? GFX_WHITE : GFX_BLACK, lbl);
         bx += bw + 2;
     }
 
-    /* clock in a sunken box */
-    box_rect(clock_x, y + 2, 42, 12, GFX_GREY, 0);
-    gfx_text(clock_x + 3, y + 2, GFX_BLACK, cde_time_text());
+    /* clock in a sunken box (wide enough for the 5-glyph time: 40 px) */
+    if (glass) {
+        px_round_rect(clock_x, y + 2, 46, 12, 4, ARGB(160, 40, 70, 115));
+    } else {
+        box_rect(clock_x, y + 2, 46, 12, GFX_GREY, 0);
+    }
+    gfx_text(clock_x + 3, y + 2, glass ? GFX_WHITE : GFX_BLACK, cde_time_text());
 }
 
 static void compose(void) {
@@ -2487,6 +2623,13 @@ void cde_desktop_color(int color) {
     screen_dirty = 1;
 }
 int cde_get_desktop_color(void) { return pref_desk_color; }
+
+void cde_desk_clear(void) {
+    if (guest_mode) return;
+    for (int i = 0; i < CDE_MAX_ICONS; i++) icons[i].used = 0;
+    icon_n = 0;
+    screen_dirty = 1;
+}
 
 int cde_desk_icon(int x, int y, int kind, const char *label, int tag) {
     /* a hosted guest must not repaint the host's desktop */

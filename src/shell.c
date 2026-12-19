@@ -319,6 +319,9 @@ static void cmd_about(void) {
     vga_write("  Storage      : FAT32 on AHCI(SATA)/ATA/ram, MBR+GPT, verified writes\n");
     vga_write("  Network      : e1000 / rtl8139 / pcnet / ne2000, DHCP + TCP/IP\n");
     vga_write("  Shell        : catos 0.19 / CDE 0.19\n");
+    vga_write("  Boot volume  : ");
+    vga_write(fs_fs_ready() ? fs_volume_name() : "no FAT32 volume");
+    vga_write("\n");
     vga_write("  Runs on      : QEMU / VMware / Bochs / real PC\n");
 }
 
@@ -1032,11 +1035,13 @@ static void env_set(const char *name, const char *val) {
 /* Defaults, then /etc/profile on top so the file always wins. */
 static void env_init(void) {
     env_n = 0;
-    env_set("PATH", "/bin");
+    env_set("PATH", "/bin:/usr/bin:/usr/local/bin");
     env_set("SHELL", "/bin/sh.ce");       /* name it, even though it is built in */
     env_set("USER", auth_name());
     env_set("HOME", auth_home());
     env_set("PWD", "/");
+    env_set("EDITOR", "/bin/editor.ce");
+    env_set("TERM", "catos");
 
     char buf[512];
     int n = fs_read_text("/etc/profile", buf, (int)sizeof(buf) - 1);
@@ -1487,6 +1492,11 @@ static void cmd_version(void) {
     vga_write("boot: ");
     vga_write(boot_origin());
     vga_write("\n");
+    if (fs_fs_ready()) {
+        vga_write("boot disk: ");
+        vga_write(fs_volume_name());
+        vga_write("\n");
+    }
     if (!fs_fs_ready()) { vga_write("no volume mounted\n"); return; }
     {
         char buf[24];
@@ -3010,6 +3020,121 @@ static void storage_boot_status(void) {
     vga_write("\n");
 }
 
+/* Guarantee the directories and default config files a fresh or previously
+ * installed volume may be missing (desktop folder, autostart list, profile). */
+static int has_sub_boot(const char *s, const char *sub) {
+    for (int i = 0; s && s[i]; i++) {
+        int k = 0;
+        while (sub[k] && s[i + k] == sub[k]) k++;
+        if (!sub[k]) return 1;
+    }
+    return 0;
+}
+
+static void ensure_sys_files(void) {
+    if (!fs_fs_ready()) return;
+    fs_mkdir("/home/user/Desktop");
+    fs_mkdir("/usr");
+    fs_mkdir("/usr/bin");
+    fs_mkdir("/usr/local");
+    fs_mkdir("/usr/local/bin");
+    char t[8];
+    if (fs_read_text("/etc/autostart", t, (int)sizeof(t) - 1) < 0) {
+        static const char au[] =
+            "# CatOS boot autostart - one program path per line.\r\n"
+            "# Lines starting with # are comments.  Examples://r//n"
+            "# /bin/sensordrv.ce\r\n"
+            "# Drivers installed with drvinstall live in /etc/drivers.conf\r\n";
+        fs_write_raw("/etc/autostart", au, sizeof(au) - 1);
+    }
+    if (fs_read_text("/etc/drivers.conf", t, (int)sizeof(t) - 1) < 0) {
+        static const char dc[] =
+            "# CatOS drivers.conf - one path|name line per autoloaded driver\r\n"
+            "# (managed by the drvinstall / drvuninstall commands)\r\n";
+        fs_write_raw("/etc/drivers.conf", dc, sizeof(dc) - 1);
+    }
+    static char pb[512];
+    int pn = fs_read_text("/etc/profile", pb, (int)sizeof(pb) - 80);
+    if (pn < 0) {
+        static const char prof[] =
+            "# CatOS shell profile - applied at every boot\r\n"
+            "PATH=/bin:/usr/bin:/usr/local/bin\r\n"
+            "HOME=/home/user\r\n"
+            "SHELL=/bin/sh.ce\r\n"
+            "EDITOR=/bin/editor.ce\r\n"
+            "export PATH HOME SHELL EDITOR\r\n";
+        fs_write_raw("/etc/profile", prof, sizeof(prof) - 1);
+    } else {
+        pb[pn] = 0;
+        if (!has_sub_boot(pb, "EDITOR=")) {
+            static const char add[] =
+                "PATH=/bin:/usr/bin:/usr/local/bin\r\n"
+                "EDITOR=/bin/editor.ce\r\n"
+                "export PATH EDITOR\r\n";
+            int o = pn;
+            if (o > 0 && pb[o - 1] != '\n' && o < (int)sizeof(pb) - 1) pb[o++] = '\n';
+            for (int i = 0; add[i] && o < (int)sizeof(pb) - 1; i++) pb[o++] = add[i];
+            fs_write_raw("/etc/profile", pb, (uint32_t)o);
+        }
+    }
+}
+
+/* Run the programs listed in /etc/autostart, each in its own background
+ * process (like a Unix rc.local).  One path per line, arguments allowed. */
+static void boot_autostart(void) {
+    static char buf[768];
+    if (!fs_fs_ready()) return;
+    int n = fs_read_text("/etc/autostart", buf, (int)sizeof(buf) - 1);
+    if (n <= 0) return;
+    buf[n] = 0;
+    int started = 0;
+    char *p = buf;
+    while (*p) {
+        char *e = p;
+        while (*e && *e != '\n' && *e != '\r') e++;
+        char save = *e;
+        *e = 0;
+        char *line = p;
+        while (*line == ' ' || *line == '\t') line++;
+        if (*line && *line != '#') {
+            char *w[7];
+            int nw = split_words(line, w, 7);
+            if (nw > 0) {
+                char path[160];
+                int k = 0;
+                if (w[0][0] == '/') {
+                    for (int i = 0; w[0][i] && k < 158; i++) path[k++] = w[0][i];
+                    path[k] = 0;
+                } else if (w[0][0] != '@') {
+                    const char *pre = "/bin/";
+                    for (int i = 0; pre[i] && k < 158; i++) path[k++] = pre[i];
+                    for (int i = 0; w[0][i] && k < 158; i++) path[k++] = w[0][i];
+                    path[k] = 0;
+                } else path[0] = 0;
+                if (path[0]) {
+                    uint32_t c = 0, sz = 0;
+                    if (fs_resolve_file(path, &c, &sz) != 0) {
+                        int l = 0;
+                        while (path[l]) l++;
+                        if (l < 156) { path[l++] = '.'; path[l++] = 'c'; path[l++] = 'e'; path[l] = 0; }
+                    }
+                    w[0] = path;
+                    int pid = proc_spawn(path, nw, w);
+                    if (pid > 0) started++;
+                }
+            }
+        }
+        *e = save;
+        if (save == 0) break;
+        p = e + 1;
+    }
+    if (started > 0) {
+        vga_write("autostart: ");
+        print_int(started);
+        vga_write(" program(s) started from /etc/autostart\n");
+    }
+}
+
 void shell_run(void) {
     mbi = (multiboot_info_t *)multiboot_info_ptr;
 
@@ -3132,7 +3257,10 @@ void shell_run(void) {
         fs_mkdir("/dev");
         fs_mkdir("/home");
         fs_mkdir("/home/user");
+        fs_mkdir("/home/user/Desktop");
         fs_chdir("/home/user");    /* prompt() prints fs_pwd() */
+        ensure_sys_files();
+        boot_autostart();
     }
     dbg("[sh] install\n");
     vga_write("\nType 'help' for a list of commands.\n\n");

@@ -66,6 +66,8 @@
 #define CTX_D_SET     304
 #define CTX_D_HOME    305
 #define CTX_D_SHUT    306
+#define CTX_D_REFRESH 307
+#define CTX_D_DESK    308
 
 #define CTX_FM_OPEN   320
 #define CTX_FM_EDIT   321
