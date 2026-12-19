@@ -256,10 +256,10 @@ static void icons_load(catos_api_t *api) {
                          * pitch allowed, so space the columns out and let a
                          * column run almost to the taskbar instead of
                          * breaking at row 4 like the 320x200 layout did. */
-                        api->cde_desk_icon(8 + col * 112, y,
+                        api->cde_desk_icon(6 + col * 92, y,
                                            icon_kind_from(kind), label, tag);
-                        y += 52;
-                        if (y > 380) { y = 8; col++; }
+                        y += 42;
+                        if (y > 190) { y = 4; col++; }
                         any = 1;
                     }
                 }

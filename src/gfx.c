@@ -732,25 +732,29 @@ int gfx_enter_mode13h(void) {
      *  3. VGA mode 13h     (plain VGA / QEMU)
      *  4. nothing          (restore the text console and report) */
     build_pal32();
-    if (vbe_enter(GFX_W, GFX_H, 32)) {
+    if (vbe_enter(GFX_W * 2, GFX_H * 2, 32)) {
+        screen_bpp = 32; gscale = 2; gmode = 1;
+        gfx_trace("mode=vbe 32bpp linear 2x");
+    } else if (vbe_enter(GFX_W * 2, GFX_H * 2, 8)) {
+        screen_bpp = 8; gscale = 2; gmode = 1;
+        gfx_trace("mode=vbe 8bpp linear 2x");
+    } else if (vbe_enter(GFX_W, GFX_H, 32)) {
         screen_bpp = 32; gscale = 1; gmode = 1;
-        gfx_trace("mode=vbe 32bpp linear");
+        gfx_trace("mode=vbe 32bpp linear 1x");
     } else if (vbe_enter(GFX_W, GFX_H, 8)) {
         screen_bpp = 8; gscale = 1; gmode = 1;
-        gfx_trace("mode=vbe 8bpp linear");
-    } else if (svga_enter(GFX_W, GFX_H, 32)) {
+        gfx_trace("mode=vbe 8bpp linear 1x");
+    } else if (svga_enter(GFX_W * 2, GFX_H * 2, 32)) {
         /* Real VMware SVGA II scans out 32bpp; QEMU has a VBE compatibility layer
          * so it never reaches this branch.  svga_enter verifies
          * BITS_PER_PIXEL, geometry, FB_OFFSET and that the LFB is
          * writable, and bails to the 8bpp branch below on refusal. */
-        screen_bpp = 32; gscale = 1; gmode = 2;
-        gfx_trace("mode=svga 32bpp linear");
-    } else if (svga_enter(GFX_W, GFX_H, 8)) {
-        screen_bpp = 8; gscale = 1; gmode = 2;
-        gfx_trace("mode=svga 320x200x8 linear");
+        screen_bpp = 32; gscale = 2; gmode = 2;
+        gfx_trace("mode=svga 32bpp linear 2x");
     } else if (svga_enter(GFX_W * 2, GFX_H * 2, 8)) {
         screen_bpp = 8; gscale = 2; gmode = 2;
-        gfx_trace("mode=svga 640x400x8 linear (2x)");
+        gfx_trace("mode=svga 8bpp linear 2x");
+    
     } else {
         /* Fallback: plain VGA mode 13h through the CRTC.  No real-mode
          * BIOS hop -- the register table below is the whole mode set. */
@@ -1292,6 +1296,50 @@ void gfx_blit(const uint8_t *src, int src_pitch, int dx, int dy, int w, int h) {
 }
 
 /* raw 8bpp indexed bitmap, one byte per pixel, row-major */
+/* Raw (32-bit) save-under: unlike gfx_snapshot() this keeps the exact
+ * pixel value instead of quantising to the 16-colour palette, so a
+ * restore over a gradient does not leave visible blocks. */
+void gfx_snapshot_rgb(int x, int y, int w, int h, uint32_t *out) {
+    if (!out || w <= 0 || h <= 0) return;
+    int bytes = fb_bpp / 8;
+    for (int j = 0; j < h; j++) {
+        int ly = y + j;
+        if (ly < clip_y0 || ly > clip_y1) {
+            for (int i = 0; i < w; i++) out[j * w + i] = 0;
+            continue;
+        }
+        for (int i = 0; i < w; i++) {
+            int lx = x + i;
+            if (lx < clip_x0 || lx > clip_x1) { out[j * w + i] = 0; continue; }
+            uint8_t *p = draw + (ly * gscale) * draw_pitch + (lx * gscale) * bytes;
+            out[j * w + i] = (fb_bpp == 32) ? *(uint32_t *)p : (uint32_t)(*p);
+        }
+    }
+}
+
+void gfx_bitmap_rgb(int x, int y, int w, int h, const uint32_t *pix) {
+    if (!pix || w <= 0 || h <= 0) return;
+    int bytes = fb_bpp / 8;
+    for (int j = 0; j < h; j++) {
+        int ly = y + j;
+        if (ly < clip_y0 || ly > clip_y1) continue;
+        for (int i = 0; i < w; i++) {
+            int lx = x + i;
+            if (lx < clip_x0 || lx > clip_x1) continue;
+            uint32_t v = pix[j * w + i];
+            for (int r = 0; r < gscale; r++) {
+                uint8_t *p = draw + (ly * gscale + r) * draw_pitch + (lx * gscale) * bytes;
+                if (fb_bpp == 32) {
+                    uint32_t *q = (uint32_t *)p;
+                    for (int c = 0; c < gscale; c++) q[c] = v;
+                } else {
+                    for (int c = 0; c < gscale; c++) p[c] = (uint8_t)v;
+                }
+            }
+        }
+    }
+    if (draw == back) gfx_dirty(x, y, w, h);
+}
 void gfx_bitmap(int x, int y, int w, int h, const uint8_t *pix) {
     if (!pix || w <= 0 || h <= 0) return;
     for (int j = 0; j < h; j++)
@@ -1340,13 +1388,17 @@ void gfx_hline_rgb(int x, int y, int w, uint32_t rgb) {
     if (x + w > clip_x1 + 1) w = clip_x1 + 1 - x;
     if (w <= 0) return;
     int bytes = fb_bpp / 8;
-    uint8_t *p = draw + (y * gscale) * draw_pitch + (x * gscale) * bytes;
-    if (fb_bpp == 32) {
-        uint32_t *q = (uint32_t *)p;
-        for (int i = 0; i < w * gscale; i++) q[i] = rgb;
-    } else {
-        uint8_t idx = snap_quantise(rgb);
-        for (int i = 0; i < w * gscale; i++) p[i] = idx;
+    /* A 2x logical pixel is a 2-row, 2-column block; missing the extra
+     * rows would leave every other line unpainted. */
+    for (int r = 0; r < gscale; r++) {
+        uint8_t *p = draw + (y * gscale + r) * draw_pitch + (x * gscale) * bytes;
+        if (fb_bpp == 32) {
+            uint32_t *q = (uint32_t *)p;
+            for (int i = 0; i < w * gscale; i++) q[i] = rgb;
+        } else {
+            uint8_t idx = snap_quantise(rgb);
+            for (int i = 0; i < w * gscale; i++) p[i] = idx;
+        }
     }
     if (draw == back) gfx_dirty(x, y, w, 1);
 }

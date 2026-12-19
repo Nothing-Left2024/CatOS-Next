@@ -21,8 +21,8 @@
  * any Aero-style translucency.  The guest surface inside CDE keeps its
  * own 320x200 space and is scaled into a window, so CE programs drawn
  * against the old size still render correctly. */
-#define GFX_W 640
-#define GFX_H 480
+#define GFX_W 320
+#define GFX_H 240
 
 enum gfx_color {
     GFX_BLACK = 0,   GFX_BLUE = 1,    GFX_GREEN = 2,    GFX_CYAN = 3,
@@ -120,6 +120,8 @@ void gfx_blit(const uint8_t *src, int src_pitch, int dx, int dy, int w, int h);
 /* Raw 8bpp indexed bitmaps, one byte per pixel, row-major.
  * gfx_bitmap_masked() treats palette index 0 as transparent. */
 void gfx_bitmap(int x, int y, int w, int h, const uint8_t *pix);
+void gfx_snapshot_rgb(int x, int y, int w, int h, uint32_t *out);
+void gfx_bitmap_rgb(int x, int y, int w, int h, const uint32_t *pix);
 void gfx_bitmap_masked(int x, int y, int w, int h, const uint8_t *pix);
 
 /* Read a logical rectangle of the current target back into `out`. */

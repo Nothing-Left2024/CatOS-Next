@@ -40,13 +40,13 @@
 
 /* ---- layout metrics (all derived from the compact 8x12 UI font) ---- */
 #define UI_H         12
-#define TITLE_H      20
+#define TITLE_H      15
 #define MENU_H       13
 #define STATUS_H     13
-#define TASKBAR_H    24
+#define TASKBAR_H    16
 
 #define CAP_BTN       9
-#define LIST_ROW     16
+#define LIST_ROW     12
 #define MENU_ITEM_H  13
 #define MENU_SEP_H    5
 #define WORK_H       (GFX_H - TASKBAR_H)
@@ -1609,19 +1609,19 @@ static const uint16_t cursor_art[13] = {
     0x001, 0x003, 0x007, 0x00F, 0x01F, 0x03F, 0x07F,
     0x007, 0x005, 0x00B, 0x011, 0x000, 0x000
 };
-static uint8_t cur_bg[CUR_H][CUR_W];
+static uint32_t cur_bg[CUR_H][CUR_W];
 static int cur_x, cur_y;
 
 static void cursor_hide(void) {
     if (!cur_visible) return;
-    gfx_bitmap(cur_x, cur_y, CUR_W, CUR_H, &cur_bg[0][0]);
+    gfx_bitmap_rgb(cur_x, cur_y, CUR_W, CUR_H, &cur_bg[0][0]);
     cur_visible = 0;
 }
 
 static void cursor_show(void) {
     int cx = mouse_x(), cy = mouse_y();
     cur_x = cx - 1; cur_y = cy - 1;
-    gfx_snapshot(cur_x, cur_y, CUR_W, CUR_H, &cur_bg[0][0]);
+    gfx_snapshot_rgb(cur_x, cur_y, CUR_W, CUR_H, &cur_bg[0][0]);
     cur_visible = 1;
     for (int r = 0; r < 13; r++) {
         uint16_t bits = cursor_art[r];
