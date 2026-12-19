@@ -181,6 +181,27 @@ void mm_init(uint32_t mb_info_addr) {
 
 int pfa_ready(void) { return pfa_ok; }
 
+
+/* Find npages consecutive free frames (plan A7).  Scans the bitmap
+ * linearly; for a 32 MiB arena at boot this is fast enough. */
+void *pfa_alloc_contig(uint32_t npages) {
+    if (!pfa_ok || npages == 0) return 0;
+    uint32_t limit = (phys_limit + MM_PAGE_SIZE - 1) >> MM_PAGE_SHIFT;
+    if (limit > MM_MAX_PAGES) limit = MM_MAX_PAGES;
+    uint32_t start = 0x100;               /* skip the low 1 MiB */
+    while (start + npages <= limit) {
+        uint32_t run = 0;
+        while (run < npages && !bit_get(start + run)) run++;
+        if (run == npages) {
+            for (uint32_t j = 0; j < npages; j++) bit_set(start + j);
+            pages_free -= npages;
+            pages_used += npages;
+            return (void *)(start << MM_PAGE_SHIFT);
+        }
+        start += run + 1;                 /* skip the used page too */
+    }
+    return 0;
+}
 void *pfa_alloc_at(uint32_t addr) {
     if (addr & (MM_PAGE_SIZE - 1)) return 0;
     uint32_t p = addr >> MM_PAGE_SHIFT;

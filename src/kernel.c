@@ -9,6 +9,7 @@
 #include "gdt.h"
 #include "paging.h"
 #include "time.h"
+#include "surface.h"
 #include "proc.h"
 #include "ipc.h"
 #include "auth.h"
@@ -238,6 +239,7 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
     kb_init();
     paging_init();       /* identity-map the kernel, add CR3/CR0.PG */
     (void)((int (*)(void))hpet_init)();   /* N1.1 monotonic clock (needs MMIO) */
+    surf_init(32u << 20);                 /* A7 surface arena */
     klog_add("PAGING", "identity map + CR0.PG/WP enabled");
     bootsplash_step(46, "paging");
     proc_init();         /* PIC + PIT 100 Hz, shell becomes task 0 */

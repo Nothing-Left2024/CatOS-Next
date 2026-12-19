@@ -17,6 +17,16 @@ static inline px_t px_premul(uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
 #define RGB(r,g,b)    px_premul((r),(g),(b),255)
 #define ARGB(a,r,g,b) px_premul((r),(g),(b),(a))
 
+static inline px_t blend(px_t src, px_t dst) {
+    uint32_t ia = 255u - PX_A(src);
+    if (ia == 255u) return dst;
+    if (ia == 0) return src;
+    uint32_t d = ((dst & 0x00FF00FFu) * ia >> 8) & 0x00FF00FFu;
+    uint32_t e = (((dst >> 8) & 0x00FF00FFu) * ia) & 0xFF00FF00u;
+    return src + (d | e);
+}
+
+
 /* 32bpp primitives (gfx.c) */
 void px_fill(int x, int y, int w, int h, px_t c);
 void px_blit(int dx, int dy, int w, int h, const px_t *src, int src_pitch);

@@ -29,7 +29,16 @@ stack_top:
 .section .text
 .global _start
 _start:
+    /* A4: enable SSE/SSE2 (GRUB already set CR0.PE) */
+    mov %cr0, %eax
+    and $0xFFFFFFF3, %eax   /* clear EM(bit2), TS(bit3) */
+    or  $0x2, %eax          /* set MP(bit1) */
+    mov %eax, %cr0
+    mov %cr4, %eax
+    or  $0x600, %eax        /* OSFXSR(9) | OSXMMEXCPT(10) */
+    mov %eax, %cr4
     mov $stack_top, %esp
+
 
     /* Pass multiboot info pointer (EAX) to kernel_main */
     push %ebx

@@ -30,7 +30,8 @@
 
 /* ---- physical frame allocator ---- */
 void     mm_init(uint32_t mb_info_addr);
-void    *pfa_alloc(void);           /* one zeroed? no - raw frame, may be dirty */
+void    *pfa_alloc(void);
+void    *pfa_alloc_contig(uint32_t npages);   /* contiguous run */           /* one zeroed? no - raw frame, may be dirty */
 void    *pfa_alloc0(void);          /* one zeroed frame */
 void    *pfa_alloc_at(uint32_t phys_addr);   /* exact frame, NULL if taken */
 int      pfa_free(void *addr);      /* returns frame to the pool */
