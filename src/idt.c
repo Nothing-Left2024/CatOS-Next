@@ -28,6 +28,8 @@
 #include "dpc.h"
 #include "smp.h"
 #include "ioapic.h"
+#include "vma.h"
+#include "percpu.h"
 
 /* 32-bit interrupt gate descriptor */
 typedef struct {
@@ -108,10 +110,18 @@ static frame_t *exception_dispatch(frame_t *f) {
     /* Phase 3b-2: a write to a copy-on-write page is routine, not a fault.
      * Handle it before the diagnostic channel so normal forks stay quiet;
      * a real fault still falls through to the dump below. */
-    if (f->vector == 14 && (f->cs & 3) == 3) {
-        uint32_t cow_cr2;
-        __asm__ volatile ("mov %%cr2, %0" : "=r"(cow_cr2));
-        if (proc_handle_cow_fault(cow_cr2, f->err)) return f;
+    if (f->vector == 14) {
+        uint32_t pf_cr2;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(pf_cr2));
+        if ((f->cs & 3) == 3 && proc_handle_cow_fault(pf_cr2, f->err))
+            return f;
+        /* N3.2: VMA demand paging.  Also fires for a kernel-side copy on
+         * behalf of the current process (e.g. a syscall touching a mapped
+         * but not-yet-faulted page), so do not restrict to ring 3. */
+        if (proc_current_pid() > 0) {
+            int owner = proc_mem_owner(proc_current_pid());
+            if (owner && vma_fault(owner, pf_cr2, f->err)) return f;
+        }
     }
     ser("\n[exc] vec=");   ser_dec(f->vector);
     ser(" err=");           ser_hex(f->err);
@@ -201,6 +211,20 @@ static frame_t *irq_dispatch(frame_t *f) {
     if (irq < 0 || irq >= 16) return f;
     uint64_t c0 = tsc_now();
 
+    /* N2: an AP's LAPIC timer only maintains that CPU's own counters.  It
+     * must NOT call the BSP's UP scheduler (proc_tick) or touch DPC queues,
+     * which are single-threaded BSP state. */
+    if (irq == 0 && this_cpu()->index != 0) {
+        cpu_local_t *c = this_cpu();
+        lapic_eoi();
+        c->irq_count++;
+        if (++c->timer_div >= 10u) {
+            c->timer_div = 0;
+            c->ticks++;
+        }
+        return f;
+    }
+
     if (irq == 0) {
         frame_t *ret = f;
         if (lapic_timer_active()) {
@@ -246,6 +270,10 @@ static frame_t *irq_dispatch(frame_t *f) {
 frame_t *idt_dispatch(frame_t *f) {
     if (f->vector < 32)                return exception_dispatch(f);
     if (f->vector == 0x80)             return syscall_dispatch(f);
+    if (f->vector == IPI_RESCHED_VEC || f->vector == IPI_TLB_VEC) {
+        smp_handle_ipi((int)f->vector);
+        return f;
+    }
     if (f->vector >= 32 && f->vector < 48) return irq_dispatch(f);
     return f;
 }

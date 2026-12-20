@@ -27,10 +27,25 @@
 /* Software bit (x86 AVL bit 9): the page is shared copy-on-write.  A
  * write raises #PF; proc_handle_cow_fault() then makes a private copy. */
 #define PAGE_COW     0x200u
+/* Software bit (x86 AVL bit 8): this frame belongs to the process and is
+ * freed (through the COW refcount) when the address space is torn down.
+ * MMIO/DMA scratch mappings are present but deliberately lack this bit so
+ * a walk never hands a device BAR or kernel-heap frame to page_put(). */
+#define PAGE_OWNED   0x100u
 
 #define USER_BASE       0x2000000u        /* CE_LOAD_BASE */
-#define USER_WINDOW     0x00400000u       /* one page table covers 4 MiB */
+/* Legacy low window: image, heap, stacks, syscall stubs.  Kept at the same
+ * address/size so every existing .ce binary loads unchanged. */
+#define USER_WINDOW     0x00400000u       /* 4 MiB */
 #define USER_LIMIT      (USER_BASE + USER_WINDOW)
+/* N3.1: 1 GiB extended user window, placed above the 512 MiB kernel identity
+ * map.  The kernel accesses page frames and the kernel heap through their
+ * identity address, so giving user mappings those same low VAs would alias
+ * kernel objects; the high window is private to processes and is where the
+ * VMA / mmap allocator hands out demand-paged memory. */
+#define USER_HIGH_BASE   0x40000000u      /* PDE 256 */
+#define USER_HIGH_WINDOW 0x40000000u      /* 1 GiB */
+#define USER_HIGH_LIMIT  (USER_HIGH_BASE + USER_HIGH_WINDOW)
 #define USER_STUB       0x23FF000u        /* last page: syscall trampolines */
 #define USER_EXIT_STUB  0x23FFF00u        /* "exit(0)" trampoline */
 #define USER_STACK_TOP  0x2388000u
@@ -60,8 +75,18 @@ uint32_t paging_new_pd(uint32_t *pt_out);
 void     paging_free_pd(uint32_t pd_phys);
 
 /* Map one page inside the user window of `pd`.  vaddr/phys must be 4 KiB
- * aligned and vaddr must lie in [USER_BASE, USER_LIMIT). */
+ * aligned and vaddr must lie in [USER_BASE, USER_LIMIT).
+ * The page table covering vaddr is allocated on demand (N3.1). */
 int      paging_map(uint32_t pd_phys, uint32_t vaddr, uint32_t phys, uint32_t flags);
+
+/* Clear one present user PTE; returns the old PTE value (0 when it was
+ * already absent) so the caller can inspect PAGE_OWNED and free the frame. */
+uint32_t paging_unmap(uint32_t pd_phys, uint32_t vaddr);
+
+/* Update the RW bit of an already-present user PTE (N3.3 mprotect).
+ * COW pages keep RW clear so the write still takes the COW path.
+ * Returns 0 on success (including "was not present"), -1 on bad input. */
+int      paging_set_user_prot(uint32_t pd_phys, uint32_t vaddr, int writable);
 
 /* Is `vaddr` inside the per-process user window? */
 int      paging_is_user(uint32_t vaddr);

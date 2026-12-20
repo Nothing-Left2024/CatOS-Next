@@ -57,37 +57,57 @@ void paging_switch(uint32_t pd_phys) {
 }
 
 uint32_t paging_new_pd(uint32_t *pt_out) {
+    /* N3.1: only the page directory is allocated here.  Page tables for the
+     * low + high user windows are created on demand by paging_map(), so a
+     * fresh process costs 4 KiB instead of pre-allocating 1 MiB of tables. */
     uint32_t *pd = (uint32_t *)pfa_alloc0();
-    uint32_t *pt = (uint32_t *)pfa_alloc0();
-    if (!pd || !pt) {
-        if (pd) pfa_free(pd);
-        if (pt) pfa_free(pt);
-        return 0;
-    }
+    if (!pd) return 0;
     /* share every kernel mapping (U/S=0 keeps ring 3 out) */
     for (uint32_t i = 0; i < PD_ENTRIES; i++) pd[i] = kernel_pd[i];
-    /* private window over USER_BASE */
-    pd[USER_BASE >> 22] = (uint32_t)pt | PAGE_PRESENT | PAGE_RW | PAGE_USER;
-    if (pt_out) *pt_out = (uint32_t)pt;
+    /* The low window overlaps the kernel identity map at PDE 8 (32..36 MiB,
+     * reserved in mm.c); drop that supervisor mapping so paging_map() can
+     * install the process-private PT.  High-window PDEs are already zero. */
+    pd[USER_BASE >> 22] = 0;
+    for (uint32_t idx = USER_HIGH_BASE >> 22;
+         idx <= (USER_HIGH_LIMIT - 1u) >> 22; idx++)
+        pd[idx] = 0;
+    if (pt_out) *pt_out = 0;
     return (uint32_t)pd;
 }
 
 void paging_free_pd(uint32_t pd_phys) {
     if (!pd_phys || pd_phys == (uint32_t)&kernel_pd[0]) return;
     uint32_t *pd = (uint32_t *)pd_phys;
-    uint32_t pt = pd[USER_BASE >> 22] & 0xFFFFF000u;
-    /* the PT may have been shared with no one; release it, then the PD */
-    if (pt && pt != (uint32_t)&kernel_pts[USER_BASE >> 22][0]) pfa_free((void *)pt);
+    for (uint32_t idx = 0; idx < PD_ENTRIES; idx++) {
+        uint32_t pde = pd[idx];
+        if (!(pde & PAGE_PRESENT) || !(pde & PAGE_USER)) continue;
+        uint32_t pt = pde & 0xFFFFF000u;
+        if (pt) pfa_free((void *)pt);
+        pd[idx] = 0;
+    }
     pfa_free((void *)pd);
+}
+
+static int paging_user_va(uint32_t vaddr) {
+    return (vaddr >= USER_BASE && vaddr < USER_LIMIT) ||
+           (vaddr >= USER_HIGH_BASE && vaddr < USER_HIGH_LIMIT);
 }
 
 int paging_map(uint32_t pd_phys, uint32_t vaddr, uint32_t phys, uint32_t flags) {
     if (!pd_phys) return -1;
-    if (vaddr < USER_BASE || vaddr >= USER_LIMIT) return -1;
+    if (!paging_user_va(vaddr)) return -1;
     if ((vaddr | phys) & (MM_PAGE_SIZE - 1)) return -1;
     uint32_t *pd = (uint32_t *)pd_phys;
-    uint32_t pde = pd[USER_BASE >> 22];
-    if (!(pde & PAGE_PRESENT)) return -1;
+    uint32_t idx = vaddr >> 22;
+    uint32_t pde = pd[idx];
+    if (!(pde & PAGE_PRESENT)) {
+        uint32_t *npt = (uint32_t *)pfa_alloc0();
+        if (!npt) return -1;
+        pd[idx] = (uint32_t)npt | PAGE_PRESENT | PAGE_RW | PAGE_USER;
+        pde = pd[idx];
+    } else if (!(pde & PAGE_USER)) {
+        return -1;                   /* never overwrite a kernel PDE */
+    }
     uint32_t *pt = (uint32_t *)(pde & 0xFFFFF000u);
     pt[(vaddr >> 12) & 0x3FF] = (phys & 0xFFFFF000u) | (flags & 0xFFFu) | PAGE_PRESENT;
     /* the TLB may hold a stale entry for this page in the current space */
@@ -97,8 +117,42 @@ int paging_map(uint32_t pd_phys, uint32_t vaddr, uint32_t phys, uint32_t flags) 
     return 0;
 }
 
+uint32_t paging_unmap(uint32_t pd_phys, uint32_t vaddr) {
+    if (!pd_phys || !paging_user_va(vaddr)) return 0;
+    uint32_t *pd = (uint32_t *)pd_phys;
+    uint32_t pde = pd[vaddr >> 22];
+    if (!(pde & PAGE_PRESENT) || !(pde & PAGE_USER)) return 0;
+    uint32_t *pt = (uint32_t *)(pde & 0xFFFFF000u);
+    uint32_t i = (vaddr >> 12) & 0x3FF;
+    uint32_t old = pt[i];
+    if (!(old & PAGE_PRESENT)) return 0;
+    pt[i] = 0;
+    if (pd_phys == current_pd)
+        __asm__ volatile ("invlpg (%0)" : : "r"(vaddr) : "memory");
+    return old;
+}
+
+int paging_set_user_prot(uint32_t pd_phys, uint32_t vaddr, int writable) {
+    if (!pd_phys || !paging_user_va(vaddr)) return -1;
+    uint32_t *pd = (uint32_t *)pd_phys;
+    uint32_t pde = pd[vaddr >> 22];
+    if (!(pde & PAGE_PRESENT) || !(pde & PAGE_USER)) return 0;  /* not mapped */
+    uint32_t *pt = (uint32_t *)(pde & 0xFFFFF000u);
+    uint32_t i = (vaddr >> 12) & 0x3FF;
+    uint32_t pte = pt[i];
+    if (!(pte & PAGE_PRESENT)) return 0;
+    uint32_t nw = (writable && !(pte & PAGE_COW)) ? PAGE_RW : 0;
+    uint32_t np = (pte & ~PAGE_RW) | nw;
+    if (np != pte) {
+        pt[i] = np;
+        if (pd_phys == current_pd)
+            __asm__ volatile ("invlpg (%0)" : : "r"(vaddr) : "memory");
+    }
+    return 0;
+}
+
 int paging_is_user(uint32_t vaddr) {
-    return vaddr >= USER_BASE && vaddr < USER_LIMIT;
+    return paging_user_va(vaddr);
 }
 
 uint32_t paging_virt_to_phys(uint32_t pd_phys, uint32_t vaddr) {

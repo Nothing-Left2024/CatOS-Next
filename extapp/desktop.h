@@ -41,7 +41,8 @@
 #define FS_NAME   44
 #define PATH_MAX  128
 #define TERM_MAX  24
-#define TERM_COLS 36
+#define TERM_COLS 72
+#define CHAR_W     4      /* logical width of one UI glyph (8x12 @ 2x) */
 #define SHELL_OUT 4096
 #define HIST_MAX  16
 #define ED_LINES  64

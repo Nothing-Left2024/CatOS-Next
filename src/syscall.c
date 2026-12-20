@@ -28,9 +28,8 @@
 extern uint32_t sys_call6(void *fn, uint32_t *args);
 extern uint32_t sys_call8(void *fn, uint32_t *args);
 
-/* per-process user heap: bump allocator inside the private window */
+/* per-process user heap: first-fit free-list inside the private window */
 static uint32_t user_alloc(uint32_t size) {
-    extern void *proc_user_alloc(uint32_t);
     return (uint32_t)proc_user_alloc(size);
 }
 
@@ -112,7 +111,7 @@ frame_t *syscall_dispatch(frame_t *f) {
         return f;
     }
     if ((int)nr == idx_free) {
-        /* bump allocator: memory is returned when the process exits */
+        proc_user_free((void *)args[0]);
         f->eax = 0;
         return f;
     }

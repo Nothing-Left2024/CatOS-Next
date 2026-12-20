@@ -39,14 +39,14 @@ static char ed_file[8192];       /* one synchronous file read / write */
 /* ------------------------------------------------------------------ */
 
 static int ed_rows(void) {
-    int r = (ed_ch - 4) / 12;
+    int r = (ed_ch - 4) / 9;
     if (r < 1) r = 1;
     if (r > ED_LINES) r = ED_LINES;
     return r;
 }
 
 static int ed_vis_cols(void) {
-    int c = (ed_cw - 8) / 8;
+    int c = (ed_cw - 8) / CHAR_W;
     if (c < 1) c = 1;
     if (c > ED_COLS) c = ED_COLS;
     return c;
@@ -85,12 +85,12 @@ void ed_render(void) {
         for (int c = ed_left; c < ed_left + cols && ed_lines[ln][c]; c++)
             tmp[n++] = ed_lines[ln][c];
         tmp[n] = 0;
-        if (n) api->gfx_text(4, 2 + r * 12, CDE_BLACK, tmp);
+        if (n) api->gfx_text(4, 2 + r * 9, CDE_BLACK, tmp);
     }
-    int cy = 2 + (ed_cy - ed_top) * 12;
-    int cx = 4 + (ed_cx - ed_left) * 8;
+    int cy = 2 + (ed_cy - ed_top) * 9;
+    int cx = 4 + (ed_cx - ed_left) * CHAR_W;
     if (cy >= 0 && cy < ed_ch - 2)
-        api->gfx_vline(cx, cy, 12, CDE_BLACK);
+        api->gfx_vline(cx, cy, 9, CDE_BLACK);
     api->cde_win_end();
     api->cde_redraw();
 }

@@ -113,6 +113,19 @@ int      proc_thread_count(int tgid);
  * when this was not a COW fault (caller falls through to kill/panic). */
 int      proc_handle_cow_fault(uint32_t cr2, uint32_t err);
 
+/* ---- N3: per-process memory helpers (keyed by the memory owner = tgid) ---- */
+int      proc_mem_owner(int pid);           /* tgid for threads, pid otherwise */
+int      proc_map_user_page(int owner_pid, uint32_t va, int writable);
+void     proc_unmap_user_range(int owner_pid, uint32_t start, uint32_t end);
+void     proc_protect_user_range(int owner_pid, uint32_t start, uint32_t end,
+                                 int writable);
+/* N3.4: real first-fit user heap with free/recycling (replaces the bump
+ * allocator for the CE alloc/free syscalls). */
+void    *proc_user_alloc(uint32_t size);
+void     proc_user_free(void *p);
+uint32_t proc_user_heap_used(int owner_pid);
+uint32_t proc_user_heap_total(int owner_pid);
+
 /* ---- called from the interrupt/syscall front end ------------------ */
 frame_t *proc_tick(frame_t *f);                       /* PIT */
 frame_t *proc_exit_current(frame_t *f, int code);     /* exit() syscall */

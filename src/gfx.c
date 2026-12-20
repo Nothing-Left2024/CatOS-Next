@@ -224,6 +224,7 @@ static const uint8_t pal16[16][3] = {
 };
 
 extern const uint8_t gfx_font8[95][8];
+extern const uint8_t gfx_font_ui[95][12];   /* 8x12 high-res UI face (N/UI) */
 
 uint8_t *gfx_fb(void) { return (uint8_t *)fb; }
 int      gfx_pitch(void) { return pitch; }
@@ -734,7 +735,7 @@ static void build_runtime_font(void) {
 
 }
 
-int gfx_text_height(void) { return UI_FONT_H; }
+int gfx_text_height(void) { return GFX_GLYPH_H; }
 
 int gfx_enter_mode13h(void) {
     gfx_trace("pre");
@@ -1219,23 +1220,56 @@ void gfx_fill_circle(int cx, int cy, int r, uint8_t color) {
     }
 }
 
-/* ---- 8x8 bitmap text ---------------------------------------------- */
+/* ---- high-resolution UI text (N/UI) ---------------------------------
+ * The 8x12 face is drawn at 1 physical pixel per glyph bit: at gscale=2 an
+ * 8-pixel glyph is 4 logical pixels wide, so text stays crisp instead of
+ * being expanded into 16x20 blocks.  At gscale=1 (legacy VGA fallback) the
+ * same glyph is downsampled 2x2 to 4x6 logical pixels so layout metrics
+ * remain identical in both modes. */
+static void px_put_phys(int px, int py, uint8_t color) {
+    int minx = clip_x0 * gscale, maxx = (clip_x1 + 1) * gscale;
+    int miny = clip_y0 * gscale, maxy = (clip_y1 + 1) * gscale;
+    if (px < minx || px >= maxx || py < miny || py >= maxy) return;
+    if (fb_bpp == 32) {
+        uint32_t *row = (uint32_t *)(draw + (uint32_t)py * (uint32_t)draw_pitch);
+        row[px] = pal32[color & 15];
+    } else {
+        draw[(uint32_t)py * (uint32_t)draw_pitch + (uint32_t)px] = color;
+    }
+}
 
 void gfx_text(int x, int y, uint8_t color, const char *s) {
     if (!s) return;
+    int n = 0;
+    while (s[n]) n++;
+    if (n <= 0) return;
+    if (draw == back) dirty_touch(x, y, n * GFX_GLYPH_W, GFX_GLYPH_H);
     int cx = x;
     while (*s) {
         unsigned char c = (unsigned char)*s++;
-        if (c >= 32 && c <= 126) {
-            for (int row = 0; row < UI_FONT_H; row++) {
-                uint8_t bits = ui_font_ok ? ui_font[c - 32][row]
-                             : (row < 8 ? gfx_font8[c - 32][row] : 0);
+        const uint8_t *g = (c >= 32 && c <= 126) ? gfx_font_ui[c - 32]
+                                                 : gfx_font_ui[0];
+        if (gscale >= 2) {
+            int px = cx * gscale, py = y * gscale;
+            for (int row = 0; row < 12; row++) {
+                uint8_t bits = g[row];
+                if (!bits) continue;
                 for (int col = 0; col < 8; col++)
-                    if (bits & (1 << col))
-                        gfx_pixel(cx + col, y + row, color);
+                    if (bits & (1u << col))
+                        px_put_phys(px + col, py + row, color);
+            }
+        } else {
+            /* legacy 1x fallback: 2x2 block OR downsample to 4x6 */
+            for (int row = 0; row < 6; row++) {
+                uint8_t b0 = g[row * 2], b1 = g[row * 2 + 1];
+                for (int col = 0; col < 4; col++) {
+                    uint8_t mask = (uint8_t)(3u << (col * 2));
+                    if ((b0 & mask) || (b1 & mask))
+                        px_put_phys(cx + col, y + row, color);
+                }
             }
         }
-        cx += 8;
+        cx += GFX_GLYPH_W;
     }
 }
 
@@ -1243,7 +1277,7 @@ int gfx_text_width(const char *s) {
     if (!s) return 0;
     int n = 0;
     while (*s++) n++;
-    return n * 8;
+    return n * GFX_GLYPH_W;
 }
 
 /* ---- 8x8 UI font --------------------------------------------------
@@ -1489,6 +1523,86 @@ void px_round_rect(int x, int y, int w, int h, int r, px_t c) {
         }
     }
 }
+/* ---- Aero glass (UI pass) -------------------------------------------
+ * Separable 5x5 box blur of the pixels already behind a title bar, then an
+ * Aero tint blend and a top-down sheen.  Physical pixels: works on the
+ * 32bpp back buffer (or any 32bpp target); 8bpp falls back to a tint. */
+#define GLASS_MAX_W 640
+#define GLASS_MAX_H 32
+static uint32_t glass_a[GLASS_MAX_W * GLASS_MAX_H];
+static uint32_t glass_b[GLASS_MAX_W * GLASS_MAX_H];
+
+void px_glass_rect(int x, int y, int w, int h, uint32_t tint_rgb, int strength) {
+    if (!gfx_on || w <= 0 || h <= 0) return;
+    if (x < clip_x0) { w -= clip_x0 - x; x = clip_x0; }
+    if (y < clip_y0) { h -= clip_y0 - y; y = clip_y0; }
+    if (x + w > clip_x1 + 1) w = clip_x1 + 1 - x;
+    if (y + h > clip_y1 + 1) h = clip_y1 + 1 - y;
+    if (w <= 0 || h <= 0) return;
+    if (strength < 0) strength = 0;
+    if (strength > 255) strength = 255;
+    uint32_t tr = (tint_rgb >> 16) & 255u;
+    uint32_t tg = (tint_rgb >> 8) & 255u;
+    uint32_t tb = tint_rgb & 255u;
+    dirty_touch(x, y, w, h);
+    if (fb_bpp != 32) {
+        uint8_t idx = snap_quantise(ARGB(strength, tr, tg, tb));
+        for (int r = 0; r < h * gscale; r++) {
+            uint8_t *p = draw + (uint32_t)(y * gscale + r) * (uint32_t)draw_pitch +
+                         (uint32_t)(x * gscale);
+            for (int i = 0; i < w * gscale; i++) p[i] = idx;
+        }
+        return;
+    }
+    int px0 = x * gscale, py0 = y * gscale;
+    int pw = w * gscale, ph = h * gscale;
+    if (pw <= 0 || ph <= 0) return;
+    if (pw > GLASS_MAX_W || ph > GLASS_MAX_H) {
+        px_fill(x, y, w, h, ARGB(strength, tr, tg, tb));
+        return;
+    }
+    for (int yy = 0; yy < ph; yy++) {
+        uint32_t *row = (uint32_t *)(draw + (uint32_t)(py0 + yy) * (uint32_t)draw_pitch) + px0;
+        for (int xx = 0; xx < pw; xx++) glass_a[yy * pw + xx] = row[xx];
+    }
+    const int R = 2;
+    for (int yy = 0; yy < ph; yy++) {
+        for (int xx = 0; xx < pw; xx++) {
+            uint32_t r = 0, g = 0, b = 0;
+            for (int d = -R; d <= R; d++) {
+                int sx = xx + d;
+                if (sx < 0) sx = 0;
+                if (sx >= pw) sx = pw - 1;
+                uint32_t c = glass_a[yy * pw + sx];
+                r += (c >> 16) & 255u; g += (c >> 8) & 255u; b += c & 255u;
+            }
+            glass_b[yy * pw + xx] = ((r / 5u) << 16) | ((g / 5u) << 8) | (b / 5u);
+        }
+    }
+    for (int yy = 0; yy < ph; yy++) {
+        uint32_t gloss = (uint32_t)((ph - 1 - yy) * 28 / (ph > 1 ? ph : 1));
+        uint32_t *row = (uint32_t *)(draw + (uint32_t)(py0 + yy) * (uint32_t)draw_pitch) + px0;
+        for (int xx = 0; xx < pw; xx++) {
+            uint32_t r = 0, g = 0, b = 0;
+            for (int d = -R; d <= R; d++) {
+                int sy = yy + d;
+                if (sy < 0) sy = 0;
+                if (sy >= ph) sy = ph - 1;
+                uint32_t c = glass_b[sy * pw + xx];
+                r += (c >> 16) & 255u; g += (c >> 8) & 255u; b += c & 255u;
+            }
+            r /= 5u; g /= 5u; b /= 5u;
+            r = (r * (uint32_t)(255 - strength) + tr * (uint32_t)strength) / 255u;
+            g = (g * (uint32_t)(255 - strength) + tg * (uint32_t)strength) / 255u;
+            b = (b * (uint32_t)(255 - strength) + tb * (uint32_t)strength) / 255u;
+            r += ((255u - r) * gloss) / 255u;
+            g += ((255u - g) * gloss) / 255u;
+            b += ((255u - b) * gloss) / 255u;
+            row[xx] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
 void px_get(int x, int y, px_t *out) {
     if (!out) return;
     *out = 0;

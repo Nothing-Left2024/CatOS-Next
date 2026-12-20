@@ -362,11 +362,23 @@ typedef struct catos_api {
     void     (*cde_desk_clear)(void);
     int      (*fs_chdir)(const char *path);
     void     (*fs_volume_name)(char *out, int max);
+
+    /* API 2.27: demand-paged anonymous memory in the 1 GiB window.
+     * 1=read, 2=write; flags bit0 = anonymous. Returns 0 on failure. */
+    unsigned int (*mmap)(unsigned int addr_hint, unsigned int len,
+                         int prot, int flags);
+    int      (*munmap)(unsigned int addr, unsigned int len);
+    int      (*mprotect)(unsigned int addr, unsigned int len, int prot);
 } catos_api_t;
+
+#define CE_PROT_READ   1
+#define CE_PROT_WRITE  2
+#define CE_MAP_ANON    1
+#define CE_MAP_FIXED   0x10
 
 /* Must match include/ce.h and CE_API_SLOTS; the kernel asserts this at
  * compile time so a forgotten member cannot fail silently at runtime. */
-#define CE_ABI_SLOTS 188
+#define CE_ABI_SLOTS 191
 
 /* the kernel overwrites this slot before entry; declare it in each app */
 extern catos_api_t *__ce_api;

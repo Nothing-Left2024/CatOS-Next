@@ -38,17 +38,18 @@
 #include "proc.h"
 
 
-/* ---- layout metrics (all derived from the compact 8x12 UI font) ---- */
-#define UI_H         12
-#define TITLE_H      15
-#define MENU_H       13
-#define STATUS_H     13
-#define TASKBAR_H    16
+/* ---- layout metrics (compact, tuned for the 8x12 physical UI font,
+ * i.e. a 4x6 logical cell on the 640x480 2x desktop) ---- */
+#define UI_H          9
+#define TITLE_H      12
+#define MENU_H       10
+#define STATUS_H     10
+#define TASKBAR_H    14
 
 #define CAP_BTN       9
 #define LIST_ROW     12
-#define MENU_ITEM_H  13
-#define MENU_SEP_H    5
+#define MENU_ITEM_H  10
+#define MENU_SEP_H    4
 #define WORK_H       (GFX_H - TASKBAR_H)
 
 /* ---- tiny strings --------------------------------------------------- */
@@ -71,10 +72,10 @@ static void c_uint(char *d, int v, int max) {
     d[i] = 0;
 }
 
-/* clipped text (8 px per glyph): truncate with ".." when it does not fit */
+/* clipped text (GFX_GLYPH_W logical px per glyph): truncate with ".." */
 static void text_clip(int x, int y, int maxw, uint8_t color, const char *s) {
     if (!s) return;
-    int fit = maxw / 8;
+    int fit = maxw / GFX_GLYPH_W;
     if (fit <= 0) return;
     int n = c_len(s);
     if (n <= fit) { gfx_text(x, y, color, s); return; }
@@ -433,13 +434,13 @@ static void paint_button(cde_widget_t *w) {
         gfx_hline(w->x + 1, w->y + 1, w->w - 2, GFX_BLUE);
     }
     int avail = w->w - 6;
-    int fit = avail / 8;
+    int fit = avail / GFX_GLYPH_W;
     if (fit < 1) fit = 1;
     int tw = gfx_text_width(w->label);
-    if (tw > avail) tw = fit * 8;
+    if (tw > avail) tw = fit * GFX_GLYPH_W;
     int tx = w->x + (w->w - tw) / 2;
     if (tx < w->x + 2) tx = w->x + 2;
-    int ty = w->y + (w->h - UI_H) / 2;
+    int ty = w->y + (w->h - GFX_GLYPH_H) / 2;
     text_clip(tx, ty, w->x + w->w - 2 - tx, tc, w->label);
     if (focus_widget == w->id) {
         /* inner focus frame: a dotted underline used to cut through the
@@ -475,7 +476,7 @@ static void list_row_text(int x, int y, int maxw, int term, uint8_t fg,
     const char *rest = term ? term_prompt_split(s) : 0;
     if (!rest) { text_clip(x, y, maxw, fg, s); return; }
     int pn = (int)(rest - s);
-    if (pn * 8 > maxw - 8) {          /* no room for the command: green only */
+    if (pn * GFX_GLYPH_W > maxw - GFX_GLYPH_W) { /* no room for command */
         text_clip(x, y, maxw, GFX_LGREEN, s);
         return;
     }
@@ -484,7 +485,7 @@ static void list_row_text(int x, int y, int maxw, int term, uint8_t fg,
     for (int i = 0; i < pn; i++) pb[i] = s[i];
     pb[pn] = 0;
     gfx_text(x, y, GFX_LGREEN, pb);
-    text_clip(x + pn * 8, y, maxw - pn * 8, fg, rest);
+    text_clip(x + pn * GFX_GLYPH_W, y, maxw - pn * GFX_GLYPH_W, fg, rest);
 }
 
 /* A 10x10 row icon for file lists.  Directories are marked by a trailing
@@ -561,9 +562,9 @@ static void paint_list(cde_widget_t *w) {
         int tx = term ? w->x + 3 : w->x + 19;
         int tw = term ? inner_w - 4 : inner_w - 20;
         if (selected) {
-            text_clip(tx, ry + 1, tw, GFX_WHITE, s);
+            text_clip(tx, ry + 3, tw, GFX_WHITE, s);
         } else {
-            list_row_text(tx, ry + 1, tw, term, ink, s);
+            list_row_text(tx, ry + 3, tw, term, ink, s);
         }
     }
     if (w->list_n == 0)
@@ -611,14 +612,14 @@ static void paint_edit(cde_widget_t *w) {
         int px = 0;
         gfx_fill_rect(w->x, w->y, w->w, w->h, GFX_DARKGREY);
         gfx_fill_rect(w->x + 1, w->y + 1, w->w - 2, w->h - 2, GFX_BLACK);
-        int ty = w->y + (w->h - UI_H) / 2;
+        int ty = w->y + (w->h - GFX_GLYPH_H) / 2;
         if (w->label[0]) {
             gfx_text(w->x + 3, ty, GFX_LGREEN, w->label);
             px = gfx_text_width(w->label);
         }
         text_clip(w->x + 3 + px, ty, w->w - 6 - px, GFX_WHITE, w->text);
         if (focus_widget == w->id) {
-            int cx = w->x + 3 + px + w->caret * 8;
+            int cx = w->x + 3 + px + w->caret * GFX_GLYPH_W;
             if (cx > w->x + w->w - 3) cx = w->x + w->w - 3;
             gfx_vline(cx, w->y + 3, w->h - 6, GFX_LGREEN);
         }
@@ -627,17 +628,17 @@ static void paint_edit(cde_widget_t *w) {
     gfx_fill_rect(w->x, w->y, w->w, w->h, GFX_GREY);
     gfx_rect(w->x, w->y, w->w, w->h, GFX_BLACK);
     gfx_fill_rect(w->x + 1, w->y + 1, w->w - 2, w->h - 2, GFX_WHITE);
-    int ty = w->y + (w->h - UI_H) / 2;
+    int ty = w->y + (w->h - GFX_GLYPH_H) / 2;
     text_clip(w->x + 3, ty, w->w - 6, GFX_BLACK, w->text);
     if (focus_widget == w->id) {
-        int cx = w->x + 3 + w->caret * 8;
+        int cx = w->x + 3 + w->caret * GFX_GLYPH_W;
         if (cx > w->x + w->w - 3) cx = w->x + w->w - 3;
         gfx_vline(cx, w->y + 3, w->h - 6, GFX_BLACK);
     }
 }
 
 static void paint_check(cde_widget_t *w, int radio) {
-    int box = UI_H - 5;
+    int box = 7;
     int by = w->y + (w->h - box) / 2;
     int bx = w->x;
     uint8_t bg = (w->win >= 0) ? GFX_WHITE : GFX_DARKGREY;
@@ -652,11 +653,11 @@ static void paint_check(cde_widget_t *w, int radio) {
         gfx_fill_rect(bx, by, box, box, GFX_WHITE);
         gfx_rect(bx, by, box, box, GFX_BLACK);
         if (w->checked) {
-            gfx_line(bx + 2, by + 4, bx + 4, by + 6, GFX_BLACK);
-            gfx_line(bx + 4, by + 6, bx + 7, by + 2, GFX_BLACK);
+            gfx_line(bx + 1, by + 3, bx + 3, by + 5, GFX_BLACK);
+            gfx_line(bx + 3, by + 5, bx + 6, by + 1, GFX_BLACK);
         }
     }
-    text_clip(w->x + 13, w->y + (w->h - UI_H) / 2, w->w - 13, GFX_BLACK,
+    text_clip(w->x + 13, w->y + (w->h - GFX_GLYPH_H) / 2, w->w - 13, GFX_BLACK,
               w->label);
 }
 
@@ -693,8 +694,9 @@ static void paint_widget(cde_widget_t *w) {
     case CDE_W_BUTTON:   paint_button(w); break;
     case CDE_W_LIST:     paint_list(w); break;
     case CDE_W_LABEL:
-        text_clip(w->x, w->y, w->w > 0 ? w->w : GFX_W, (uint8_t)w->color,
-                  w->label);
+        text_clip(w->x, w->y + (w->h > GFX_GLYPH_H
+                               ? (w->h - GFX_GLYPH_H) / 2 : 0),
+                  w->w > 0 ? w->w : GFX_W, (uint8_t)w->color, w->label);
         break;
     case CDE_W_CHECK:    paint_check(w, 0); break;
     case CDE_W_RADIO:    paint_check(w, 1); break;
@@ -742,12 +744,12 @@ static int menu_label_w(const char *s) {
         if (*s == '&' && s[1]) s++;
         n++;
     }
-    return n * 8;
+    return n * GFX_GLYPH_W;
 }
 
 static void menu_label(int x, int y, int maxw, uint8_t color, const char *s) {
     if (!s) return;
-    int fit = maxw / 8;
+    int fit = maxw / GFX_GLYPH_W;
     if (fit <= 0) return;
     int vis = 0;
     for (const char *q = s; *q; q++) if (*q != '&') vis++;
@@ -758,13 +760,13 @@ static void menu_label(int x, int y, int maxw, uint8_t color, const char *s) {
         if (*s == '&' && s[1]) { accel = 1; continue; }
         char b[2] = { *s, 0 };
         gfx_text(cx, y, color, b);
-        if (accel) { gfx_hline(cx, y + 11, 8, color); accel = 0; }
-        cx += 8;
+        if (accel) { gfx_hline(cx, y + GFX_GLYPH_H, GFX_GLYPH_W, color); accel = 0; }
+        cx += GFX_GLYPH_W;
         drawn++;
     }
     if (trunc) {
         int dots = fit - show;
-        for (int d = 0; d < dots; d++, cx += 8) {
+        for (int d = 0; d < dots; d++, cx += GFX_GLYPH_W) {
             char b[2] = { '.', 0 };
             gfx_text(cx, y, color, b);
         }
@@ -794,9 +796,9 @@ static void paint_menubar(cde_win_t *w, int fw) {
         w->menu_x[i] = tx;
         if (i == w->open_menu) {
             gfx_fill_rect(tx, y + 1, tw, MENU_H - 1, GFX_BLUE);
-            menu_label(tx + 5, y + 1, tw - 8, GFX_WHITE, w->menu_t[i]);
+            menu_label(tx + 5, y + 2, tw - 8, GFX_WHITE, w->menu_t[i]);
         } else {
-            menu_label(tx + 5, y + 1, tw - 8, GFX_BLACK, w->menu_t[i]);
+            menu_label(tx + 5, y + 2, tw - 8, GFX_BLACK, w->menu_t[i]);
         }
         tx += tw;
     }
@@ -863,7 +865,7 @@ static void paint_dropdown(cde_win_t *w) {
             gfx_line(mx + 4, y + 4, mx + 6, y + 6, tc);
             gfx_line(mx + 6, y + 6, mx + 9, y + 2, tc);
         }
-        menu_label(mx + 13, y + 1, mw - 16, tc,
+        menu_label(mx + 13, y + 2, mw - 16, tc,
                    w->mi[w->open_menu][i].label);
         y += MENU_ITEM_H;
     }
@@ -917,25 +919,19 @@ static void paint_win_frame(cde_win_t *w) {
 
     /* frame + caption */
     if (gfx_bpp() == 32 && !w->guest) {
-        /* Aero glass: paint directly over what is already on the back buffer
-         * (wallpaper gradient or a lower window).  Do NOT fill the frame with
-         * an opaque colour first -- that would make the translucency blend
-         * against black instead of the desktop. */
-        if (r) {
-            px_round_rect(w->x, w->y, fw, fh, r, ARGB(150, 20, 40, 72));
-            px_round_rect(w->x + 1, w->y + 1, w->cw, TITLE_H + r,
-                          r > 1 ? r - 1 : 1,
-                          active ? ARGB(195, 80, 140, 210) : ARGB(150, 90, 105, 130));
-        } else {
-            px_fill(w->x, w->y, fw, fh, ARGB(150, 20, 40, 72));
-            px_fill(w->x + 1, w->y + 1, w->cw, TITLE_H,
-                    active ? ARGB(195, 80, 140, 210) : ARGB(150, 90, 105, 130));
-        }
-        /* top gloss highlight + subtle side/bottom edge */
-        px_fill(w->x + 3, w->y + 1 + (r ? 1 : 0), fw - 6, 1,
-                ARGB(125, 255, 255, 255));
-        px_fill(w->x, w->y + (r ? 2 : 1), 1, fh - (r ? 4 : 2), ARGB(90, 0, 0, 0));
-        px_fill(w->x + fw - 1, w->y + (r ? 2 : 1), 1, fh - (r ? 4 : 2), ARGB(90, 0, 0, 0));
+        /* Aero glass: translucent frame, then a caption bar whose backdrop
+         * (wallpaper / lower window already on the back buffer) is blurred
+         * by px_glass_rect() and blended with an Aero blue tint + sheen. */
+        if (r) px_round_rect(w->x, w->y, fw, fh, r, ARGB(150, 18, 36, 68));
+        else   px_fill(w->x, w->y, fw, fh, ARGB(150, 18, 36, 68));
+        uint32_t tint = active ? 0x4A86CEu : 0x606C80u;
+        px_glass_rect(w->x + 1, w->y + 1, w->cw, TITLE_H, tint,
+                      active ? 140 : 104);
+        /* bright top rim + caption divider + subtle side/bottom edge */
+        px_fill(w->x + 3, w->y + 1, fw - 6, 1, ARGB(135, 255, 255, 255));
+        px_fill(w->x + 1, w->y + 1 + TITLE_H, w->cw, 1, ARGB(110, 8, 20, 40));
+        px_fill(w->x, w->y + (r ? 2 : 1), 1, fh - (r ? 4 : 2), ARGB(95, 0, 0, 0));
+        px_fill(w->x + fw - 1, w->y + (r ? 2 : 1), 1, fh - (r ? 4 : 2), ARGB(95, 0, 0, 0));
         px_fill(w->x + (r ? 2 : 1), w->y + fh - 1, fw - (r ? 4 : 2), 1, ARGB(110, 0, 0, 0));
     } else if (r) {
         gfx_fill_round_rect(w->x, w->y, fw, fh, r, GFX_BLACK);
@@ -966,7 +962,7 @@ static void paint_win_frame(cde_win_t *w) {
 
     /* title text, clipped so it never runs under the buttons */
     int tw = bx - (w->x + 4) - 2;
-    text_clip(w->x + 4, w->y + 2, tw,
+    text_clip(w->x + 4, w->y + 1 + (TITLE_H - GFX_GLYPH_H) / 2, tw,
               (active || gfx_bpp() == 32) ? GFX_WHITE : GFX_BLACK,
               w->title[0] ? w->title : "window");
 
@@ -982,7 +978,7 @@ static void paint_win_frame(cde_win_t *w) {
         int sy = cy + w->ch;
         gfx_fill_rect(cx, sy, w->cw, STATUS_H, GFX_GREY);
         gfx_hline(cx, sy, w->cw, GFX_DARKGREY);
-        text_clip(cx + 4, sy + 1, w->cw - 8, GFX_BLACK, w->status);
+        text_clip(cx + 4, sy + 2, w->cw - 8, GFX_BLACK, w->status);
     }
 
     /* resize grip */
@@ -1092,7 +1088,7 @@ static void paint_popup(void) {
         if (hot) gfx_fill_rect(x + 2, iy, w - 4, MENU_ITEM_H - 1, GFX_BLUE);
         uint8_t col = (fl & CDE_MENU_DISABLED) ? GFX_DARKGREY
                                               : (hot ? GFX_WHITE : GFX_BLACK);
-        menu_label(x + 12, iy, w - 16, col, popm.it[i].label);
+        menu_label(x + 12, iy + 2, w - 16, col, popm.it[i].label);
         iy += MENU_ITEM_H;
     }
 }
@@ -1388,14 +1384,14 @@ static void paint_icon_glyph(int x, int y, int kind) {
 static void icon_text_n(int x, int y, uint8_t color, const char *s, int n) {
     for (int i = 0; i < n && s[i]; i++) {
         char b[2] = { s[i], 0 };
-        gfx_text(x + i * 8, y, color, b);
+        gfx_text(x + i * GFX_GLYPH_W, y, color, b);
     }
 }
 
 /* centered one-line label around the icon centre */
 static void icon_line_center(int cx, int y, uint8_t color, const char *s, int n) {
     if (n <= 0) return;
-    int tw = n * 8;
+    int tw = n * GFX_GLYPH_W;
     int lx = cx - tw / 2;
     if (lx < 2) lx = 2;
     if (lx + tw > GFX_W - 2) lx = GFX_W - 2 - tw;
@@ -1407,13 +1403,13 @@ static void icon_tooltip(cde_icon_t *ic) {
     const char *s = ic->label;
     int n = c_len(s);
     if (n <= 0) return;
-    int maxc = 30;
+    int maxc = 52;
     int lines = (n + maxc - 1) / maxc;
     if (lines < 1) lines = 1;
     if (lines > 4) lines = 4;
-    int lw = (n < maxc ? n : maxc) * 8;
+    int lw = (n < maxc ? n : maxc) * GFX_GLYPH_W;
     int bw = lw + 8;
-    int bh = lines * 12 + 6;
+    int bh = lines * 9 + 6;
     int bx = ic->x + 12 - bw / 2;
     if (bx < 2) bx = 2;
     if (bx + bw > GFX_W - 2) bx = GFX_W - 2 - bw;
@@ -1428,7 +1424,7 @@ static void icon_tooltip(cde_icon_t *ic) {
         int cnt = n - start;
         if (cnt > maxc) cnt = maxc;
         if (cnt > 0) icon_text_n(bx + 4, y, GFX_WHITE, s + start, cnt);
-        y += 12;
+        y += 9;
     }
 }
 
@@ -1444,14 +1440,14 @@ static void paint_icon(cde_icon_t *ic) {
         return;
     }
 
-    const int MAXC = 11;
+    const int MAXC = 22;
     if (n <= MAXC) {
         icon_line_center(cx, ic->y + 25, GFX_WHITE, ic->label, n);
     } else {
         icon_line_center(cx, ic->y + 25, GFX_WHITE, ic->label, MAXC);
         int remain = n - MAXC;
         if (remain <= MAXC) {
-            icon_line_center(cx, ic->y + 37, GFX_WHITE, ic->label + MAXC, remain);
+            icon_line_center(cx, ic->y + 34, GFX_WHITE, ic->label + MAXC, remain);
         } else {
             /* second line: show MAXC-3 chars + "..." */
             char b[32];
@@ -1459,7 +1455,7 @@ static void paint_icon(cde_icon_t *ic) {
             int total = 0;
             for (int i = 0; i < k && ic->label[MAXC + i]; i++) b[total++] = ic->label[MAXC + i];
             b[total++] = '.'; b[total++] = '.'; b[total++] = '.';
-            icon_line_center(cx, ic->y + 37, GFX_WHITE, b, total);
+            icon_line_center(cx, ic->y + 34, GFX_WHITE, b, total);
         }
     }
 }
@@ -1522,7 +1518,7 @@ static void paint_startmenu(void) {
         gfx_rect(x + 7, iy + 3, 6, 7, col);
         if (fl & CDE_MENU_CHECKED)
             gfx_hline(x + 8, iy + 6, 5, col);
-        menu_label(x + 18, iy, w - 22, col, startm.it[i].label);
+        menu_label(x + 18, iy + 2, w - 22, col, startm.it[i].label);
         iy += MENU_ITEM_H;
     }
 }
@@ -1616,7 +1612,7 @@ static void paint_taskbar(void) {
 
     /* Start button: Win95 look -- four-colour flag plus the label */
     const char *sl = startm.enabled && startm.label[0] ? startm.label : "CDE";
-    start_w = c_len(sl) * 8 + 22;
+    start_w = c_len(sl) * GFX_GLYPH_W + 22;
     if (start_w < 40) start_w = 40;
     if (glass) {
         px_round_rect(2, y + 2, start_w, 12, 4,
@@ -1628,7 +1624,7 @@ static void paint_taskbar(void) {
     gfx_fill_rect(8, y + 4, 3, 3, GFX_GREEN);
     gfx_fill_rect(5, y + 8, 3, 3, GFX_BLUE);
     gfx_fill_rect(8, y + 8, 3, 3, GFX_YELLOW);
-    gfx_text(16, y + 2, glass ? GFX_WHITE : GFX_BLACK, sl);
+    gfx_text(16, y + 5, glass ? GFX_WHITE : GFX_BLACK, sl);
 
     /* one button per window: sunken when it is the active window.  Widths
      * are shared out so every window keeps a button on a 320px taskbar. */
@@ -1667,7 +1663,7 @@ static void paint_taskbar(void) {
         }
         char lbl[32];
         taskbar_label(&wins[i], lbl, sizeof(lbl));
-        text_clip(bx + 4, y + 2, bw - 6, glass ? GFX_WHITE : GFX_BLACK, lbl);
+        text_clip(bx + 4, y + 5, bw - 6, glass ? GFX_WHITE : GFX_BLACK, lbl);
         bx += bw + 2;
     }
 
@@ -1677,7 +1673,7 @@ static void paint_taskbar(void) {
     } else {
         box_rect(clock_x, y + 2, 46, 12, GFX_GREY, 0);
     }
-    gfx_text(clock_x + 3, y + 2, glass ? GFX_WHITE : GFX_BLACK, cde_time_text());
+    gfx_text(clock_x + 3, y + 5, glass ? GFX_WHITE : GFX_BLACK, cde_time_text());
 }
 
 static void compose(void) {
@@ -3134,7 +3130,7 @@ int cde_poll_event(cde_event_t *ev) {
                     if (wd->kind == CDE_W_EDIT) {
                         int pxo = (wd->style == CDE_STYLE_TERM && wd->label[0])
                                       ? gfx_text_width(wd->label) : 0;
-                        wd->caret = (cx - wd->x - 3 - pxo + 3) / 8;
+                        wd->caret = (cx - wd->x - 3 - pxo + 3) / GFX_GLYPH_W;
                         if (wd->caret < 0) wd->caret = 0;
                         if (wd->caret > wd->text_len) wd->caret = wd->text_len;
                         paint_widget(wd);
@@ -3592,22 +3588,12 @@ int cde_get_taskbar_fold(void) { return pref_taskbar_fold; }
 
 int cde_set_resolution(int scale) {
     if (!cde_active) return -1;
-    /* The logical desktop is already GFX_W x GFX_H (640x480) and the
-     * display mode matches it.  Asking for scale 2 would need a
-     * 1280x960x32 back buffer and a VBE mode most cards do not expose;
-     * when the driver accepted the mode but could not scan it out, the
-     * desktop stayed at the old coordinates and every window painted
-     * outside its frame.  Reject anything but the native scale so the
-     * Settings radio cannot put the shell into that state. */
-    if (scale != 1) return -1;
-    if (gfx_set_scale(scale) != 0) return -1;
-    /* Window client buffers are gscale-sized; rebuild each at the new
-     * scale so blitting and hit-testing stay in sync. */
-    for (int i = 0; i < CDE_MAX_WINS; i++)
-        if (wins[i].used && wins[i].buf)
-            win_realloc(&wins[i], wins[i].cw, wins[i].ch);
-    screen_dirty = 1;
-    return 0;
+    /* The desktop is fixed at the native 2x 640x480x32 mode.  The old
+     * runtime switch to 320x200 shrank the framebuffer to 1x, which made
+     * the 8x12 UI font tiny and unreadable, and flipping back could fail
+     * on some SVGA revisions (reported as "640x400 needs SVGA").  Accept
+     * only the scale the desktop is already running at; never change it. */
+    return (scale == gfx_scale()) ? 0 : -1;
 }
 int cde_get_resolution(void) { return gfx_scale(); }
 

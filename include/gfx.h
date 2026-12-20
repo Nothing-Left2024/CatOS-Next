@@ -32,6 +32,10 @@ void px_fill(int x, int y, int w, int h, px_t c);
 void px_blit(int dx, int dy, int w, int h, const px_t *src, int src_pitch);
 void px_get(int x, int y, px_t *out);
 void px_round_rect(int x, int y, int w, int h, int r, px_t c);
+/* Aero glass: box-blur the pixels already on the current target behind
+ * (x,y,w,h) and blend an Aero tint + vertical sheen over them.  32bpp
+ * only; safe to call on the back buffer during window compositing. */
+void px_glass_rect(int x, int y, int w, int h, uint32_t tint_rgb, int strength);
 
 
 /*
@@ -115,9 +119,14 @@ void gfx_vgradient_round(int x, int y, int w, int h, int r, uint8_t top, uint8_t
 void gfx_shadow(int x, int y, int w, int h);
 void gfx_fill_circle(int cx, int cy, int r, uint8_t color);
 
-/* bitmap text: 8 pixels wide, gfx_text_height() = 12 tall.  The glyphs are
- * the crisp VGA 8x16 font cropped to rows 2..13 (no resampling), so the UI
- * is 25% shorter without any loss of legibility. */
+/* High-resolution UI text (N/UI): an 8x12 physical-pixel face (Tahoma 11)
+ * drawn one physical pixel per glyph bit, so it stays crisp instead of
+ * being doubled into 16x20 blocks by gscale.  In logical CDE coordinates
+ * each glyph occupies GFX_GLYPH_W x GFX_GLYPH_H (4 x 6 logical = 8 x 12
+ * physical at 2x), making the UI text both sharper and noticeably smaller
+ * than the old 8x10-logical bitmap. */
+#define GFX_GLYPH_W 4
+#define GFX_GLYPH_H 6
 void gfx_text(int x, int y, uint8_t color, const char *s);
 int  gfx_text_width(const char *s);
 int  gfx_text_height(void);

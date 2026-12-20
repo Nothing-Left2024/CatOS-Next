@@ -49,6 +49,7 @@ FILES = [
     ("/bin/threadtest.ce", os.path.join(ROOT, "extapp", "bin", "threadtest.ce")),
     ("/bin/sensordrv.ce", os.path.join(ROOT, "extapp", "bin", "sensordrv.ce")),
     ("/bin/sh.ce",       os.path.join(ROOT, "extapp", "bin", "sh.ce")),
+    ("/bin/mmtest.ce",   os.path.join(ROOT, "extapp", "bin", "mmtest.ce")),
     ("/bin/nasm.ce",     os.path.join(ROOT, "extapp", "bin", "nasm.ce")),
     ("/bin/gcc.ce",      os.path.join(ROOT, "extapp", "bin", "gcc.ce")),
     ("/bin/ld.ce",       os.path.join(ROOT, "extapp", "bin", "ld.ce")),

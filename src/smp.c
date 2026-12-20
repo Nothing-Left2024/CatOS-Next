@@ -25,6 +25,8 @@
 #include "paging.h"
 #include "idt.h"
 #include "time.h"
+#include "percpu.h"
+#include "proc.h"
 #include <stdint.h>
 
 #define MAX_CPUS       8
@@ -52,6 +54,23 @@
  * keep their 10 ms semantics while the hardware timer runs at 1000 Hz. */
 static int      lapic_timer_on;
 static uint32_t lapic_timer_rate;
+static volatile uint32_t lapic_timer_init_count;
+static volatile uint32_t lapic_timer_go;
+
+#define AP_JOB_SLOTS 4
+typedef struct {
+    volatile int state;              /* 0 free, 1 queued, 2 running, 3 done */
+    void (*fn)(void *);
+    void *arg;
+} ap_job_t;
+static ap_job_t ap_jobs[MAX_CPUS][AP_JOB_SLOTS];
+
+static volatile uint32_t tlb_ack_count;
+static volatile uint32_t tlb_shoot_gen;
+
+static void lapic_wait_icr(void);
+static void lapic_send(uint8_t apicid, uint32_t icr_low);
+static void smp_ap_run_jobs(int idx);
 
 #define MSR_APIC_BASE  0x1Bu
 
@@ -64,7 +83,6 @@ static int      ncpu = 1;
 static uint8_t  apic_ids[MAX_CPUS];
 static volatile int      ap_online;
 static volatile uint32_t ap_slot_counter;
-static volatile uint32_t ap_ticks[MAX_CPUS];
 
 /* every AP gets its own 16 KiB stack out of this array */
 static uint8_t ap_stacks[AP_STACK_SLOTS * AP_STACK_SIZE] __attribute__((aligned(16)));
@@ -80,9 +98,6 @@ static void smemcpy(void *d, const void *s, uint32_t n) {
 }
 
 static inline void atomic_inc(volatile int *p) {
-    __asm__ volatile ("lock incl %0" : "+m"(*p));
-}
-static inline void atomic_inc32(volatile uint32_t *p) {
     __asm__ volatile ("lock incl %0" : "+m"(*p));
 }
 
@@ -165,6 +180,16 @@ int lapic_timer_start(uint32_t hz) {
     lapic_write(LAPIC_TIMER_INIT, (uint32_t)init);
     lapic_timer_rate = hz;
     lapic_timer_on = 1;
+    lapic_timer_init_count = (uint32_t)init;
+
+    /* N2: publish the calibrated reload value and wake every AP so it can
+     * program its own LAPIC timer (each core needs its own tick source). */
+    __asm__ volatile ("" ::: "memory");
+    lapic_timer_go = 1;
+    for (int i = 1; i < MAX_CPUS; i++) {
+        if (!cpus[i].online) continue;
+        lapic_send((uint8_t)cpus[i].apic_id, IPI_RESCHED_VEC | 0x4000u);
+    }
 
     /* Mask the PIT IRQ0 on the 8259: two clocks would double proc_ticks. */
     outb(0x21, (uint8_t)(inb(0x21) | 0x01u));
@@ -259,13 +284,53 @@ static int mp_collect_cpus(void) {
 
 /* Runs on the AP: kernel CR3 is already loaded and the stack is private.
  * It must never return (there is nothing to return to). */
+static void smp_ap_run_jobs(int idx) {
+    if (idx <= 0 || idx >= MAX_CPUS) return;
+    for (int j = 0; j < AP_JOB_SLOTS; j++) {
+        if (ap_jobs[idx][j].state != 1) continue;
+        ap_jobs[idx][j].state = 2;
+        __asm__ volatile ("" ::: "memory");
+        void (*fn)(void *) = ap_jobs[idx][j].fn;
+        void *arg = ap_jobs[idx][j].arg;
+        if (fn) fn(arg);
+        __asm__ volatile ("" ::: "memory");
+        ap_jobs[idx][j].state = 3;
+    }
+}
+
 void smp_ap_entry(int slot) {
     idt_reload();
+    int idx = (slot >= 0 && slot + 1 < MAX_CPUS) ? slot + 1 : (MAX_CPUS - 1);
+    cpus[idx].self = (uint32_t)&cpus[idx];
+    cpus[idx].index = (uint32_t)idx;
+    /* Enable this core's own local APIC (the BSP's MSR write is per-core) */
+    uint64_t base = rdmsr(MSR_APIC_BASE);
+    wrmsr(MSR_APIC_BASE, (base & ~0xFFFu) | 0x800u);
+    lapic_write(LAPIC_SVR, 0x1FF);      /* enable + spurious vector 0xFF */
+    cpus[idx].apic_id = lapic_read(0x20) >> 24;
+    cpus[idx].online = 1;
+    cpus[idx].stage = 1;
     atomic_inc(&ap_online);
-    int idx = (slot >= 0 && slot < MAX_CPUS) ? slot : (MAX_CPUS - 1);
+
+    /* Wait for the BSP to publish the calibrated reload count, then give
+     * this AP its own 1000 Hz LAPIC timer.  Interrupts stay enabled from
+     * here on (an AP starts with IF=0 after INIT); re-enabling them around
+     * every hlt would leave the STI-shadow window on the wrong side of the
+     * halt and the timer IRQ was never sampled. */
+    __asm__ volatile ("sti" ::: "memory");
+    while (!(lapic_timer_go && lapic_timer_init_count))
+        __asm__ volatile ("hlt" ::: "memory");
+    cpus[idx].stage = 2;
+    uint32_t reload = lapic_timer_init_count;
+    lapic_write(LAPIC_TDCR, 0x03u);
+    lapic_write(LAPIC_LVT_TIMER, 0x20000u | IRQ_TIMER_VEC);
+    lapic_write(LAPIC_TIMER_INIT, reload);
+    cpus[idx].stage = 3;
+
     for (;;) {
-        atomic_inc32(&ap_ticks[idx]);
-        __asm__ volatile ("pause");
+        cpus[idx].stage = 4;
+        smp_ap_run_jobs(idx);
+        __asm__ volatile ("hlt" ::: "memory");
     }
 }
 
@@ -316,6 +381,9 @@ int smp_init(void) {
     lapic_write(LAPIC_SVR, 0x1FF);        /* enable + spurious vector 0xFF */
 
     uint32_t bsp = lapic_read(0x20) >> 24;
+    percpu_init();
+    cpus[0].apic_id = bsp;
+    cpus[0].online = 1;
     s_com1("[smp] lapic="); s_hex(lapic_phys);
     s_com1(" bsp="); s_num(bsp); s_com1("\n");
 
@@ -369,8 +437,100 @@ int smp_cpu_count(void) { return ncpu; }
 int smp_online(void) { return ap_online; }
 
 uint32_t smp_ap_ticks(int i) {
-    if (i < 0 || i >= MAX_CPUS) return 0;
-    return ap_ticks[i];
+    if (i < 0 || i + 1 >= MAX_CPUS) return 0;
+    return cpus[i + 1].ticks;
+}
+
+/* ---- N2: IPIs, per-CPU job queue, TLB shootdown ------------------- */
+
+void smp_handle_ipi(int vector) {
+    cpu_local_t *c = this_cpu();
+    if (vector == (int)IPI_RESCHED_VEC) {
+        c->ipi_resched++;
+        c->need_resched = 1;
+    } else if (vector == (int)IPI_TLB_VEC) {
+        uint32_t cr3;
+        __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3) :: "memory");
+        __asm__ volatile ("mov %0, %%cr3" :: "r"(cr3) : "memory");
+        c->ipi_tlb++;
+        __asm__ volatile ("lock incl %0" : "+m"(tlb_ack_count) :: "memory");
+    }
+    /* Fixed IPIs also occupy an LAPIC in-service bit.  Without EOI vector
+     * 0xF0 stays in service and blocks every lower-priority vector (the
+     * LAPIC timer at 0x20 never got delivered). */
+    lapic_eoi();
+}
+
+int smp_send_ipi(int cpu, int vector) {
+    if (cpu < 0 || cpu >= MAX_CPUS || !cpus[cpu].online) return -1;
+    lapic_send((uint8_t)cpus[cpu].apic_id,
+               ((uint32_t)vector & 0xFFu) | 0x4000u);
+    return 0;
+}
+
+int smp_run_job(int cpu, void (*fn)(void *), void *arg) {
+    if (cpu <= 0 || cpu >= MAX_CPUS || !cpus[cpu].online || !fn) return -1;
+    for (int j = 0; j < AP_JOB_SLOTS; j++) {
+        if (ap_jobs[cpu][j].state != 0) continue;
+        ap_jobs[cpu][j].fn = fn;
+        ap_jobs[cpu][j].arg = arg;
+        __asm__ volatile ("" ::: "memory");
+        ap_jobs[cpu][j].state = 1;
+        __asm__ volatile ("" ::: "memory");
+        lapic_send((uint8_t)cpus[cpu].apic_id, IPI_RESCHED_VEC | 0x4000u);
+        return j;
+    }
+    return -2;
+}
+
+int smp_job_state(int cpu, int slot) {
+    if (cpu < 0 || cpu >= MAX_CPUS || slot < 0 || slot >= AP_JOB_SLOTS)
+        return -1;
+    return ap_jobs[cpu][slot].state;
+}
+
+void smp_tlb_shootdown(uint32_t va) {
+    __asm__ volatile ("invlpg (%0)" :: "r"(va) : "memory");
+    int targets = 0;
+    tlb_ack_count = 0;
+    tlb_shoot_gen++;
+    for (int i = 1; i < MAX_CPUS; i++) {
+        if (!cpus[i].online) continue;
+        lapic_send((uint8_t)cpus[i].apic_id, IPI_TLB_VEC | 0x4000u);
+        targets++;
+    }
+    if (targets == 0) return;
+    uint64_t t0 = time_ns();
+    while (tlb_ack_count < (uint32_t)targets &&
+           time_ns() - t0 < 50000000ull)
+        __asm__ volatile ("pause");
+}
+
+uint32_t smp_tlb_ack_count(void) { return tlb_ack_count; }
+
+int smp_cpu_online(int cpu) {
+    return (cpu >= 0 && cpu < MAX_CPUS && cpus[cpu].online) ? 1 : 0;
+}
+
+uint32_t smp_cpu_ticks(int cpu) {
+    if (cpu < 0 || cpu >= MAX_CPUS) return 0;
+    if (cpu == 0) return proc_ticks();
+    return cpus[cpu].ticks;
+}
+
+uint32_t smp_cpu_ipi_resched(int cpu) {
+    if (cpu < 0 || cpu >= MAX_CPUS) return 0;
+    return cpus[cpu].ipi_resched;
+}
+
+uint32_t smp_cpu_stage(int cpu) {
+    if (cpu < 0 || cpu >= MAX_CPUS) return 0;
+    return cpus[cpu].stage;
+}
+
+uint32_t smp_cpu_irq_count(int cpu) {
+    if (cpu < 0 || cpu >= MAX_CPUS) return 0;
+    return cpus[cpu].irq_count;
 }
 
 const char *smp_info(void) {

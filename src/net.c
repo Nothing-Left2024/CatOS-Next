@@ -1549,6 +1549,20 @@ static void pcnet_poll_rx(void)
 	if (pcnet_ok) pcnet_poll_rx();
 	if (rtl_ok) rtl8139_poll_rx();
 	net_tick();          /* Phase 15: retransmit overdue segments */
+
+	/* Callers loop until net_now() (the scheduler tick) passes a timeout.
+	 * A ring-3 syscall enters via int 0x80 with IF=0, so without a yield
+	 * point the timer could never advance and the wait loop would freeze
+	 * the entire machine (netinfo/DNS/ping/curl from the desktop).  If
+	 * interrupts are currently masked, open a one-instruction window and
+	 * hlt until the next timer interrupt -- the scheduler may switch to
+	 * another task here and resume us later. */
+	{
+		uint32_t fl;
+		__asm__ volatile ("pushf; popl %0" : "=r"(fl));
+		if (!(fl & 0x200u))
+			__asm__ volatile ("sti; hlt; cli");
+	}
 }
 
 /* ---------------- 初始化 ---------------- */

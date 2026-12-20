@@ -397,11 +397,25 @@ typedef struct catos_api {
     void     (*cde_desk_clear)(void);
     int      (*fs_chdir)(const char *path);
     void     (*fs_volume_name)(char *out, int max);
+
+    /* API 2.27: N3 demand-paged anonymous memory in the 1 GiB window.
+     *   mmap(hint, len, prot, flags) -> user address (0 on failure).
+     *   Ce_prot bits: 1=read 2=write.  flags bit0 = anonymous.
+     *   Pages are zero-filled on first touch; munmap frees them. */
+    unsigned int (*mmap)(unsigned int addr_hint, unsigned int len,
+                         int prot, int flags);
+    int      (*munmap)(unsigned int addr, unsigned int len);
+    int      (*mprotect)(unsigned int addr, unsigned int len, int prot);
 } catos_api_t;
+
+#define CE_PROT_READ   1
+#define CE_PROT_WRITE  2
+#define CE_MAP_ANON    1
+#define CE_MAP_FIXED   0x10
 
 /* Number of callable slots; used by the stub builder and as a compile-time
  * cross-check between the two headers (see ce.c). */
-#define CE_API_SLOTS 188
+#define CE_API_SLOTS 191
 
 /* install the API table (called once at boot) */
 void ce_init(void);

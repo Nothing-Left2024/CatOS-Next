@@ -18,6 +18,7 @@
 #include "ipc.h"
 #include "job.h"
 #include "shell.h"
+#include "vma.h"
 
 /* ------------------------------------------------------------------ */
 /* console / input / time wrappers                                    */
@@ -237,20 +238,15 @@ static void api_set_fg(int c) {
 }
 
 static void api_delay(uint32_t ms) {
-    /* Wait on the PIT tick counter instead of a fixed loop count: the old
-     * `ms * 500` loop was calibrated for one particular CPU speed and ran
-     * far too fast on modern hosts.  Reading the counter in the kernel is
-     * also safe for ring-3 CE programs, which may not touch the PIT ports.
-     *
-     * `int 0x80` is an interrupt gate, so the CPU enters this syscall with
-     * IF=0.  A plain busy-wait would spin forever because proc_ticks() is
-     * only advanced by IRQ0.  Open a one-instruction interrupt window and
-     * sleep until the next tick, exactly like proc_wait() does. */
+    /* Wait on scheduler ticks (10 ms each).  int 0x80 runs with IF=0, so
+     * this must block/yield rather than spin: proc_sleep_ticks() marks the
+     * current task BLOCKED and lets the timer tick advance it to READY.
+     * A round-to-nearest-tick conversion keeps the historical 10 ms
+     * granularity (ms=1..10 waits one tick). */
+    if (ms == 0) return;
     uint32_t want = (ms + 9u) / 10u;
-    uint32_t t0 = proc_ticks();
-    while (proc_ticks() - t0 < want) {
-        __asm__ volatile ("sti; hlt; cli");
-    }
+    if (want == 0) want = 1;
+    proc_sleep_ticks((int)want);
 }
 
 static int api_atoi(const char *s) {
@@ -692,6 +688,21 @@ static void api_fs_volume_name(char *out, int max) {
     out[i] = 0;
 }
 
+/* API 2.27: demand-paged anonymous memory + protection (N3). */
+static unsigned int api_mmap(unsigned int addr, unsigned int len,
+                             int prot, int flags) {
+    int owner = proc_mem_owner(proc_current_pid());
+    return vma_mmap(owner, addr, len, prot, flags);
+}
+static int api_munmap(unsigned int addr, unsigned int len) {
+    int owner = proc_mem_owner(proc_current_pid());
+    return vma_munmap(owner, addr, len);
+}
+static int api_mprotect(unsigned int addr, unsigned int len, int prot) {
+    int owner = proc_mem_owner(proc_current_pid());
+    return vma_mprotect(owner, addr, len, prot);
+}
+
 /* API 2.24: streamed file reads for user-mode drivers.  The editor-view
  * fd_open/fd_read path is capped at FS_BUFFER_MAX (128 KB) and has no seek
  * offset, so a self-contained player cannot read a real MP3 that way.  These
@@ -1000,7 +1011,9 @@ static catos_api_t ce_api = {
     /* API 2.25: physically-contiguous DMA buffer (single-base-address devices) */
     api_dma_alloc,
     /* API 2.26: desktop icon refresh + volume navigation */
-    api_desk_clear, api_fs_chdir, api_fs_volume_name
+    api_desk_clear, api_fs_chdir, api_fs_volume_name,
+    /* API 2.27: demand-paged anonymous memory */
+    api_mmap, api_munmap, api_mprotect
 };
 
 /* Runtime view of the table for the ring-3 trampoline builder.  Every

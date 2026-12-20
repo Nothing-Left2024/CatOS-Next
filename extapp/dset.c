@@ -10,20 +10,18 @@
 
 #define CFG_PATH "/home/user/.cdeconf"
 #define SET_CW   234
-#define SET_CH   143
+#define SET_CH   118
 
 /* widget tags for the settings controls */
 #define ST_WALL_BASE  700      /* +0..3 -> palette colour index table */
 #define ST_MOUSE_BASE 710      /* +0..2 -> 1/2, 1/1, 2/1 */
 #define ST_WHEEL_BASE 720      /* +0..3 -> 1,2,3,6 rows per notch */
 #define ST_FOLD_BASE  730      /* +0..2 -> CDE_FOLD_* */
-#define ST_RES_BASE   740      /* +0..1 -> scale 1, scale 2 */
 
 static int cfg_wall = CDE_CYAN;
 static int cfg_mouse = 1;      /* index into mouse presets */
 static int cfg_wheel = 2;      /* index -> {1,2,3,6} */
 static int cfg_fold  = CDE_FOLD_FULL;
-static int cfg_res   = 1;      /* 1 or 2 */
 
 static const int wall_colors[4] = { CDE_CYAN, CDE_BLUE, CDE_GREY, CDE_GREEN };
 static const char *wall_names[4]  = { "Cyan", "Blue", "Grey", "Green" };
@@ -31,7 +29,6 @@ static const char *mouse_names[3] = { "Slow", "Normal", "Fast" };
 static const char *wheel_names[4] = { "1", "2", "3", "6" };
 static const int  wheel_vals[4]   = { 1, 2, 3, 6 };
 static const char *fold_names[3]  = { "Full", "Short", "Number" };
-static const char *res_names[2]   = { "320x200", "640x400" };
 
 static void set_status(app_t *a, const char *s) {
     if (a && a->win >= 0) {
@@ -49,8 +46,9 @@ void cfg_apply(void) {
     api->cde_set_wheel_lines(wheel_vals[cfg_wheel]);
     api->cde_set_taskbar_fold(cfg_fold);
     api->cde_set_desktop_color(wall_colors[cfg_wall]);
-    if (cfg_res >= 1 && cfg_res <= 2)
-        api->cde_set_resolution(cfg_res);      /* -1 on plain VGA: ignore */
+    /* Resolution is fixed at the native 640x480x32 2x mode.  The old
+     * runtime 320x200 switch shrank the desktop to 1x and made the UI font
+     * unreadable; the radio was removed from this page. */
 }
 
 static void cfg_save(void) {
@@ -61,7 +59,6 @@ static void cfg_save(void) {
     scat(b, "mouse="); app_uint(b, (unsigned)cfg_mouse); scat(b, "\n");
     scat(b, "wheel="); app_uint(b, (unsigned)cfg_wheel); scat(b, "\n");
     scat(b, "fold=");  app_uint(b, (unsigned)cfg_fold);  scat(b, "\n");
-    scat(b, "res=");   app_uint(b, (unsigned)cfg_res);   scat(b, "\n");
     api->save(CFG_PATH, b, slen(b));
 }
 
@@ -92,12 +89,10 @@ void cfg_load(void) {
     int m  = cfg_int(b, "mouse", cfg_mouse);
     int wh = cfg_int(b, "wheel", cfg_wheel);
     int f  = cfg_int(b, "fold", cfg_fold);
-    int r  = cfg_int(b, "res", cfg_res);
     if (w >= 0 && w < 4) cfg_wall = w;
     if (m >= 0 && m < 3) cfg_mouse = m;
     if (wh >= 0 && wh < 4) cfg_wheel = wh;
     if (f >= CDE_FOLD_FULL && f <= CDE_FOLD_NUMBER) cfg_fold = f;
-    if (r >= 1 && r <= 2) cfg_res = r;
 }
 
 static app_t *set_find(void) {
@@ -143,11 +138,6 @@ void set_open(void) {
         cur->set_fold[i] = api->cde_win_radio(w, 4 + i * 76, 101, 74, 12,
             fold_names[i], cfg_fold == i, ST_FOLD_BASE + i);
 
-    api->cde_win_label(w, 4, 117, "Resolution", CDE_BLACK);
-    for (int i = 0; i < 2; i++)
-        cur->set_res[i] = api->cde_win_radio(w, 4 + i * 112, 130, 110, 12,
-            res_names[i], cfg_res == i + 1, ST_RES_BASE + i);
-
     set_status(cur, "changes auto-save to ~/.cdeconf");
     cur = save;
 }
@@ -180,7 +170,6 @@ void set_click(app_t *a, int tag) {
     else if (grp == ST_MOUSE_BASE / 10) { ids = a->set_mouse; n = 3; }
     else if (grp == ST_WHEEL_BASE / 10) { ids = a->set_wheel; n = 4; }
     else if (grp == ST_FOLD_BASE / 10)  { ids = a->set_fold;  n = 3; }
-    else if (grp == ST_RES_BASE / 10)   { ids = a->set_res;   n = 2; }
     if (!ids || idx < 0 || idx >= n) return;
     for (int i = 0; i < n; i++) api->cde_set_checked(ids[i], i == idx);
 
@@ -202,18 +191,6 @@ void set_click(app_t *a, int tag) {
         cfg_fold = idx;
         api->cde_set_taskbar_fold(idx);
         set_status(a, fold_names[idx]);
-    } else if (grp == ST_RES_BASE / 10) {
-        int scale = idx + 1;
-        if (api->cde_set_resolution(scale) == 0) {
-            cfg_res = scale;
-            set_status(a, res_names[idx]);
-        } else {
-            /* plain VGA cannot switch: restore the visible radio state */
-            api->cde_set_checked(ids[idx], 0);
-            api->cde_set_checked(ids[cfg_res - 1], 1);
-            set_status(a, "640x400 needs SVGA");
-            return;                       /* nothing changed: no need to save */
-        }
     }
     /* Persist immediately: a preference that is only written by File/Save is
      * lost the moment the user closes the window or shuts the desktop down. */

@@ -21,28 +21,28 @@
 #include "vga.h"
 #include "io.h"
 #include "klog.h"
+#include "vma.h"
 
 /* PROC_EXIT_KILLED lives in proc.h so the shell can decode it. */
 
 typedef struct {
     int      pid;
     int      state;
-    int      exit_code;    int      parent;
+    int      exit_code;
+    int      parent;
     char     name[20];
     uint32_t pd;                 /* page directory physical address */
     uint32_t esp;                /* saved kernel ESP (interrupt frame) */
     uint32_t kstack_top;         /* TSS.esp0 while this task runs */
-    uint32_t pages[1024];        /* private physical pages (data/stub/stack/heap) */
-    int      npages;
-    uint32_t heap_brk;           /* user heap bump pointer */
-    uint32_t heap_mapped;        /* heap pages mapped so far */
-    uint32_t heap_end;
+    int      npages;             /* owned user pages (statistics only) */
     uint32_t user_entry;
     uint32_t user_esp;
     int      is_thread;          /* Phase 1: ring-0 kernel thread */
     int      user_thread;        /* Phase 10: ring-3 thread sharing tgid */
     int      tgid;               /* thread group leader pid (0 = process) */
     int      wait_target;        /* lockdep: pid whose lock we wait on */
+    uint32_t wake_tick;          /* timed sleep wake-up tick (0 = none) */
+    int      wait_pid;           /* proc_wait target pid (0 = none) */
 } proc_t;
 
 static proc_t   procs[PROC_MAX];
@@ -51,6 +51,23 @@ static int      current;
 static int      slice;
 static volatile uint32_t ticks;
 static int      started;
+
+/* ---- N3.4: per-process user heap free list ---------------------------
+ * Offsets are relative to uheap_base[owner].  The array is sorted by offset
+ * and coalesces adjacent free blocks.  Threads resolve to the leader's
+ * table through proc_mem_owner(). */
+#define UBLK_MAX 256
+typedef struct {
+    uint32_t off;
+    uint32_t size;
+    uint8_t  used;
+} ublk_t;
+
+static ublk_t   uheap[PROC_MAX][UBLK_MAX];
+static int      uheap_n[PROC_MAX];
+static uint32_t uheap_base[PROC_MAX];
+static uint32_t uheap_limit[PROC_MAX];
+static uint32_t uheap_mapped[PROC_MAX];
 
 /* Kernel-thread entry points.  Kept in a side table so the trampoline can
  * stay a plain C function (arguments arrive via the saved frame, not via
@@ -138,16 +155,33 @@ static void page_put(uint32_t phys) {
 }
 
 static int alloc_user_page(proc_t *p, uint32_t vaddr, uint32_t flags) {
-    if (p->npages >= (int)(sizeof(p->pages) / sizeof(p->pages[0]))) return -1;
     void *pg = pfa_alloc0();
     if (!pg) return -1;
-    if (paging_map(p->pd, vaddr, (uint32_t)pg, PAGE_RW | PAGE_USER) != 0) {
+    if (paging_map(p->pd, vaddr, (uint32_t)pg, flags | PAGE_USER | PAGE_OWNED) != 0) {
         pfa_free(pg);
         return -1;
     }
     page_ref[((uint32_t)pg) >> MM_PAGE_SHIFT] = 1;
-    p->pages[p->npages++] = (uint32_t)pg;
+    p->npages++;
     return 0;
+}
+
+/* Walk every private user page table and release the frames this process
+ * owns.  PTEs without PAGE_OWNED are MMIO/DMA scratch mappings that must
+ * never be handed to page_put(). */
+static void free_user_pages(proc_t *p) {
+    if (!p->pd) return;
+    uint32_t *pd = (uint32_t *)p->pd;
+    for (uint32_t idx = 0; idx < 1024; idx++) {
+        uint32_t pde = pd[idx];
+        if (!(pde & PAGE_PRESENT) || !(pde & PAGE_USER)) continue;
+        uint32_t *pt = (uint32_t *)(pde & 0xFFFFF000u);
+        for (uint32_t i = 0; i < 1024; i++) {
+            uint32_t pte = pt[i];
+            if ((pte & PAGE_PRESENT) && (pte & PAGE_OWNED))
+                page_put(pte & 0xFFFFF000u);
+        }
+    }
 }
 
 /* The API slot the kernel writes into a CE image must point at an ARRAY OF
@@ -217,7 +251,10 @@ static int pick_next(void) {
 }
 
 static void switch_to(int n) {
-    if (n == current) return;
+    if (n == current) {
+        procs[n].state = PROC_RUNNING;
+        return;
+    }
     if (procs[current].state == PROC_RUNNING) procs[current].state = PROC_READY;
     procs[n].state = PROC_RUNNING;
     current = n;
@@ -231,6 +268,16 @@ frame_t *proc_tick(frame_t *f) {
     /* Always save the interrupted context: a task may block mid-slice and
      * must still resume from the exact instruction after proc_block(). */
     procs[current].esp = (uint32_t)f;
+
+    /* N3/threads: wake timed sleepers before choosing the next task. */
+    for (int i = 0; i < PROC_MAX; i++) {
+        proc_t *p = &procs[i];
+        if (p->state == PROC_BLOCKED && p->wake_tick &&
+            (int32_t)(ticks - p->wake_tick) >= 0) {
+            p->wake_tick = 0;
+            p->state = PROC_READY;
+        }
+    }
     ipc_poll_signals();           /* Phase 2: deliver pending signals */
 
     int must_yield = (procs[current].state != PROC_RUNNING);
@@ -239,10 +286,20 @@ frame_t *proc_tick(frame_t *f) {
 
     int n = pick_next();
     if (n < 0) {
-        /* No other task is READY.  If the current one is BLOCKED there is
-         * nobody to run at all (the shell is normally always READY), so
-         * resume it rather than hanging the machine. */
-        if (must_yield) procs[current].state = PROC_RUNNING;
+        /* No other task is READY.  A timed sleeper stays BLOCKED until its
+         * wake tick (the hlt loop around proc_tick keeps ticking); any
+         * other blocked task is resumed rather than hanging the machine. */
+        if (must_yield) {
+            if (procs[current].state == PROC_BLOCKED &&
+                procs[current].wake_tick)
+                return f;
+            procs[current].state = PROC_RUNNING;
+        }
+        return f;
+    }
+    if (n == current) {
+        procs[current].state = PROC_RUNNING;
+        procs[current].wake_tick = 0;
         return f;
     }
 
@@ -250,15 +307,40 @@ frame_t *proc_tick(frame_t *f) {
     return (frame_t *)procs[n].esp;
 }
 
+/* Wake every task blocked in proc_wait() for `pid`. */
+static void proc_wake_waiters(int pid) {
+    for (int i = 1; i < PROC_MAX; i++) {
+        if (procs[i].state == PROC_BLOCKED && procs[i].wait_pid == pid) {
+            procs[i].wait_pid = 0;
+            procs[i].state = PROC_READY;
+        }
+    }
+}
+
+/* When a group leader exits/killed, remaining user threads cannot keep
+ * running on a torn-down address space; retire them as zombies too. */
+static void proc_kill_threads_of(int leader, int code) {
+    for (int i = 1; i < PROC_MAX; i++) {
+        if (i == leader) continue;
+        if (procs[i].user_thread && procs[i].tgid == leader &&
+            procs[i].state != PROC_FREE && procs[i].state != PROC_ZOMBIE) {
+            procs[i].state = PROC_ZOMBIE;
+            procs[i].exit_code = code;
+            proc_wake_waiters(i);
+        }
+    }
+}
+
 static void proc_reap(int slot) {
     proc_t *p = &procs[slot];
-    /* A ring-3 thread shares the group leader's address space: its pages
-     * live in the leader's pages[] and the page directory is the leader's.
-     * Reaping it must not free either, or the surviving threads would be
-     * left with a freed page table. */
+    /* A ring-3 thread shares the group leader's address space and page
+     * directory; only the leader frees frames, page tables and VMAs. */
     int shared_space = p->user_thread;
-    if (!shared_space)
-        for (int i = 0; i < p->npages; i++) page_put(p->pages[i]);
+    if (!shared_space) {
+        free_user_pages(p);
+        vma_reset(slot);
+        uheap_n[slot] = 0;
+    }
     driver_unregister_pid(slot);   /* revoke any port grant it held */
     driver_irq_drop_pid(slot);     /* and any IRQ claim */
     p->npages = 0;
@@ -272,6 +354,8 @@ static void proc_reap(int slot) {
     p->user_thread = 0;
     p->tgid = 0;
     p->wait_target = 0;
+    p->wake_tick = 0;
+    p->wait_pid = 0;
     kth_fn[slot] = 0;
     kth_arg[slot] = 0;
 }
@@ -309,6 +393,7 @@ static int free_slot(void);          /* defined in the spawning section */
 void kthread_exit_current(int code) {
     procs[current].state = PROC_ZOMBIE;
     procs[current].exit_code = code;
+    proc_wake_waiters(procs[current].pid);
     /* The next PIT tick sees state != RUNNING, saves this frame and picks
      * another READY task.  We cannot use proc_exit_current() here: that
      * function returns the next frame for idt.s, but a C caller discards
@@ -391,37 +476,62 @@ int proc_fork(frame_t *f) {
     child->parent = current;
     child->npages = 0;
     child->wait_target = 0;
+    child->user_thread = 0;          /* fork from a thread creates a process */
+    child->tgid = 0;
+    child->is_thread = 0;
+    child->wake_tick = 0;
+    child->wait_pid = 0;
 
     uint32_t pt = 0;
     child->pd = paging_new_pd(&pt);
     if (!child->pd) { child->state = PROC_FREE; return -3; }
 
-    /* Phase 3b-2: share every present page read-only and tag it COW.  The
-     * first write from either side takes a private copy in the fault
-     * handler, so the observable behaviour is the same as the old deep copy
-     * but fork no longer allocates a whole address space up front. */
-    uint32_t *ppd = (uint32_t *)parent->pd;
-    uint32_t pde = ppd[USER_BASE >> 22];
-    if (!(pde & PAGE_PRESENT)) { proc_reap(slot); return -4; }
-    uint32_t *ppt = (uint32_t *)(pde & 0xFFFFF000u);
-    for (int i = 0; i < 1024; i++) {
-        uint32_t pte = ppt[i];
-        if (!(pte & PAGE_PRESENT)) continue;
-        uint32_t phys = pte & 0xFFFFF000u;
-        uint32_t va = USER_BASE + (uint32_t)i * MM_PAGE_SIZE;
-        uint32_t flags = (pte & 0xFFFu) | PAGE_COW;
-        flags &= ~PAGE_RW;                      /* read-only until copied */
-
-        if (paging_map(child->pd, va, phys, flags) != 0 ||
-            child->npages >= (int)(sizeof(child->pages) / sizeof(child->pages[0]))) {
-            proc_reap(slot);
-            return -6;
+    /* N3.1: fork now walks all user-window PDEs (256 max, only the ones
+     * actually allocated), sharing every owned frame read-only + COW. */
+    int ppid = proc_mem_owner(current);
+    proc_t *powner = &procs[ppid];
+    if (!powner->pd) { proc_reap(slot); return -4; }
+    {
+        uint32_t *ppd = (uint32_t *)powner->pd;
+        for (uint32_t pde_i = 0; pde_i < 1024; pde_i++) {
+            uint32_t pde = ppd[pde_i];
+            if (!(pde & PAGE_PRESENT) || !(pde & PAGE_USER)) continue;
+            uint32_t *ppt = (uint32_t *)(pde & 0xFFFFF000u);
+            uint32_t va_base = pde_i << 22;
+            for (uint32_t i = 0; i < 1024; i++) {
+                uint32_t pte = ppt[i];
+                if (!(pte & PAGE_PRESENT)) continue;
+                uint32_t phys = pte & 0xFFFFF000u;
+                uint32_t va = va_base + i * MM_PAGE_SIZE;
+                if (!(pte & PAGE_OWNED)) {
+                    /* MMIO / DMA scratch: mirror the mapping verbatim */
+                    if (paging_map(child->pd, va, phys, pte & 0xFFFu) != 0) {
+                        proc_reap(slot);
+                        return -6;
+                    }
+                    continue;
+                }
+                uint32_t flags = (pte & 0xFFFu) | PAGE_COW;
+                flags &= ~PAGE_RW;              /* read-only until copied */
+                if (paging_map(child->pd, va, phys, flags) != 0) {
+                    proc_reap(slot);
+                    return -6;
+                }
+                ppt[i] = phys | flags;          /* parent loses write too */
+                __asm__ volatile ("invlpg (%0)" :: "r"(va) : "memory");
+                page_get(phys);
+            }
         }
-        ppt[i] = phys | flags;                  /* parent loses write too */
-        __asm__ volatile ("invlpg (%0)" :: "r"(va) : "memory");
-        page_get(phys);
-        child->pages[child->npages++] = phys;
     }
+
+    /* Copy the anonymous VMA list and user heap metadata: pages are shared
+     * COW so both sides see the same heap bytes until one writes. */
+    vma_fork(ppid, slot);
+    uheap_n[slot]      = uheap_n[ppid];
+    uheap_base[slot]   = uheap_base[ppid];
+    uheap_limit[slot]  = uheap_limit[ppid];
+    uheap_mapped[slot] = uheap_mapped[ppid];
+    for (int i = 0; i < UBLK_MAX; i++) uheap[slot][i] = uheap[ppid][i];
 
     /* The child needs its own kernel stack holding a copy of the syscall
      * frame.  eax=0 is the fork() result that resumes in the child. */
@@ -465,14 +575,7 @@ int proc_handle_cow_fault(uint32_t cr2, uint32_t err) {
     flags &= ~PAGE_COW;
     pt[idx] = ((uint32_t)np & 0xFFFFF000u) | flags;
     page_ref[((uint32_t)np) >> MM_PAGE_SHIFT] = 1;
-
-    if (p->npages < (int)(sizeof(p->pages) / sizeof(p->pages[0]))) {
-        p->pages[p->npages++] = (uint32_t)np;
-    } else {
-        pfa_free(np);                            /* table full: keep shared */
-        pt[idx] = pte;
-        return 0;
-    }
+    p->npages++;
 
     page_put(old);                               /* drop this side's share */
     __asm__ volatile ("invlpg (%0)" :: "r"(cr2) : "memory");
@@ -516,6 +619,8 @@ int proc_thread_create(uint32_t entry, uint32_t arg) {
     child->tgid = tgid;
     child->npages = 0;                 /* the leader owns every page */
     child->wait_target = 0;
+    child->wake_tick = 0;
+    child->wait_pid = 0;
     child->esp = 0;
     /* child->pd stays: the SAME page directory, deliberately */
     child->kstack_top = (uint32_t)(kstacks[slot] + PROC_KSTACK);
@@ -571,20 +676,38 @@ int proc_alive(int pid) {
 
 void proc_sleep_ticks(int n) {
     if (n <= 0) return;
+    int me = current;
+    if (me <= 0) {
+        /* kernel shell: no other context to switch to, just park on ticks */
+        uint32_t until = ticks + (uint32_t)n;
+        while ((int32_t)(ticks - until) < 0)
+            __asm__ volatile ("sti; hlt; cli");
+        return;
+    }
     uint32_t until = ticks + (uint32_t)n;
-    /* sti/hlt parks the CPU until the next interrupt (the PIT fires at
-     * 100 Hz), at which point the scheduler may switch away.  Same trick
-     * proc_wait() uses; no timer queue needed. */
-    while ((int32_t)(ticks - until) < 0)
+    procs[me].wake_tick = until;
+    procs[me].state = PROC_BLOCKED;
+    for (;;) {
+        if (procs[me].state == PROC_RUNNING && procs[me].wake_tick == 0) break;
+        if (procs[me].state == PROC_RUNNING &&
+            (int32_t)(ticks - until) >= 0) {
+            procs[me].wake_tick = 0;
+            break;
+        }
         __asm__ volatile ("sti; hlt; cli");
+    }
+    procs[me].wake_tick = 0;
+    procs[me].state = PROC_RUNNING;
 }
 
 void proc_block_current(void) {
-    procs[current].state = PROC_BLOCKED;
-    /* The PIT will see BLOCKED and switch away on the very next tick.
-     * When another task calls proc_unblock() we become READY, get picked
-     * by pick_next(), and resume right after this hlt. */
-    __asm__ volatile ("sti; hlt; cli");
+    int me = current;
+    procs[me].state = PROC_BLOCKED;
+    /* The timer tick sees BLOCKED and switches away.  When another task
+     * calls proc_unblock() we become READY, get picked by pick_next() and
+     * resume right after this hlt. */
+    while (procs[me].state != PROC_RUNNING)
+        __asm__ volatile ("sti; hlt; cli");
 }
 
 void proc_unblock(int pid) {
@@ -614,8 +737,11 @@ int proc_is_guard_fault(uint32_t cr2) {
 
 frame_t *proc_exit_current(frame_t *f, int code) {
     (void)f;
+    if (current > 0 && !procs[current].user_thread)
+        proc_kill_threads_of(procs[current].pid, code);
     procs[current].state = PROC_ZOMBIE;
     procs[current].exit_code = code;
+    proc_wake_waiters(procs[current].pid);
 
     int n = pick_next();
     if (n < 0) {
@@ -752,13 +878,22 @@ int proc_spawn(const char *path, int argc, char **argv) {
     if (alloc_user_page(p, USER_STUB, PAGE_RW | PAGE_USER) != 0) goto fail;
     build_stub_page((uint8_t *)virt_to_phys(p->pd, USER_STUB));
 
-    /* user heap lives between the image and the stack */
-    p->heap_brk    = USER_BASE + npages * MM_PAGE_SIZE;
-    p->heap_mapped = p->heap_brk;
-    /* Phase 3: stop the heap one page short of the stack so the gap is an
-     * unmapped guard page.  A stack overflow lands there and faults with a
-     * diagnostic instead of silently walking into the heap. */
-    p->heap_end    = USER_GUARD_PAGE;
+    /* N3.4: user heap lives between the image and the stack guard page.
+     * A real first-fit free list (uheap[]) replaces the old bump pointer,
+     * so CE alloc/free can recycle memory. */
+    uint32_t heap_base = USER_BASE + npages * MM_PAGE_SIZE;
+    uint32_t heap_lim  = USER_GUARD_PAGE & ~(MM_PAGE_SIZE - 1u);
+    uheap_base[slot]   = heap_base;
+    uheap_limit[slot]  = heap_lim;
+    uheap_mapped[slot] = heap_base;        /* pages are mapped on demand */
+    uheap_n[slot]      = (heap_lim > heap_base) ? 1 : 0;
+    if (uheap_n[slot]) {
+        uheap[slot][0].off  = 0;
+        uheap[slot][0].size = heap_lim - heap_base;
+        uheap[slot][0].used = 0;
+    }
+    for (int i = 1; i < UBLK_MAX; i++) uheap[slot][i].used = 0;
+    vma_reset(slot);
 
     /* install the API table pointer into the image */
     {
@@ -822,34 +957,173 @@ fail:
     return -13;
 }
 
-/* Bump allocator for the current process' private window.  Freeing is a
- * no-op: the pages are released in one go when the process exits, which is
- * the right trade-off for short-lived CE programs and keeps the allocator
- * (and its failure modes) trivial. */
-void *proc_user_alloc(uint32_t size) {
-    proc_t *p = &procs[current];
-    if (current == 0 || p->state != PROC_RUNNING) return 0;
-    if (size == 0) size = 1;
-    size = (size + 7u) & ~7u;
-    if (size > p->heap_end - p->heap_brk) return 0;
-    uint32_t ptr = p->heap_brk;
-    uint32_t end = ptr + size;
-    while (p->heap_mapped < end) {
-        if (alloc_user_page(p, p->heap_mapped, PAGE_RW | PAGE_USER) != 0) return 0;
-        p->heap_mapped += MM_PAGE_SIZE;
+/* ---- N3: memory owner + demand-page helpers ------------------------ */
+
+int proc_mem_owner(int pid) {
+    if (pid <= 0 || pid >= PROC_MAX) return 0;
+    if (procs[pid].user_thread) {
+        int tg = procs[pid].tgid;
+        return (tg > 0 && tg < PROC_MAX) ? tg : pid;
     }
-    p->heap_brk = end;
-    return (void *)ptr;
+    return pid;
+}
+
+/* Map a fresh zeroed page for a VMA fault (or ensure it is already there).
+ * Always uses the memory owner's page directory. */
+int proc_map_user_page(int pid, uint32_t va, int writable) {
+    if (pid <= 0 || pid >= PROC_MAX) return -1;
+    proc_t *p = &procs[pid];
+    if (!p->pd) return -1;
+    va &= ~(MM_PAGE_SIZE - 1u);
+    if (virt_to_phys(p->pd, va) != 0) return 0;
+    void *pg = pfa_alloc0();
+    if (!pg) return -1;
+    uint32_t flags = PAGE_USER | PAGE_OWNED | (writable ? PAGE_RW : 0u);
+    if (paging_map(p->pd, va, (uint32_t)pg, flags) != 0) {
+        pfa_free(pg);
+        return -1;
+    }
+    page_ref[((uint32_t)pg) >> MM_PAGE_SHIFT] = 1;
+    p->npages++;
+    return 0;
+}
+
+void proc_unmap_user_range(int pid, uint32_t start, uint32_t end) {
+    if (pid <= 0 || pid >= PROC_MAX) return;
+    proc_t *p = &procs[pid];
+    if (!p->pd) return;
+    start &= ~(MM_PAGE_SIZE - 1u);
+    for (uint32_t va = start; va < end; va += MM_PAGE_SIZE) {
+        uint32_t old = paging_unmap(p->pd, va);
+        if ((old & PAGE_PRESENT) && (old & PAGE_OWNED)) {
+            page_put(old & 0xFFFFF000u);
+            if (p->npages > 0) p->npages--;
+        }
+    }
+}
+
+void proc_protect_user_range(int pid, uint32_t start, uint32_t end,
+                             int writable) {
+    if (pid <= 0 || pid >= PROC_MAX) return;
+    proc_t *p = &procs[pid];
+    if (!p->pd) return;
+    start &= ~(MM_PAGE_SIZE - 1u);
+    for (uint32_t va = start; va < end; va += MM_PAGE_SIZE)
+        paging_set_user_prot(p->pd, va, writable);
+}
+
+/* ---- N3.4: first-fit user heap with free / coalescing -------------- */
+
+static int uheap_grow(int owner, uint32_t need_end) {
+    proc_t *p = &procs[owner];
+    while (uheap_mapped[owner] < need_end) {
+        if (uheap_mapped[owner] >= uheap_limit[owner]) return -1;
+        if (alloc_user_page(p, uheap_mapped[owner], PAGE_RW | PAGE_USER) != 0)
+            return -1;
+        uheap_mapped[owner] += MM_PAGE_SIZE;
+    }
+    return 0;
+}
+
+void *proc_user_alloc(uint32_t size) {
+    int me = current;
+    if (me <= 0 || procs[me].state != PROC_RUNNING) return 0;
+    int owner = proc_mem_owner(me);
+    if (owner <= 0 || owner >= PROC_MAX || uheap_n[owner] <= 0) return 0;
+    if (size == 0) size = 1;
+    size = (size + 15u) & ~15u;
+
+    for (int i = 0; i < uheap_n[owner]; i++) {
+        ublk_t *b = &uheap[owner][i];
+        if (b->used || b->size < size) continue;
+        uint32_t off = b->off;
+        if (b->size >= size + 32u && uheap_n[owner] < UBLK_MAX) {
+            /* split: shift the tail up and insert the free remainder */
+            for (int k = uheap_n[owner]; k > i + 1; k--)
+                uheap[owner][k] = uheap[owner][k - 1];
+            uheap_n[owner]++;
+            ublk_t *rest = &uheap[owner][i + 1];
+            rest->off  = off + size;
+            rest->size = b->size - size;
+            rest->used = 0;
+            b->size = size;
+        }
+        if (uheap_grow(owner, uheap_base[owner] + off + b->size) != 0)
+            return 0;
+        b->used = 1;
+        return (void *)(uheap_base[owner] + off);
+    }
+    return 0;
+}
+
+void proc_user_free(void *ptr) {
+    int me = current;
+    if (me <= 0 || !ptr) return;
+    int owner = proc_mem_owner(me);
+    if (owner <= 0 || owner >= PROC_MAX) return;
+    uint32_t a = (uint32_t)ptr;
+    if (a < uheap_base[owner] || a >= uheap_limit[owner]) return;
+    uint32_t off = a - uheap_base[owner];
+    for (int i = 0; i < uheap_n[owner]; i++) {
+        ublk_t *b = &uheap[owner][i];
+        if (b->off != off) continue;
+        if (!b->used) return;                    /* double free */
+        b->used = 0;
+        if (i + 1 < uheap_n[owner] && !uheap[owner][i + 1].used &&
+            b->off + b->size == uheap[owner][i + 1].off) {
+            b->size += uheap[owner][i + 1].size;
+            for (int k = i + 1; k + 1 < uheap_n[owner]; k++)
+                uheap[owner][k] = uheap[owner][k + 1];
+            uheap_n[owner]--;
+        }
+        if (i > 0 && !uheap[owner][i - 1].used &&
+            uheap[owner][i - 1].off + uheap[owner][i - 1].size == b->off) {
+            uheap[owner][i - 1].size += b->size;
+            for (int k = i; k + 1 < uheap_n[owner]; k++)
+                uheap[owner][k] = uheap[owner][k + 1];
+            uheap_n[owner]--;
+        }
+        return;
+    }
+}
+
+uint32_t proc_user_heap_used(int owner) {
+    if (owner <= 0 || owner >= PROC_MAX) return 0;
+    uint32_t used = 0;
+    for (int i = 0; i < uheap_n[owner]; i++)
+        if (uheap[owner][i].used) used += uheap[owner][i].size;
+    return used;
+}
+
+uint32_t proc_user_heap_total(int owner) {
+    if (owner <= 0 || owner >= PROC_MAX) return 0;
+    return uheap_limit[owner] - uheap_base[owner];
 }
 
 int proc_wait(int pid) {
     if (pid <= 0 || pid >= PROC_MAX) return -1;
     if (procs[pid].state == PROC_FREE) return -1;
-    while (procs[pid].state != PROC_ZOMBIE) {
-        /* let the PIT interrupt, and with it the scheduler, run */
-        __asm__ volatile ("sti; hlt; cli");
-        if (procs[pid].state == PROC_FREE) return -1;
+    if (current > 0 && procs[pid].state != PROC_ZOMBIE) {
+        int me = current;
+        procs[me].wait_pid = pid;
+        procs[me].state = PROC_BLOCKED;
+        for (;;) {
+            if (procs[pid].state == PROC_ZOMBIE ||
+                procs[pid].state == PROC_FREE) break;
+            if (procs[me].state == PROC_RUNNING)   /* spurious wake: sleep again */
+                procs[me].state = PROC_BLOCKED;
+            __asm__ volatile ("sti; hlt; cli");
+        }
+        procs[me].wait_pid = 0;
+        procs[me].state = PROC_RUNNING;
+    } else {
+        while (procs[pid].state != PROC_ZOMBIE) {
+            /* let the timer interrupt, and with it the scheduler, run */
+            __asm__ volatile ("sti; hlt; cli");
+            if (procs[pid].state == PROC_FREE) return -1;
+        }
     }
+    if (procs[pid].state == PROC_FREE) return -1;
     int code = procs[pid].exit_code;
     proc_reap(pid);
     return code;
@@ -876,7 +1150,10 @@ int proc_kill(int pid) {
     if (pid <= 0 || pid >= PROC_MAX) return -1;
     if (procs[pid].state == PROC_FREE) return -1;
     if (pid == current) return -1;
-    procs[pid].exit_code = (int)(PROC_EXIT_KILLED | 9);   /* SIGKILL */
+    int code = (int)(PROC_EXIT_KILLED | 9);
+    procs[pid].exit_code = code;   /* SIGKILL */
+    if (!procs[pid].user_thread) proc_kill_threads_of(pid, code);
+    proc_wake_waiters(pid);
     proc_reap(pid);
     return 0;
 }

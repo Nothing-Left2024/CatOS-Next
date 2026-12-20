@@ -124,7 +124,8 @@ static const help_cmd_t help_cmds[] = {
     { "disk",            "block backend + MBR/GPT partition table",     1 },
     { "usb",             "USB controllers, mass-storage drives, rescan", 1 },
     { "hwinfo",          "CPU, RAM, SATA ports, PCI, NIC (alias: hw)",  1 },
-    { "cpu",             "CPUs detected and APs online",                1 },
+    { "cpu",             "CPUs detected, per-CPU ticks and IPI counts",  1 },
+    { "smptest",         "N2 AP job / timer / IPI / TLB shootdown test", 1 },
     { "memtest",         "allocator self test",                         1 },
     { "pagesweep",       "map/unmap every page frame once",             1 },
     { "synctest",        "mutex/spinlock/lockdep self test (Phase 1)",   1 },
@@ -508,16 +509,101 @@ static void cmd_disk(char *arg) {
 static void cmd_cpu(void) {
     vga_write("cpus detected: "); print_int(smp_cpu_count()); vga_write("\n");
     vga_write("APs online   : "); print_int(smp_online()); vga_write("\n");
-    for (int i = 0; i < smp_online() && i < 8; i++) {
-        vga_write("  ap"); vga_putc((char)('0' + i));
-        vga_write(" idle ticks: "); print_int((int)smp_ap_ticks(i));
-        vga_write("\n");
+    vga_write("cpu  ticks      ipi_resched  role\n");
+    vga_write("  0  "); print_int((int)smp_cpu_ticks(0));
+    vga_write("      -            BSP scheduler (ring-3 tasks)\n");
+    for (int i = 1; i < 8; i++) {
+        if (!smp_cpu_online(i)) continue;
+        vga_write("  "); print_int(i);
+        vga_write("  "); print_int((int)smp_cpu_ticks(i));
+        vga_write("      "); print_int((int)smp_cpu_ipi_resched(i));
+        vga_write("            AP worker (LAPIC timer + job queue)\n");
     }
-    /* Phase 7 status: the APs are alive but deliberately not scheduled.
-     * Making them run user processes needs per-CPU current/proc tables and
-     * locks around every global -- and this cannot be validated on the
-     * single-CPU test machine, so it stays an explicitly documented gap. */
-    vga_write("scheduler    : UP-only (APs idle; SMP scheduling not enabled)\n");
+    vga_write("scheduler    : BSP runs ring-3; APs run per-CPU jobs/timers\n");
+}
+
+/* N2 acceptance: run a kernel job on an AP while the BSP waits, prove both
+ * CPUs are executing concurrently, and check per-CPU timer/IPI/TLB paths. */
+static volatile uint32_t smptest_hit;
+static volatile uint32_t smptest_val;
+static void smptest_slave(void *arg) {
+    (void)arg;
+    smptest_val = 0x5A5A1234u;
+    __asm__ volatile ("" ::: "memory");
+    __asm__ volatile ("lock incl %0" : "+m"(smptest_hit) :: "memory");
+}
+
+static void cmd_smptest(void) {
+    vga_write("smptest: cpus="); print_int(smp_cpu_count());
+    vga_write(" ap_online="); print_int(smp_online()); vga_write("\n");
+    if (smp_online() < 1) {
+        vga_write("smptest: SKIP (boot with -smp 2 to exercise an AP)\n");
+        return;
+    }
+    int ap = -1;
+    for (int i = 1; i < 8; i++)
+        if (smp_cpu_online(i)) { ap = i; break; }
+    if (ap < 0) { vga_write("smptest: FAIL no online AP slot\n"); return; }
+
+    smptest_hit = 0;
+    smptest_val = 0;
+    __asm__ volatile ("" ::: "memory");
+    uint32_t ticks0 = smp_cpu_ticks(ap);
+    int job = smp_run_job(ap, smptest_slave, 0);
+    if (job < 0) {
+        vga_write("smptest: FAIL could not queue job on AP\n");
+        return;
+    }
+    uint64_t ns0 = time_ns();
+    while (smptest_hit == 0 && time_ns() - ns0 < 2000000000ull)
+        __asm__ volatile ("pause" ::: "memory");
+    int ran = (smptest_hit != 0 && smptest_val == 0x5A5A1234u);
+    int done = 0;
+    for (int i = 0; i < 2000000; i++) {
+        if (smp_job_state(ap, job) == 3) { done = 1; break; }
+        __asm__ volatile ("pause" ::: "memory");
+    }
+
+    /* Let the AP's own LAPIC timer run for a few scheduler ticks. */
+    uint64_t ts0 = time_ns();
+    while (time_ns() - ts0 < 120000000ull) __asm__ volatile ("pause");
+    uint32_t ticks1 = smp_cpu_ticks(ap);
+    int timer_ok = (ticks1 > ticks0);
+
+    /* IPI resched round-trip. */
+    uint32_t ipi0 = smp_cpu_ipi_resched(ap);
+    smp_send_ipi(ap, (int)IPI_RESCHED_VEC);
+    uint64_t ts1 = time_ns();
+    while (smp_cpu_ipi_resched(ap) == ipi0 && time_ns() - ts1 < 500000000ull)
+        __asm__ volatile ("pause");
+    int ipi_ok = (smp_cpu_ipi_resched(ap) > ipi0);
+
+    /* Broadcast TLB shootdown (waits for AP ack). */
+    uint32_t ack0 = smp_tlb_ack_count();
+    smp_tlb_shootdown(0x40000000u);
+    int tlb_ok = (smp_tlb_ack_count() > ack0);
+
+    vga_write("smptest: lapic_timer="); print_int(lapic_timer_active());
+    vga_write(" ap_stage="); print_int((int)smp_cpu_stage(ap));
+    vga_write(" ap_irq="); print_int((int)smp_cpu_irq_count(ap));
+    vga_write(" ap_ipi="); print_int((int)smp_cpu_ipi_resched(ap));
+    vga_write("\n");
+    vga_write("smptest: ap="); print_int(ap);
+    vga_write(" job="); print_int(job);
+    vga_write(" state="); print_int(smp_job_state(ap, job));
+    vga_write(" ran="); print_int(ran);
+    vga_write(" done="); print_int(done);
+    vga_write("\n");
+    vga_write("smptest: ap_ticks "); print_int((int)ticks0);
+    vga_write(" -> "); print_int((int)ticks1);
+    vga_write(" timer="); vga_write(timer_ok ? "PASS" : "FAIL");
+    vga_write(" ipi="); vga_write(ipi_ok ? "PASS" : "FAIL");
+    vga_write(" tlb="); vga_write(tlb_ok ? "PASS" : "FAIL");
+    vga_write("\n");
+    if (ran && done && timer_ok && ipi_ok && tlb_ok)
+        vga_write("smptest: PASS (AP executed a kernel job in parallel)\n");
+    else
+        vga_write("smptest: FAIL\n");
 }
 
 /* Plan N1.1 acceptance: two clock calls five seconds apart must agree with
@@ -3457,6 +3543,7 @@ int shell_exec_line(const char *line, int nested) {
         }
         else if (!strcmp_(cmd, "mount"))      { if (*arg) cmd_partmount(arg); else cmd_mount(); }
         else if (!strcmp_(cmd, "cpu"))        cmd_cpu();
+        else if (!strcmp_(cmd, "smptest"))    cmd_smptest();
         else if (!strcmp_(cmd, "memtest"))    cmd_memtest();
         else if (!strcmp_(cmd, "pagesweep"))  cmd_pagesweep();
         else if (!strcmp_(cmd, "synctest"))   cmd_synctest();
