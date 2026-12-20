@@ -24,6 +24,10 @@
 #include "io.h"
 #include "mouse.h"
 #include "bsod.h"
+#include "time.h"
+#include "dpc.h"
+#include "smp.h"
+#include "ioapic.h"
 
 /* 32-bit interrupt gate descriptor */
 typedef struct {
@@ -165,25 +169,77 @@ static frame_t *exception_dispatch(frame_t *f) {
     for (;;) { __asm__ volatile ("cli; hlt"); }
 }
 
+/* ---- N1.6: ISR time + deferred work accounting -------------------- */
+static uint32_t irq_cnt[16];
+static uint32_t irq_runs[16];
+static uint32_t irq_us10_total[16];
+static uint32_t timer_irq_div;       /* 10 x 1000Hz -> 100Hz proc_tick */
+
+static void irq_note(int irq, uint64_t c0) {
+    uint32_t us10 = tsc_cycles_to_us10(tsc_now() - c0);
+    irq_cnt[irq]++;
+    irq_runs[irq]++;
+    uint32_t t = irq_us10_total[irq];
+    if (t < 0xFFFFFFFFu - us10) irq_us10_total[irq] = t + us10;
+    else                        irq_us10_total[irq] = 0xFFFFFFFFu;
+}
+
+void idt_irq_stat_get(int irq, uint32_t *count, uint32_t *avg_us10,
+                      uint32_t *dpc_runs) {
+    if (count) *count = 0;
+    if (avg_us10) *avg_us10 = 0;
+    if (dpc_runs) *dpc_runs = 0;
+    if (irq < 0 || irq >= 16) return;
+    if (count) *count = irq_cnt[irq];
+    if (avg_us10)
+        *avg_us10 = irq_runs[irq] ? irq_us10_total[irq] / irq_runs[irq] : 0;
+    if (dpc_runs) *dpc_runs = dpc_runs_irq(irq);
+}
+
 static frame_t *irq_dispatch(frame_t *f) {
     int irq = (int)f->vector - 32;
+    if (irq < 0 || irq >= 16) return f;
+    uint64_t c0 = tsc_now();
+
     if (irq == 0) {
-        outb(0x20, 0x20);              /* EOI before scheduling */
-        return proc_tick(f);
+        frame_t *ret = f;
+        if (lapic_timer_active()) {
+            /* N1.3: 1000 Hz LAPIC timer.  Keep the scheduler at 100 Hz by
+             * running proc_tick() every 10th interrupt: all existing
+             * PROC_SLICE/proc_ticks callers still see 10 ms ticks. */
+            lapic_eoi();
+            if (++timer_irq_div >= 10u) {
+                timer_irq_div = 0;
+                ret = proc_tick(f);
+            }
+        } else {
+            outb(0x20, 0x20);          /* PIT fallback: EOI before sched */
+            ret = proc_tick(f);
+        }
+        irq_note(0, c0);
+        if (dpc_pending()) dpc_drain();
+        return ret;
     }
+
     if (irq == 12) {
         /* Drain the 8042 before the EOI: the controller deasserts IRQ12 as
          * soon as its output buffer is empty, and leaving bytes behind just
-         * re-enters the handler forever. */
+         * re-enters the handler forever.  Packet decode is a DPC (N1.6). */
         mouse_irq();
     }
-    if (irq >= 8) outb(0xA0, 0x20);    /* slave */
-    outb(0x20, 0x20);                  /* master */
+    if (ioapic_active()) {
+        lapic_eoi();                   /* N1.4: APIC EOI for all routed IRQs */
+    } else {
+        if (irq >= 8) outb(0xA0, 0x20);/* slave */
+        outb(0x20, 0x20);              /* master */
+    }
 
     /* Phase 9d: tell any driver that claimed this line.  Runs after the EOI
      * so a driver polling later still sees the count even if the line fires
      * again immediately. */
     driver_irq_notify(irq);
+    irq_note(irq, c0);
+    if (dpc_pending()) dpc_drain();
     return f;
 }
 

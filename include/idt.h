@@ -29,4 +29,8 @@ void idt_enable_syscall_gate(void);
 /* Load the existing IDT on another CPU (used by the AP bring-up code). */
 void idt_reload(void);
 
+/* N1.6: per-IRQ ISR timing/DPC counters for the `irqstat` command. */
+void idt_irq_stat_get(int irq, uint32_t *count, uint32_t *avg_us10,
+                      uint32_t *dpc_runs);
+
 #endif

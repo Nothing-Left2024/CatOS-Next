@@ -910,7 +910,7 @@ void proc_list(void) {
         while (v) { b[n++] = (char)('0' + v % 10); v /= 10; }
         while (n) vga_putc(b[--n]);
     }
-    vga_write("  (PIT 100 Hz)\n");
+    vga_write("  (100 Hz scheduler tick)\n");
 }
 
 /* ------------------------------------------------------------------ */

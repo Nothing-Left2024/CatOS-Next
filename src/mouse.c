@@ -28,6 +28,8 @@
 #include "keyboard.h"
 #include "io.h"
 #include "gfx.h"
+#include "dpc.h"
+#include "ioapic.h"
 
 #define MOUSE_PORT_DATA  0x60
 #define MOUSE_PORT_STAT  0x64
@@ -226,19 +228,48 @@ void mouse_init(void) {
         write_ctrl(0x60);
         write_data((uint8_t)cfg);
     }
+    ioapic_unmask(12);       /* N1.4: line is now serviced through the IOAPIC */
 }
 
-/* IRQ12: one or more bytes are waiting in the 8042 output buffer.  Read the
- * status port before every byte so a keyboard byte parked in front of the
- * mouse packet is routed to the keyboard queue instead of being swallowed. */
+/* N1.6: the IRQ12 handler only drains the 8042 into a small ring; packet
+ * decoding / state mutation runs in the DPC after the EOI.  The drain is
+ * still inside the ISR because the 8042 deasserts the line when its
+ * output buffer is empty. */
+#define MOUSE_RING 64
+static uint8_t mouse_ring[MOUSE_RING];
+static volatile int mouse_ring_head, mouse_ring_tail;
+
+static void mouse_dpc_fn(void *arg) {
+    (void)arg;
+    for (;;) {
+        uint32_t fl = irq_save();
+        if (mouse_ring_tail == mouse_ring_head) { irq_restore(fl); break; }
+        uint8_t b = mouse_ring[mouse_ring_tail];
+        mouse_ring_tail = (mouse_ring_tail + 1) % MOUSE_RING;
+        irq_restore(fl);
+        mouse_push_byte(b);
+    }
+}
+
+static dpc_t mouse_dpc = { 0, mouse_dpc_fn, 0, -1, 0 };
+
 void mouse_irq(void) {
     mouse_irq_count++;
     for (int i = 0; i < 32; i++) {
         int st = status();
         if (!(st & 0x01)) break;
-        if (st & 0x20) mouse_push_byte((uint8_t)inb(MOUSE_PORT_DATA));
-        else           kb_push_scancode((uint8_t)inb(MOUSE_PORT_DATA));
+        uint8_t b = (uint8_t)inb(MOUSE_PORT_DATA);
+        if (st & 0x20) {
+            int nh = (mouse_ring_head + 1) % MOUSE_RING;
+            if (nh != mouse_ring_tail) {
+                mouse_ring[mouse_ring_head] = b;
+                mouse_ring_head = nh;
+            }
+        } else {
+            kb_push_scancode(b);
+        }
     }
+    dpc_queue_irq(12, &mouse_dpc);
 }
 
 static void clamp_pos(void) {

@@ -24,6 +24,7 @@
 #include "io.h"
 #include "paging.h"
 #include "idt.h"
+#include "time.h"
 #include <stdint.h>
 
 #define MAX_CPUS       8
@@ -36,9 +37,21 @@
 #define TRAMP_COUNTER  0xF8
 #define TRAMP_STACK    0xFC
 
-#define LAPIC_SVR      0x0F0
-#define LAPIC_ICR_LO   0x300
-#define LAPIC_ICR_HI   0x310
+#define LAPIC_SVR        0x0F0
+#define LAPIC_ICR_LO     0x300
+#define LAPIC_ICR_HI     0x310
+#define LAPIC_EOI        0x0B0
+#define LAPIC_LVT_TIMER  0x320
+#define LAPIC_TIMER_INIT 0x380
+#define LAPIC_TIMER_CUR  0x390
+#define LAPIC_TDCR       0x3E0
+#define IRQ_TIMER_VEC    0x20
+
+/* N1.3: LAPIC timer state.  The scheduler tick stays at 100 Hz (10 timer
+ * interrupts per proc_tick) so all existing PROC_SLICE / proc_ticks callers
+ * keep their 10 ms semantics while the hardware timer runs at 1000 Hz. */
+static int      lapic_timer_on;
+static uint32_t lapic_timer_rate;
 
 #define MSR_APIC_BASE  0x1Bu
 
@@ -104,6 +117,59 @@ static void delay_ms(int ms) {
 
 static uint32_t lapic_read(uint32_t reg) { return lapic[reg / 4]; }
 static void lapic_write(uint32_t reg, uint32_t v) { lapic[reg / 4] = v; }
+
+uint32_t lapic_read_reg(uint32_t reg) { return lapic ? lapic_read(reg) : 0; }
+void lapic_write_reg(uint32_t reg, uint32_t v) { if (lapic) lapic_write(reg, v); }
+void lapic_eoi(void) { if (lapic) lapic_write(LAPIC_EOI, 0); }
+
+/* local unsigned 64/64 division (no libgcc in the kernel) */
+static uint64_t udiv64_s(uint64_t n, uint64_t d) {
+    if (!d) return 0;
+    uint64_t q = 0;
+    int sh = 0;
+    while (!(d & (1ull << 63)) && (d << 1) <= n) { d <<= 1; sh++; }
+    for (; sh >= 0; sh--) {
+        if (n >= d) { n -= d; q |= 1ull << sh; }
+        d >>= 1;
+    }
+    return q;
+}
+
+int lapic_timer_active(void) { return lapic_timer_on; }
+uint32_t lapic_timer_hz(void) { return lapic_timer_on ? lapic_timer_rate : 0; }
+uint32_t timer_irq_hz(void) { return lapic_timer_on ? lapic_timer_rate : 100u; }
+const char *timer_name(void) { return lapic_timer_on ? "APIC timer" : "PIT"; }
+
+int lapic_timer_start(uint32_t hz) {
+    if (!lapic || hz < 10u) return 0;
+
+    /* measure the bus clock with divide-by-16 against the HPET */
+    lapic_write(LAPIC_TDCR, 0x03u);              /* div 16 */
+    lapic_write(LAPIC_LVT_TIMER, 0x10000u);      /* masked, one-shot */
+    lapic_write(LAPIC_TIMER_INIT, 0xFFFFFFFFu);
+    uint64_t t0 = time_ns();
+    while (time_ns() - t0 < 20000000ull) ;        /* 20 ms */
+    uint64_t dt = time_ns() - t0;
+    uint32_t cur = lapic_read(LAPIC_TIMER_CUR);
+    lapic_write(LAPIC_TIMER_INIT, 0);
+    if (dt < 1000000ull) return 0;
+    uint32_t elapsed = 0xFFFFFFFFu - cur;
+    if (elapsed < 16u) return 0;
+    uint64_t ticks_per_sec = udiv64_s((uint64_t)elapsed * 1000000000ull, dt);
+    if (ticks_per_sec < 1000ull || ticks_per_sec > 1000000000ull) return 0;
+    uint64_t init = udiv64_s(ticks_per_sec, hz);
+    if (init == 0 || init > 0xFFFFFFFFull) return 0;
+
+    lapic_write(LAPIC_TDCR, 0x03u);
+    lapic_write(LAPIC_LVT_TIMER, 0x20000u | IRQ_TIMER_VEC);  /* periodic */
+    lapic_write(LAPIC_TIMER_INIT, (uint32_t)init);
+    lapic_timer_rate = hz;
+    lapic_timer_on = 1;
+
+    /* Mask the PIT IRQ0 on the 8259: two clocks would double proc_ticks. */
+    outb(0x21, (uint8_t)(inb(0x21) | 0x01u));
+    return 1;
+}
 
 /* COM1 diagnostics: help boot problems on hardware we cannot inspect. */
 static void s_com1(const char *s) {

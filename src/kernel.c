@@ -10,6 +10,8 @@
 #include "paging.h"
 #include "time.h"
 #include "surface.h"
+#include "dpc.h"
+#include "ioapic.h"
 #include "proc.h"
 #include "ipc.h"
 #include "auth.h"
@@ -239,9 +241,11 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
     kb_init();
     paging_init();       /* identity-map the kernel, add CR3/CR0.PG */
     (void)((int (*)(void))hpet_init)();   /* N1.1 monotonic clock (needs MMIO) */
+    (void)tsc_calibrate();               /* N1.2 TSC vs HPET */
     surf_init(32u << 20);                 /* A7 surface arena */
     klog_add("PAGING", "identity map + CR0.PG/WP enabled");
     bootsplash_step(46, "paging");
+    dpc_init();          /* N1.6 deferred work queue */
     proc_init();         /* PIC + PIT 100 Hz, shell becomes task 0 */
     klog_add("PROC", "scheduler up (PIT 100 Hz)");
     bootsplash_step(54, "scheduler");
@@ -316,6 +320,18 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
             vga_write(", uniprocessor");
         }
         vga_write("\n");
+    }
+    /* N1.3: local APIC timer at 1000 Hz replaces the PIT tick. */
+    if (lapic_timer_start(1000u)) {
+        vga_write("timer: LAPIC 1000 Hz (PIT IRQ0 masked)\n");
+        /* N1.4: route external IRQs through the IOAPIC to the BSP. */
+        if (ioapic_init()) {
+            vga_write("ioapic: on (IRQs masked until claimed)\n");
+        } else {
+            vga_write("ioapic: unavailable (PIC fallback)\n");
+        }
+    } else {
+        vga_write("timer: PIT 100 Hz (APIC timer unavailable)\n");
     }
 
     bootsplash_step(88, "network");

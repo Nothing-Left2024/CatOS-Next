@@ -102,3 +102,73 @@ uint64_t time_ns(void) {
 uint64_t time_ms(void)        { return udiv64(time_ns(), 1000000ull); }
 uint32_t hpet_hz(void)        { return hpet_ok ? hpet_ticks_per_sec : 0u; }
 int      hpet_active(void)    { return hpet_ok; }
+
+/* ------------------------------------------------------------------ */
+/* N1.2: TSC calibration                                              */
+/* ------------------------------------------------------------------ */
+static uint32_t tsc_per_us;
+static int      tsc_ok_flag;
+static int      tsc_inv_flag;
+
+static void tsc_cpuid(uint32_t leaf, uint32_t *a, uint32_t *b,
+                      uint32_t *c, uint32_t *d) {
+    __asm__ volatile ("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d)
+                              : "a"(leaf), "c"(0));
+}
+
+uint64_t tsc_now(void) {
+    uint32_t lo, hi;
+    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+int tsc_calibrate(void) {
+    uint32_t a, b, c, d;
+    tsc_cpuid(0, &a, &b, &c, &d);
+    if (a < 1) return 0;
+    tsc_cpuid(1, &a, &b, &c, &d);
+    if (!(d & (1u << 4))) return 0;              /* CPUID.1:EDX.TSC */
+
+    tsc_inv_flag = 0;
+    tsc_cpuid(0x80000000u, &a, &b, &c, &d);
+    if (a >= 0x80000007u) {
+        tsc_cpuid(0x80000007u, &a, &b, &c, &d);
+        if (d & (1u << 8)) tsc_inv_flag = 1;     /* invariant TSC */
+    }
+    if (!hpet_ok) return 0;                      /* need the HPET reference */
+
+    if (hpet_ticks_per_sec < 1000u) return 0;
+    /* Poll the raw HPET counter directly (no udiv64 inside the sampling
+     * window); 100 ms makes the TSC/HPET ratio accurate to well under 1%. */
+    uint64_t raw0 = *reg(HPET_REG_COUNTER);
+    uint64_t c0 = tsc_now();
+    uint64_t need = (uint64_t)hpet_ticks_per_sec / 10ull;
+    if (need < 10ull) need = 10ull;
+    while ((*reg(HPET_REG_COUNTER) - raw0) < need) ;
+    uint64_t c1 = tsc_now();
+    uint64_t raw1 = *reg(HPET_REG_COUNTER);
+    uint64_t dt = udiv64((raw1 - raw0) * (uint64_t)hpet_period_fs, 1000000ull);
+    if (dt < 1000000ull) return 0;
+    uint64_t cyc = c1 - c0;
+    uint64_t cpu = udiv64(cyc * 1000ull, dt);   /* cycles per microsecond */
+    if (cpu < 1 || cpu > 100000000ull) return 0;
+    tsc_per_us = (uint32_t)cpu;
+    tsc_ok_flag = 1;
+    return 1;
+}
+
+int tsc_ready(void) { return tsc_ok_flag; }
+int tsc_invariant(void) { return tsc_inv_flag; }
+
+uint32_t tsc_cycles_to_us10(uint64_t cycles) {
+    if (!tsc_ok_flag || !tsc_per_us) return 0;
+    uint64_t v = udiv64(cycles * 10ull, (uint64_t)tsc_per_us);
+    if (v > 0xFFFFFFFFull) v = 0xFFFFFFFFull;
+    return (uint32_t)v;
+}
+
+uint32_t tsc_ms_between(uint64_t c0, uint64_t c1) {
+    if (!tsc_ok_flag || !tsc_per_us || c1 <= c0) return 0;
+    uint64_t us = udiv64(c1 - c0, (uint64_t)tsc_per_us);
+    return (uint32_t)udiv64(us, 1000ull);
+}

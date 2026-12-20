@@ -37,6 +37,9 @@
 #include "driver.h"
 #include "perm.h"
 #include "version.h"
+#include "time.h"
+#include "idt.h"
+#include "ioapic.h"
 
 /* ---------- tiny libc ---------- */
 static void dbg(const char *s) {
@@ -115,7 +118,7 @@ static const help_cmd_t help_cmds[] = {
     { "echo TEXT",       "print TEXT back",                             1 },
     { "about",           "system banner",                               1 },
     { "uname",           "OS name, version and build stamp",            1 },
-    { "clock",           "monotonic clock: source, rate, uptime",        1 },
+    { "clock [-t]",      "monotonic clock; -t compares TSC against HPET", 1 },
     { "date",            "show the RTC date/time",                      1 },
     { "mem",             "RAM size, page frames, kernel heap",          1 },
     { "disk",            "block backend + MBR/GPT partition table",     1 },
@@ -520,10 +523,33 @@ static void cmd_cpu(void) {
 /* Plan N1.1 acceptance: two clock calls five seconds apart must agree with
  * a wall clock to within 50 ms.  Printed as s.mmm so the millisecond field
  * is directly comparable. */
-static void cmd_clock(void) {
-    extern uint64_t time_ms(void);
-    extern uint32_t hpet_hz(void);
-    extern int      hpet_active(void);
+static void cmd_clock_tsc(void) {
+    if (!tsc_ready() && !tsc_calibrate()) {
+        vga_write("tsc    : unavailable (no CPUID.TSC or no HPET reference)\n");
+        return;
+    }
+    vga_write("tsc    : calibrated, invariant=");
+    vga_write(tsc_invariant() ? "yes\n" : "no\n");
+    uint32_t h0 = (uint32_t)time_ms();
+    uint64_t c0 = tsc_now();
+    while ((uint32_t)((uint32_t)time_ms() - h0) < 1000u) ;
+    uint64_t c1 = tsc_now();
+    uint32_t h1 = (uint32_t)time_ms();
+    uint32_t hms = h1 - h0;
+    uint32_t tms = tsc_ms_between(c0, c1);
+    vga_write("hpet   : "); print_int((int)hms); vga_write(" ms\n");
+    vga_write("tsc    : "); print_int((int)tms); vga_write(" ms\n");
+    uint32_t diff = hms > tms ? hms - tms : tms - hms;
+    uint32_t permille = hms ? (diff * 1000u) / hms : 0;
+    vga_write("diff   : "); print_int((int)diff); vga_write(" ms (");
+    print_int((int)(permille / 10)); vga_write("."); print_int((int)(permille % 10));
+    vga_write("%)\n");
+    vga_write(permille < 10u ? "PASS (<1%)\n" : "FAIL (>=1%)\n");
+}
+
+static void cmd_clock(char *arg) {
+    while (arg && *arg == ' ') arg++;
+    if (arg && arg[0] == '-' && arg[1] == 't') { cmd_clock_tsc(); return; }
 
     /* Stay inside 32 bits: the kernel has no libgcc, and a uint64_t divide
      * here would pull in __udivdi3.  49 days of milliseconds fits in u32,
@@ -533,6 +559,11 @@ static void cmd_clock(void) {
     vga_write(hpet_active() ? "HPET\n" : "PIT fallback (10 ms)\n");
     vga_write("rate   : ");
     print_int((int)hpet_hz());
+    vga_write(" Hz\n");
+    vga_write("timer  : ");
+    vga_write(timer_name());
+    vga_write(" ");
+    print_int((int)timer_irq_hz());
     vga_write(" Hz\n");
     vga_write("uptime : ");
     print_int((int)(ms / 1000u));
@@ -1361,19 +1392,48 @@ static void cmd_theme(char *arg) {
 }
 
 static void cmd_irqstat(void) {
-    for (int i = 1; i < 16; i++) {
+    for (int i = 0; i < 16; i++) {
         int owner = 0;
-        uint32_t cnt = 0;
-        driver_irq_stat(i, &owner, &cnt);
-        if (!owner && !cnt) continue;
+        uint32_t pending = 0;
+        driver_irq_stat(i, &owner, &pending);
+        uint32_t cnt = 0, avg10 = 0, dpc = 0;
+        idt_irq_stat_get(i, &cnt, &avg10, &dpc);
+        if (i != 0 && !owner && !pending && !cnt && !dpc) continue;
         vga_write("irq");
         print_int(i);
         vga_write(": owner=");
         print_int(owner);
         vga_write(" pending=");
+        print_int((int)pending);
+        vga_write(" count=");
         print_int((int)cnt);
+        vga_write(" avg_isr_us=");
+        print_int((int)(avg10 / 10));
+        vga_write(".");
+        print_int((int)(avg10 % 10));
+        vga_write(" dpc_runs=");
+        print_int((int)dpc);
+        if (i == 0) {
+            vga_write("  [");
+            vga_write(timer_name());
+            vga_write(" ");
+            print_int((int)timer_irq_hz());
+            vga_write("Hz");
+            if (lapic_timer_active()) vga_write(", PIT masked");
+            vga_write("]");
+        }
+        if (ioapic_active()) {
+            vga_write(" dest=");
+            print_int(ioapic_dest(i));
+        }
         vga_write("\n");
     }
+    vga_write("ioapic: ");
+    if (ioapic_active()) {
+        vga_write("on ver="); print_int(ioapic_version());
+        vga_write(" bsp_apic="); print_int(ioapic_dest(0));
+    } else vga_write("off (8259 PIC)");
+    vga_write("\n");
 }
 
 /* Phase 9d: prove a claimed IRQ reaches its driver.  int 0x21 is the IRQ1
@@ -3386,7 +3446,7 @@ int shell_exec_line(const char *line, int nested) {
         }
         else if (!strcmp_(cmd, "about"))      cmd_about();
         else if (!strcmp_(cmd, "uname"))      cmd_uname();
-        else if (!strcmp_(cmd, "clock"))      cmd_clock();
+        else if (!strcmp_(cmd, "clock"))      cmd_clock(arg);
         else if (!strcmp_(cmd, "date"))       cmd_date();
         else if (!strcmp_(cmd, "mem"))        cmd_mem();
         else if (!strcmp_(cmd, "disk"))       cmd_disk(arg);
