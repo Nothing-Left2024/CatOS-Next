@@ -19,6 +19,7 @@
 #include "job.h"
 #include "shell.h"
 #include "vma.h"
+#include "bootsrc.h"
 
 /* ------------------------------------------------------------------ */
 /* console / input / time wrappers                                    */
@@ -703,6 +704,36 @@ static int api_mprotect(unsigned int addr, unsigned int len, int prot) {
     return vma_mprotect(owner, addr, len, prot);
 }
 
+/* API 2.28: program lookup / env / boot medium / rich Start menu */
+static int api_fs_which(const char *name, char *out, int max) {
+    if (!out || max <= 0) return -1;
+    return fs_which(name, out, max);
+}
+static int api_env_get(const char *name, char *out, int max) {
+    if (!out || max <= 0) return -1;
+    const char *v = name ? shell_env_get(name) : 0;
+    if (!v) { out[0] = 0; return -1; }
+    int i = 0;
+    while (v[i] && i < max - 1) { out[i] = v[i]; i++; }
+    out[i] = 0;
+    return i;
+}
+static int api_boot_medium(void) { return boot_medium(); }
+static int api_start_item_icon(const char *label, int tag, int icon, int flags) {
+    return cde_start_item_icon(label, tag, icon, flags);
+}
+static int api_start_side_item(const char *label, int tag, int icon, int flags) {
+    return cde_start_side_item(label, tag, icon, flags);
+}
+static void api_start_user(const char *name) { cde_start_user(name); }
+static void api_start_shutdown(const char *label, int tag) {
+    cde_start_shutdown(label, tag);
+}
+static void api_start_programs(const char *label, int tag) {
+    cde_start_programs(label, tag);
+}
+static void api_start_search(const char *hint) { cde_start_search(hint); }
+
 /* API 2.24: streamed file reads for user-mode drivers.  The editor-view
  * fd_open/fd_read path is capped at FS_BUFFER_MAX (128 KB) and has no seek
  * offset, so a self-contained player cannot read a real MP3 that way.  These
@@ -1013,7 +1044,11 @@ static catos_api_t ce_api = {
     /* API 2.26: desktop icon refresh + volume navigation */
     api_desk_clear, api_fs_chdir, api_fs_volume_name,
     /* API 2.27: demand-paged anonymous memory */
-    api_mmap, api_munmap, api_mprotect
+    api_mmap, api_munmap, api_mprotect,
+    /* API 2.28: lookup/env/boot medium/rich Start menu */
+    api_fs_which, api_env_get, api_boot_medium,
+    api_start_item_icon, api_start_side_item, api_start_user,
+    api_start_shutdown, api_start_programs, api_start_search
 };
 
 /* Runtime view of the table for the ring-3 trampoline builder.  Every

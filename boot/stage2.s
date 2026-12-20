@@ -67,7 +67,10 @@ stage2_start:
     mov %ax, %ss
     mov $STACK16, %sp
     sti
-    movb $0x80, A_DRIVE
+    /* stage1 receives the BIOS boot drive in DL and jumps here with it
+     * intact.  Preserve it (hardcoding 0x80 made a second/third disk read
+     * the wrong drive and reported the wrong disk to the kernel). */
+    movb %dl, A_DRIVE
 
     /* --- A20 gate (fast method) --- */
     inb $0x92, %al
@@ -163,7 +166,8 @@ load_done:
     movl $640, (MBI_ADDR+4)          /* mem_lower in KiB */
     movzwl A_MEMUP, %eax
     movl %eax, (MBI_ADDR+8)          /* mem_upper in KiB */
-    movl $0x80, (MBI_ADDR+12)        /* boot_device: 0x80 = first hard disk */
+    movzbl A_DRIVE, %eax
+    movl %eax, (MBI_ADDR+12)         /* boot_device: real BIOS boot drive */
     movl $0, (MBI_ADDR+16)           /* cmdline */
     movl $0, (MBI_ADDR+20)           /* mods_count */
     movl $0, (MBI_ADDR+24)           /* mods_addr */

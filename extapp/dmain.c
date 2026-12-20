@@ -186,11 +186,23 @@ int run_ce_path(const char *path) {
  * programs get ICON_PROG_BASE + index and the path lives in icon_progs[].
  * A missing file falls back to the four built-ins. */
 #define ICON_PROG_BASE 1000
-#define ICON_PROG_MAX  8
+#define ICON_PROG_MAX  24
 #define ICONS_PATH     "/etc/desktop.icons"
+#define STARTMENU_PATH "/etc/startmenu"
 
 static char icon_progs[ICON_PROG_MAX][72];
 static int  icon_prog_n;
+
+/* Register a program path/name from /etc/startmenu or /etc/desktop.icons;
+ * returns the command tag to emit, or -1 when the table is full. */
+static int prog_add(catos_api_t *api, const char *p) {
+    if (!p || !*p) return -1;
+    for (int i = 0; i < icon_prog_n; i++)
+        if (api->strcmp(icon_progs[i], p) == 0) return ICON_PROG_BASE + i;
+    if (icon_prog_n >= ICON_PROG_MAX) return -1;
+    scpy_n(icon_progs[icon_prog_n], p, sizeof(icon_progs[0]));
+    return ICON_PROG_BASE + icon_prog_n++;
+}
 
 /* Kinds are 1..5 (see cde.h): 1 computer, 2 folder, 3 terminal,
  * 4 editor, 5 generic app. */
@@ -205,12 +217,21 @@ static int icon_kind_from(const char *s) {
 static int builtin_tag(const char *p) {
     catos_api_t *api = CE_API();
     if (api->strcmp(p, "@fm") == 0)       return CMD_FM;
+    if (api->strcmp(p, "@computer") == 0) return CMD_ROOT;
+    if (api->strcmp(p, "@root") == 0)     return CMD_ROOT;
     if (api->strcmp(p, "@term") == 0)     return CMD_TERM;
     if (api->strcmp(p, "@editor") == 0)   return CMD_EDITOR;
     if (api->strcmp(p, "@docs") == 0)     return CMD_DOCS;
     if (api->strcmp(p, "@settings") == 0) return CMD_SETTINGS;
+    if (api->strcmp(p, "@control") == 0)  return CMD_SETTINGS;
     if (api->strcmp(p, "@dev") == 0)      return CMD_DEV;
     if (api->strcmp(p, "@home") == 0)     return CMD_HOME;
+    if (api->strcmp(p, "@pictures") == 0) return CMD_PICTURES;
+    if (api->strcmp(p, "@music") == 0)    return CMD_MUSIC;
+    if (api->strcmp(p, "@programs") == 0) return CMD_PROGRAMS;
+    if (api->strcmp(p, "@help") == 0)     return CMD_HELP;
+    if (api->strcmp(p, "@about") == 0)    return CMD_ABOUT;
+    if (api->strcmp(p, "@shutdown") == 0) return CMD_SHUTDOWN;
     return -1;
 }
 
@@ -266,15 +287,7 @@ static void icons_load(catos_api_t *api) {
                 }
                 if (prog && *prog) {
                     int tag = builtin_tag(prog);
-                    if (tag < 0) {
-                        if (icon_prog_n < ICON_PROG_MAX) {
-                            api->strcpy(icon_progs[icon_prog_n], prog);
-                            tag = ICON_PROG_BASE + icon_prog_n;
-                            icon_prog_n++;
-                        } else {
-                            tag = -1;
-                        }
-                    }
+                    if (tag < 0) tag = prog_add(api, prog);
                     if (tag >= 0) {
                         icon_seed_add(label, icon_kind_from(kind), tag);
                         any = 1;
@@ -328,6 +341,98 @@ static void icons_load(catos_api_t *api) {
     }
 }
 
+/* ---- Start menu from the boot volume's /etc/startmenu (API 2.28) ---- */
+static int eq_s(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *a == *b) { a++; b++; }
+    return *a == 0 && *b == 0;
+}
+
+static int start_icon_from(const char *s) {
+    if (eq_s(s, "computer")) return CDE_START_ICON_COMPUTER;
+    if (eq_s(s, "terminal")) return CDE_START_ICON_TERMINAL;
+    if (eq_s(s, "editor"))   return CDE_START_ICON_EDITOR;
+    if (eq_s(s, "folder"))   return CDE_START_ICON_FOLDER;
+    if (eq_s(s, "settings")) return CDE_START_ICON_SETTINGS;
+    if (eq_s(s, "calc"))     return CDE_START_ICON_CALC;
+    if (eq_s(s, "info"))     return CDE_START_ICON_INFO;
+    if (eq_s(s, "docs"))     return CDE_START_ICON_DOCS;
+    if (eq_s(s, "pictures")) return CDE_START_ICON_PICTURES;
+    if (eq_s(s, "music"))    return CDE_START_ICON_MUSIC;
+    if (eq_s(s, "games"))    return CDE_START_ICON_GAMES;
+    if (eq_s(s, "help"))     return CDE_START_ICON_HELP;
+    if (eq_s(s, "control"))  return CDE_START_ICON_CONTROL;
+    if (eq_s(s, "devices"))  return CDE_START_ICON_DEVICES;
+    return CDE_START_ICON_APP;
+}
+
+/* Each line: side|label|program|icon   (side: left or right)
+ * program: @builtin shortcut or a CE name/path resolved at launch time
+ * with the shared cwd -> PATH -> /bin rule on the mounted boot volume. */
+static void startmenu_load(catos_api_t *api) {
+    api->cde_start_clear();
+    api->cde_start_search("Search programs and files");
+    char user[24];
+    user[0] = 0;
+    if (api->env_get) api->env_get("USER", user, (int)sizeof(user));
+    api->cde_start_user(user[0] ? user : "user");
+
+    char b[1024];
+    int n = api->cat(STARTMENU_PATH, b, (int)sizeof(b) - 1);
+    int left_n = 0, right_n = 0;
+    if (n > 0) {
+        b[n] = 0;
+        char *p = b;
+        while (*p) {
+            char *e = p;
+            while (*e && *e != '\n' && *e != '\r') e++;
+            char sv = *e;
+            *e = 0;
+            if (*p && *p != '#' && *p != ';') {
+                char *f[4] = { 0, 0, 0, 0 };
+                int nf = 0;
+                char *q = p;
+                while (nf < 4) {
+                    f[nf++] = q;
+                    while (*q && *q != '|') q++;
+                    if (*q == '|') { *q = 0; q++; }
+                    else break;
+                }
+                if (nf >= 3 && f[1][0] && f[2][0]) {
+                    int tag = builtin_tag(f[2]);
+                    if (tag < 0) tag = prog_add(api, f[2]);
+                    if (tag >= 0) {
+                        int ik = start_icon_from(nf >= 4 ? f[3] : "app");
+                        if (eq_s(f[0], "right")) {
+                            if (api->cde_start_side_item(f[1], tag, ik, 0) >= 0)
+                                right_n++;
+                        } else {
+                            if (api->cde_start_item_icon(f[1], tag, ik, 0) >= 0)
+                                left_n++;
+                        }
+                    }
+                }
+            }
+            *e = sv;
+            if (sv == 0) break;
+            p = e + 1;
+        }
+    }
+    if (left_n + right_n == 0) {
+        /* old volume without /etc/startmenu: Win7-style built-in defaults */
+        api->cde_start_item_icon("My Computer", CMD_ROOT, CDE_START_ICON_COMPUTER, 0);
+        api->cde_start_item_icon("Terminal", CMD_TERM, CDE_START_ICON_TERMINAL, 0);
+        api->cde_start_item_icon("Editor", CMD_EDITOR, CDE_START_ICON_EDITOR, 0);
+        api->cde_start_item_icon("Settings", CMD_SETTINGS, CDE_START_ICON_SETTINGS, 0);
+        api->cde_start_side_item("Documents", CMD_DOCS, CDE_START_ICON_DOCS, 0);
+        api->cde_start_side_item("Computer", CMD_ROOT, CDE_START_ICON_COMPUTER, 0);
+        api->cde_start_side_item("Control Panel", CMD_SETTINGS, CDE_START_ICON_CONTROL, 0);
+        api->cde_start_side_item("Help and Support", CMD_HELP, CDE_START_ICON_HELP, 0);
+    }
+    api->cde_start_programs("All programs", CMD_PROGRAMS);
+    api->cde_start_shutdown("Shut down", CMD_SHUTDOWN);
+}
+
 static unsigned int desk_dir_sig(catos_api_t *api) {
     static struct ls_buf sl;
     sl.n = 0;
@@ -358,23 +463,32 @@ static void shell_cmd(int tag) {
         }
         return;
     }
-    /* Desktop icon pointing at a real program: start it as a job so the
-     * desktop keeps repainting while it runs.  Handled before the switch
-     * because the tag space is an index, not a command id. */
+    /* Desktop icon / Start menu entry pointing at a real program: resolve
+     * on the mounted boot volume (cwd first, then PATH, then /bin) and launch
+     * it through the normal console/GUI classification. */
     if (tag >= ICON_PROG_BASE) {
+        catos_api_t *api = CE_API();
         int idx = tag - ICON_PROG_BASE;
-        if (idx >= 0 && idx < icon_prog_n)
-            CE_API()->cde_job_start(USER_HOME, icon_progs[idx], "");
+        if (idx >= 0 && idx < icon_prog_n) {
+            char rp[PATH_MAX];
+            if (api->fs_which(icon_progs[idx], rp, (int)sizeof(rp)) == 0)
+                run_ce_path(rp);
+        }
         return;
     }
     switch (tag) {
     case CMD_FM:       fm_open_path(USER_HOME); break;
+    case CMD_ROOT:     fm_open_path("/"); break;
     case CMD_TERM:     term_open(USER_HOME); break;
     case CMD_EDITOR:   ed_open(""); break;
-    case CMD_DOCS:     fm_open_path("/appdevelop"); break;
+    case CMD_DOCS:     fm_open_path("/home/user/Documents"); break;
+    case CMD_PICTURES: fm_open_path("/home/user/Pictures"); break;
+    case CMD_MUSIC:    fm_open_path("/home/user/Music"); break;
+    case CMD_PROGRAMS: fm_open_path("/bin"); break;
     case CMD_HOME:     fm_open_path(USER_HOME); break;
     case CMD_DEV:      fm_open_path("/dev"); break;
     case CMD_SETTINGS: set_open(); break;
+    case CMD_HELP:
     case CMD_ABOUT: {
         term_open(USER_HOME);
         /* term_open() leaves cur where it was, so look the window up */
@@ -384,16 +498,27 @@ static void shell_cmd(int tag) {
         if (t) {
             app_t *keep = cur;
             cur = t;
-            term_put("CatOS 0.17 / CDE 0.17 / desktop 0.17");
-            term_put("file manager + rename + menus,");
-            term_put("program windows for GUI apps");
-            {
+            if (tag == CMD_HELP) {
+                term_put("CatOS quick help");
+                term_put("Double-click icons or use Start.");
+                term_put("Terminal: type help for shell commands.");
+                term_put("Program lookup: cwd .ce -> PATH -> /bin");
+            } else {
+                term_put("CatOS 0.17 / CDE 0.17 / desktop 0.17");
+                term_put("file manager + rename + menus,");
+                term_put("program windows for GUI apps");
                 char vol[24];
                 vol[0] = 0;
                 if (CE_API()->fs_volume_name) CE_API()->fs_volume_name(vol, sizeof(vol));
                 if (vol[0]) {
                     term_put("boot volume: ");
                     term_put(vol);
+                }
+                term_put("boot medium: ");
+                {
+                    int bm = CE_API()->boot_medium ? CE_API()->boot_medium() : 0;
+                    term_put(bm == 2 ? "cd-rom (live RAM disk)"
+                             : bm == 1 ? "hard disk" : "unknown");
                 }
             }
             cur = keep;
@@ -586,17 +711,7 @@ int ce_main(int argc, char **argv) {
     }
 
     api->cde_start_button("Start");
-    api->cde_start_clear();
-    api->cde_start_item("My Computer",    CMD_FM, 0);
-    api->cde_start_item("Terminal",       CMD_TERM, 0);
-    api->cde_start_item("Editor",         CMD_EDITOR, 0);
-    api->cde_start_item("Settings...",    CMD_SETTINGS, 0);
-    api->cde_start_item("", 0, CDE_MENU_SEP);
-    api->cde_start_item("Home",           CMD_HOME, 0);
-    api->cde_start_item("Devices (/dev)", CMD_DEV, 0);
-    api->cde_start_item("About CatOS",    CMD_ABOUT, 0);
-    api->cde_start_item("", 0, CDE_MENU_SEP);
-    api->cde_start_item("Shut Down...",   CMD_SHUTDOWN, 0);
+    startmenu_load(api);
 
     api->cde_redraw();
 

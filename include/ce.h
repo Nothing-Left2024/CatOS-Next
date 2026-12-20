@@ -406,6 +406,22 @@ typedef struct catos_api {
                          int prot, int flags);
     int      (*munmap)(unsigned int addr, unsigned int len);
     int      (*mprotect)(unsigned int addr, unsigned int len, int prot);
+
+    /* API 2.28: volume-aware program lookup, environment, boot medium and
+     * the two-column Start menu.  fs_which() resolves a program the same
+     * way the shell does: explicit path, current directory's .ce first,
+     * then $PATH, then /bin -- on the boot volume currently mounted. */
+    int      (*fs_which)(const char *name, char *out, int max);
+    int      (*env_get)(const char *name, char *out, int max);
+    int      (*boot_medium)(void);   /* 0 unknown, 1 disk, 2 CD-ROM/RAM live */
+    int      (*cde_start_item_icon)(const char *label, int tag, int icon,
+                                    int flags);
+    int      (*cde_start_side_item)(const char *label, int tag, int icon,
+                                    int flags);
+    void     (*cde_start_user)(const char *name);
+    void     (*cde_start_shutdown)(const char *label, int tag);
+    void     (*cde_start_programs)(const char *label, int tag);
+    void     (*cde_start_search)(const char *hint);
 } catos_api_t;
 
 #define CE_PROT_READ   1
@@ -415,7 +431,7 @@ typedef struct catos_api {
 
 /* Number of callable slots; used by the stub builder and as a compile-time
  * cross-check between the two headers (see ce.c). */
-#define CE_API_SLOTS 191
+#define CE_API_SLOTS 200
 
 /* install the API table (called once at boot) */
 void ce_init(void);

@@ -369,6 +369,20 @@ typedef struct catos_api {
                          int prot, int flags);
     int      (*munmap)(unsigned int addr, unsigned int len);
     int      (*mprotect)(unsigned int addr, unsigned int len, int prot);
+
+    /* API 2.28: volume-aware CE resolution, env, boot medium, rich Start
+     * menu.  fs_which order: path -> cwd .ce -> $PATH dirs -> /bin. */
+    int      (*fs_which)(const char *name, char *out, int max);
+    int      (*env_get)(const char *name, char *out, int max);
+    int      (*boot_medium)(void);   /* 0 unknown, 1 disk, 2 CD-ROM/RAM live */
+    int      (*cde_start_item_icon)(const char *label, int tag, int icon,
+                                    int flags);
+    int      (*cde_start_side_item)(const char *label, int tag, int icon,
+                                    int flags);
+    void     (*cde_start_user)(const char *name);
+    void     (*cde_start_shutdown)(const char *label, int tag);
+    void     (*cde_start_programs)(const char *label, int tag);
+    void     (*cde_start_search)(const char *hint);
 } catos_api_t;
 
 #define CE_PROT_READ   1
@@ -376,9 +390,31 @@ typedef struct catos_api {
 #define CE_MAP_ANON    1
 #define CE_MAP_FIXED   0x10
 
+/* Start menu icon kinds for cde_start_item_icon / cde_start_side_item */
+#ifndef CDE_START_ICON_PROGRAM
+#define CDE_START_ICON_PROGRAM  0
+#define CDE_START_ICON_COMPUTER 1
+#define CDE_START_ICON_TERMINAL 2
+#define CDE_START_ICON_EDITOR   3
+#define CDE_START_ICON_FOLDER   4
+#define CDE_START_ICON_SETTINGS 5
+#define CDE_START_ICON_CALC     6
+#define CDE_START_ICON_INFO     7
+#define CDE_START_ICON_DOCS     8
+#define CDE_START_ICON_PICTURES 9
+#define CDE_START_ICON_MUSIC    10
+#define CDE_START_ICON_GAMES    11
+#define CDE_START_ICON_HELP     12
+#define CDE_START_ICON_CONTROL  13
+#define CDE_START_ICON_DEVICES  14
+#define CDE_START_ICON_APP      15
+#define CDE_START_ICON_MAX      15
+#endif
+#define CE_START_SIDE_MAX 8
+
 /* Must match include/ce.h and CE_API_SLOTS; the kernel asserts this at
  * compile time so a forgotten member cannot fail silently at runtime. */
-#define CE_ABI_SLOTS 191
+#define CE_ABI_SLOTS 200
 
 /* the kernel overwrites this slot before entry; declare it in each app */
 extern catos_api_t *__ce_api;

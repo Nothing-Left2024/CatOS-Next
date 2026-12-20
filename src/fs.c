@@ -6,6 +6,7 @@
 #include "part.h"
 #include "block.h"
 #include "vga.h"
+#include "shell.h"
 
 /* CatOS filesystem: thin compatibility layer over the FAT32 driver.
  * All paths are handled as absolute; relative paths are joined to the
@@ -1196,6 +1197,67 @@ int fs_ce_kind(const char *path) {
     if (hdr[0] != 'C' || hdr[1] != 'E' || hdr[2] != '0' || hdr[3] != '1')
         return -1;
     return (int)(hdr[7]);           /* entry >> 24 */
+}
+
+/* Build dir/name(.ce) and test whether it is a readable CE program. */
+static int which_try(const char *dir, const char *name, char *out, int cap) {
+    char cand[FS_PATH_MAX + 32];
+    int n = 0;
+    if (dir && *dir) {
+        const char *d = dir;
+        while (*d && n < (int)sizeof(cand) - 1) cand[n++] = *d++;
+        if (n > 0 && cand[n - 1] != '/' && n < (int)sizeof(cand) - 1)
+            cand[n++] = '/';
+    }
+    const char *s = name;
+    while (*s && n < (int)sizeof(cand) - 6) cand[n++] = *s++;
+    int had_ce = n >= 3 && cand[n - 3] == '.' &&
+                 ((cand[n - 2] | 0x20) == 'c') && ((cand[n - 1] | 0x20) == 'e');
+    if (!had_ce) { cand[n++] = '.'; cand[n++] = 'c'; cand[n++] = 'e'; }
+    cand[n] = 0;
+    if (fs_ce_kind(cand) < 0) return -1;
+    if (out && cap > 0) {
+        int i = 0;
+        while (cand[i] && i < cap - 1) { out[i] = cand[i]; i++; }
+        out[i] = 0;
+    }
+    return 0;
+}
+
+int fs_which(const char *name, char *out, int cap) {
+    if (!fs_ready || !name || !*name) return -1;
+    if (!out || cap <= 0) return -1;
+    out[0] = 0;
+
+    /* An explicit path (absolute or with a slash) is used as written; a
+     * missing .ce is appended. */
+    for (const char *q = name; *q; q++)
+        if (*q == '/') return which_try(0, name, out, cap);
+
+    /* 1) current directory FIRST (requirement: prefer the cwd's .ce) */
+    char pwd[FS_PATH_MAX];
+    fs_pwd(pwd, (int)sizeof(pwd));
+    if (which_try(pwd, name, out, cap) == 0) return 0;
+
+    /* 2) every directory in $PATH, in order */
+    const char *pathvar = shell_env_get("PATH");
+    if (!pathvar || !*pathvar) pathvar = "/bin:/usr/bin:/usr/local/bin";
+    const char *d = pathvar;
+    while (*d) {
+        const char *e = d;
+        while (*e && *e != ':') e++;
+        int dl = (int)(e - d);
+        if (dl > 0) {
+            char dir[96];
+            if (dl > (int)sizeof(dir) - 1) dl = (int)sizeof(dir) - 1;
+            for (int i = 0; i < dl; i++) dir[i] = d[i];
+            dir[dl] = 0;
+            if (which_try(dir, name, out, cap) == 0) return 0;
+        }
+        d = (*e == ':') ? e + 1 : e;
+    }
+    /* 3) last-resort /bin (covers a broken/custom PATH) */
+    return which_try("/bin", name, out, cap);
 }
 
 int fs_cat(const char *path) {

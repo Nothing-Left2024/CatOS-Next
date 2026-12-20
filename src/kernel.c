@@ -21,6 +21,7 @@
 #include "bootorigin.h"
 #include "bootmode.h"
 #include "bootselect.h"
+#include "bootsrc.h"
 #include "driver.h"
 #include "block.h"
 #include "part.h"
@@ -275,17 +276,32 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
         vga_write(" mass-storage drive(s)\n");
     }
 
+    /* Root-volume selection follows the boot medium:
+     *   CD-ROM  -> build/use the RAM disk live system (ignore installed disks)
+     *   disk    -> use the disk the firmware actually booted (BIOS drive from
+     *              the stage1/stage2 multiboot boot_device field), never a
+     *              different tagged/newer disk                           */
+    int bm = boot_medium();
+    int cd_boot = (bm == BOOT_MEDIUM_CD);
+    if (cd_boot) {
+        int rmb = 0;
+        for (uint32_t mb = 16; mb >= 4; mb /= 2) {
+            if (block_ramdisk_create(mb * 2048u) == 0) { rmb = (int)mb; break; }
+        }
+        if (rmb)
+            vga_write("storage: CD boot -> live RAM disk (entries live in memory)\n");
+    }
     if (block_disk_count() > 0) {
-        /* The disk tagged as the CatOS resource disk wins over "disk 0":
-         * that is how an install on hd1 becomes the system volume on the
-         * next boot without touching the firmware boot order. */
-        int rsc = vol_find_resource();
-        if (rsc >= 0 && block_select_disk(rsc) == 0) {
-            char nm[16];
-            block_disk_name(rsc, nm, sizeof(nm));
-            vga_write("storage: CatOS resource disk /dev/");
-            vga_write(nm);
-            vga_write(" selected\n");
+        if (!cd_boot) {
+            int bd = boot_disk_index();
+            if (bd < 0 || bd >= block_disk_count()) bd = 0;
+            if (block_select_disk(bd) == 0) {
+                char nm[16];
+                block_disk_name(bd, nm, sizeof(nm));
+                vga_write("storage: boot disk /dev/");
+                vga_write(nm);
+                vga_write(" selected\n");
+            }
         }
         part_init();
         /* every disk's table is needed by /dev (hd0p1, hd1p1, ...) */
@@ -303,7 +319,7 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
     vga_write(hw_storage_summary());
     vga_write("\n");
     if (block_is_ramdisk())
-        vga_write("storage: no disk found - live session (changes are lost on reboot)\n");
+        vga_write("storage: live RAM disk session (changes are lost on reboot)\n");
 
     /* Minimal SMP: wake the APs (each runs a private idle loop). */
     {
@@ -378,9 +394,10 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
         bootmode_boot_menu();
         break;
     case BOOT_MODE_AUTO: {
-        bootsel_t bs;
-        if (bootselect_probe(&bs)) bootmode_boot_menu();
-        else                       bootmode_setup_wizard();
+        /* The root volume was chosen from the boot medium in storage init:
+         * CD-ROM boots run the RAM-disk live session, disk boots use that
+         * disk.  Do not scan/switch to other disks or block on a cross-disk
+         * chooser; every boot takes its own /bin, /etc and startup menu. */
         break;
     }
     default:

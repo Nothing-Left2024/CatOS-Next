@@ -1009,18 +1009,36 @@ static cde_icon_t icons[CDE_MAX_ICONS];
 static int        icon_n;
 static uint8_t    desk_bg = GFX_DARKGREY;
 
+typedef struct {
+    char label[28];
+    int  tag;
+    int  flags;
+    int  icon;              /* CDE_START_ICON_* */
+} start_item_t;
+
+/* Win7-style two-column Start menu (API 2.28).  The left white column
+ * holds pinned programs + All programs + search; the right glass column
+ * holds the user/avatar, system places and the Shut down button. */
 static struct {
     int  enabled;
     int  open;
-    int  hover;             /* highlighted item, -1 = none */
+    int  hover;             /* highlighted VIRTUAL item, -1 = none */
     int  n;
     char label[16];
-    struct {
-        char label[28];
-        int  tag;
-        int  flags;
-    } it[CDE_START_MAX];
-} startm = { .hover = -1, .label = "Start" };
+    start_item_t it[CDE_START_MAX];
+    int  rn;
+    start_item_t side[CDE_START_SIDE_MAX];
+    char user[24];
+    char programs[24];
+    int  programs_tag;
+    int  programs_used;
+    char shutdown[24];
+    int  shutdown_tag;
+    int  shutdown_used;
+    char search[36];
+} startm = { .hover = -1, .label = "Start",
+             .programs = "All programs", .shutdown = "Shut down",
+             .search = "Search programs and files" };
 
 static int start_w = 32;
 
@@ -1479,76 +1497,396 @@ static int icon_at(int mx, int my) {
     return -1;
 }
 
-static void start_rect(int *rx, int *ry, int *rw, int *rh) {
-    int mw = 96;
-    for (int i = 0; i < startm.n; i++) {
-        int l = menu_label_w(startm.it[i].label) + 32;
-        if (l > mw) mw = l;
+/* ---- Win7-style two-column Start menu --------------------------------- */
+#define ST_MENU_W     236
+#define ST_MENU_H     168
+#define ST_LEFT_FRAC  140          /* left column width at 236 total */
+
+typedef struct {
+    int x, y, w, h, lw, rw;
+    int top, ih, list_bottom;
+    int prog_y, prog_h, search_y, search_h;
+    int side_y0, side_h, side_shown;
+    int shut_y, shut_h;
+} start_geo_t;
+
+static void start_geo(start_geo_t *g) {
+    int w = ST_MENU_W, h = ST_MENU_H;
+    if (w > GFX_W - 4) w = GFX_W - 4;
+    int maxh = GFX_H - TASKBAR_H - 4;
+    if (h > maxh) h = maxh;
+    g->w = w; g->h = h;
+    g->x = 2;
+    g->y = GFX_H - TASKBAR_H - 2 - h;
+    if (g->y < 2) g->y = 2;
+    g->lw = (w * ST_LEFT_FRAC) / ST_MENU_W;
+    if (g->lw < 96) g->lw = w - 76;
+    g->rw = w - g->lw;
+    g->search_h = 15;
+    g->search_y = g->y + h - 3 - g->search_h;
+    g->prog_h = 14;
+    g->prog_y = g->search_y - 4 - g->prog_h;
+    g->top = g->y + 5;
+    int bottom = startm.programs_used ? g->prog_y - 4 : g->search_y - 4;
+    g->list_bottom = bottom;
+    if (startm.n > 0) {
+        int avail = bottom - g->top;
+        g->ih = avail / startm.n;
+        if (g->ih > 18) g->ih = 18;
+        if (g->ih < 13) g->ih = 13;
+    } else {
+        g->ih = 18;
     }
-    if (mw > GFX_W - 6) mw = GFX_W - 6;
-    int mh = 4;
-    for (int i = 0; i < startm.n; i++)
-        mh += (startm.it[i].flags & CDE_MENU_SEP) ? MENU_SEP_H : MENU_ITEM_H;
-    int sx = 2;
-    int sy = GFX_H - TASKBAR_H - 2 - mh;
-    if (sy < 0) sy = 0;
-    *rx = sx; *ry = sy; *rw = mw; *rh = mh;
+    g->shut_h = 15;
+    g->shut_y = g->y + h - 3 - g->shut_h;
+    g->side_h = 14;
+    g->side_y0 = g->y + 38;
+    int fit = (g->shut_y - 4 - g->side_y0) / g->side_h;
+    if (fit < 0) fit = 0;
+    g->side_shown = startm.rn < fit ? startm.rn : fit;
+}
+
+static int start_total(void) {
+    return startm.n + (startm.programs_used ? 1 : 0) + startm.rn +
+           (startm.shutdown_used ? 1 : 0);
+}
+static int start_side_base(void) {
+    return startm.n + (startm.programs_used ? 1 : 0);
+}
+static int start_shutdown_idx(void) {
+    return start_side_base() + startm.rn;
+}
+static int start_vir_enabled(int idx) {
+    if (idx < 0 || idx >= start_total()) return 0;
+    int n = startm.n;
+    if (idx < n)
+        return !(startm.it[idx].flags & (CDE_MENU_SEP | CDE_MENU_DISABLED));
+    idx -= n;
+    if (startm.programs_used) {
+        if (idx == 0) return 1;
+        idx--;
+    }
+    if (idx < startm.rn)
+        return !(startm.side[idx].flags & (CDE_MENU_SEP | CDE_MENU_DISABLED));
+    idx -= startm.rn;
+    return startm.shutdown_used && idx == 0;
+}
+
+/* 16x16 logical pixel-art icons for the white column */
+static void paint_start_icon(int x, int y, int kind, int hot) {
+    (void)hot;
+    switch (kind) {
+    case CDE_START_ICON_COMPUTER:
+        gfx_fill_rect(x + 1, y + 2, 14, 9, GFX_GREY);
+        gfx_rect(x + 1, y + 2, 14, 9, GFX_BLACK);
+        gfx_fill_rect(x + 3, y + 4, 10, 5, GFX_LBLUE);
+        gfx_fill_rect(x + 3, y + 4, 10, 2, GFX_LCYAN);
+        gfx_fill_rect(x + 7, y + 11, 2, 2, GFX_DARKGREY);
+        gfx_fill_rect(x + 4, y + 13, 8, 2, GFX_GREY);
+        gfx_rect(x + 4, y + 13, 8, 2, GFX_BLACK);
+        break;
+    case CDE_START_ICON_TERMINAL:
+        gfx_fill_rect(x + 1, y + 2, 14, 12, GFX_BLACK);
+        gfx_rect(x + 1, y + 2, 14, 12, GFX_DARKGREY);
+        gfx_text(x + 3, y + 4, GFX_LGREEN, ">");
+        gfx_hline(x + 8, y + 10, 4, GFX_LGREEN);
+        break;
+    case CDE_START_ICON_EDITOR:
+        gfx_fill_rect(x + 3, y + 1, 10, 14, GFX_WHITE);
+        gfx_rect(x + 3, y + 1, 10, 14, GFX_BLACK);
+        gfx_hline(x + 5, y + 4, 6, GFX_LBLUE);
+        gfx_hline(x + 5, y + 7, 6, GFX_DARKGREY);
+        gfx_hline(x + 5, y + 10, 4, GFX_DARKGREY);
+        gfx_line(x + 10, y + 9, x + 14, y + 5, GFX_YELLOW);
+        break;
+    case CDE_START_ICON_FOLDER:
+        gfx_fill_rect(x + 1, y + 3, 6, 3, GFX_YELLOW);
+        gfx_rect(x + 1, y + 3, 6, 3, GFX_BLACK);
+        gfx_fill_rect(x + 1, y + 5, 14, 9, GFX_YELLOW);
+        gfx_rect(x + 1, y + 5, 14, 9, GFX_BLACK);
+        gfx_hline(x + 2, y + 7, 12, GFX_WHITE);
+        break;
+    case CDE_START_ICON_SETTINGS:
+        gfx_fill_rect(x + 7, y, 2, 3, GFX_DARKGREY);
+        gfx_fill_rect(x + 7, y + 13, 2, 3, GFX_DARKGREY);
+        gfx_fill_rect(x, y + 7, 3, 2, GFX_DARKGREY);
+        gfx_fill_rect(x + 13, y + 7, 3, 2, GFX_DARKGREY);
+        gfx_fill_circle(x + 8, y + 8, 6, GFX_DARKGREY);
+        gfx_fill_circle(x + 8, y + 8, 4, GFX_GREY);
+        gfx_fill_circle(x + 8, y + 8, 2, GFX_WHITE);
+        gfx_pixel(x + 8, y + 8, GFX_BLACK);
+        break;
+    case CDE_START_ICON_CALC:
+        gfx_fill_rect(x + 3, y + 1, 10, 14, GFX_DARKGREY);
+        gfx_rect(x + 3, y + 1, 10, 14, GFX_BLACK);
+        gfx_fill_rect(x + 5, y + 3, 6, 3, GFX_LGREEN);
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++)
+                gfx_fill_rect(x + 5 + c * 2, y + 8 + r * 2, 1, 1,
+                              (r == 2 && c == 2) ? GFX_YELLOW : GFX_WHITE);
+        break;
+    case CDE_START_ICON_INFO:
+        gfx_fill_circle(x + 8, y + 8, 7, GFX_LBLUE);
+        gfx_circle(x + 8, y + 8, 7, GFX_BLACK);
+        gfx_fill_rect(x + 7, y + 7, 2, 5, GFX_WHITE);
+        gfx_fill_rect(x + 7, y + 4, 2, 2, GFX_WHITE);
+        break;
+    case CDE_START_ICON_DOCS:
+        gfx_fill_rect(x + 3, y + 1, 10, 14, GFX_WHITE);
+        gfx_rect(x + 3, y + 1, 10, 14, GFX_BLACK);
+        gfx_fill_rect(x + 5, y + 3, 6, 2, GFX_LBLUE);
+        gfx_hline(x + 5, y + 7, 6, GFX_DARKGREY);
+        gfx_hline(x + 5, y + 9, 6, GFX_DARKGREY);
+        gfx_hline(x + 5, y + 11, 4, GFX_DARKGREY);
+        break;
+    case CDE_START_ICON_PICTURES:
+        gfx_fill_rect(x + 1, y + 2, 14, 12, GFX_LCYAN);
+        gfx_rect(x + 1, y + 2, 14, 12, GFX_BLACK);
+        gfx_fill_circle(x + 11, y + 5, 2, GFX_YELLOW);
+        gfx_fill_rect(x + 2, y + 11, 6, 3, GFX_GREEN);
+        gfx_fill_rect(x + 9, y + 9, 5, 5, GFX_LGREEN);
+        break;
+    case CDE_START_ICON_MUSIC:
+        gfx_fill_circle(x + 4, y + 11, 3, GFX_BLUE);
+        gfx_fill_circle(x + 11, y + 9, 3, GFX_BLUE);
+        gfx_vline(x + 6, y + 4, 8, GFX_BLUE);
+        gfx_vline(x + 13, y + 2, 8, GFX_BLUE);
+        gfx_line(x + 6, y + 4, x + 13, y + 2, GFX_BLUE);
+        break;
+    case CDE_START_ICON_GAMES:
+        gfx_fill_rect(x + 1, y + 4, 14, 8, GFX_GREY);
+        gfx_rect(x + 1, y + 4, 14, 8, GFX_BLACK);
+        gfx_hline(x + 4, y + 8, 3, GFX_BLACK);
+        gfx_vline(x + 5, y + 7, 3, GFX_BLACK);
+        gfx_fill_circle(x + 11, y + 7, 1, GFX_RED);
+        gfx_fill_circle(x + 13, y + 10, 1, GFX_YELLOW);
+        break;
+    case CDE_START_ICON_HELP:
+        gfx_fill_circle(x + 8, y + 8, 7, GFX_LBLUE);
+        gfx_circle(x + 8, y + 8, 7, GFX_BLACK);
+        gfx_text(x + 6, y + 4, GFX_WHITE, "?");
+        break;
+    case CDE_START_ICON_CONTROL:
+        gfx_fill_rect(x + 1, y + 2, 14, 12, GFX_GREY);
+        gfx_rect(x + 1, y + 2, 14, 12, GFX_BLACK);
+        gfx_hline(x + 3, y + 5, 10, GFX_DARKGREY);
+        gfx_hline(x + 3, y + 8, 10, GFX_DARKGREY);
+        gfx_hline(x + 3, y + 11, 10, GFX_DARKGREY);
+        gfx_fill_rect(x + 5, y + 4, 2, 3, GFX_BLUE);
+        gfx_fill_rect(x + 10, y + 7, 2, 3, GFX_BLUE);
+        gfx_fill_rect(x + 6, y + 10, 2, 3, GFX_BLUE);
+        break;
+    case CDE_START_ICON_DEVICES:
+        gfx_fill_rect(x + 4, y + 1, 8, 5, GFX_WHITE);
+        gfx_rect(x + 4, y + 1, 8, 5, GFX_BLACK);
+        gfx_fill_rect(x + 1, y + 6, 14, 7, GFX_GREY);
+        gfx_rect(x + 1, y + 6, 14, 7, GFX_BLACK);
+        gfx_fill_circle(x + 12, y + 9, 1, GFX_LGREEN);
+        gfx_fill_rect(x + 4, y + 11, 7, 4, GFX_WHITE);
+        break;
+    default: /* CDE_START_ICON_APP / PROGRAM */
+        gfx_fill_rect(x + 1, y + 2, 14, 12, GFX_LBLUE);
+        gfx_rect(x + 1, y + 2, 14, 12, GFX_BLACK);
+        gfx_fill_rect(x + 1, y + 2, 14, 3, GFX_BLUE);
+        gfx_fill_rect(x + 4, y + 7, 3, 3, GFX_YELLOW);
+        gfx_fill_rect(x + 9, y + 7, 3, 3, GFX_GREEN);
+        gfx_fill_rect(x + 4, y + 11, 3, 1, GFX_WHITE);
+        break;
+    }
+}
+
+static void paint_start_avatar(int x, int y, int s) {
+    if (gfx_bpp() == 32) {
+        px_round_rect(x, y, s, s, 4, ARGB(255, 86, 150, 208));
+        px_fill(x + 2, y + 2, s - 4, 2, ARGB(110, 255, 255, 255));
+    } else {
+        gfx_fill_rect(x, y, s, s, GFX_LBLUE);
+        gfx_rect(x, y, s, s, GFX_WHITE);
+    }
+    int cx = x + s / 2, cy = y + s / 2;
+    /* sunflower over the blue tile (reference avatar mood) */
+    gfx_fill_circle(cx, cy - 4, 3, GFX_YELLOW);
+    gfx_fill_circle(cx - 4, cy - 1, 3, GFX_YELLOW);
+    gfx_fill_circle(cx + 4, cy - 1, 3, GFX_YELLOW);
+    gfx_fill_circle(cx - 3, cy + 4, 3, GFX_YELLOW);
+    gfx_fill_circle(cx + 3, cy + 4, 3, GFX_YELLOW);
+    gfx_fill_circle(cx, cy + 1, 3, GFX_BROWN);
+    gfx_fill_circle(cx, cy + 1, 1, GFX_LRED);
+    gfx_fill_rect(cx + 5, cy + 6, 4, 2, GFX_GREEN);
 }
 
 static void paint_startmenu(void) {
-    if (!startm.open || startm.n <= 0) return;
-    int x, y, w, h;
-    start_rect(&x, &y, &w, &h);
-    box_rect(x, y, w, h, GFX_GREY, 1);
-    int iy = y + 2;
+    if (!startm.open) return;
+    if (start_total() <= 0) return;
+    start_geo_t g;
+    start_geo(&g);
+    int x = g.x, y = g.y, w = g.w, h = g.h, lw = g.lw, rw = g.rw;
+    int rx = x + lw;
+    int b32 = (gfx_bpp() == 32);
+
+    /* drop shadow + outer glass / palette frame */
+    gfx_fill_rect(x + 2, y + 2, w, h, GFX_DARKGREY);
+    if (b32) {
+        px_round_rect(x, y, w, h, 6, ARGB(235, 24, 52, 88));
+        gfx_fill_rect(x + 1, y + 1, lw, h - 2, GFX_WHITE);
+        px_glass_rect(rx, y + 1, rw - 1, h - 2, 0x2E6EA6u, 150);
+        px_fill(x, y + 1, w, 1, ARGB(170, 255, 255, 255));
+        px_fill(x + 1, y, w - 2, 1, ARGB(210, 130, 185, 235));
+        px_fill(rx - 1, y + 2, 1, h - 4, ARGB(90, 0, 30, 60));
+    } else {
+        box_rect(x, y, w, h, GFX_GREY, 1);
+        gfx_fill_rect(x + 1, y + 1, lw, h - 2, GFX_WHITE);
+        gfx_fill_rect(rx, y + 1, rw - 1, h - 2, GFX_BLUE);
+        gfx_vline(rx - 1, y + 2, h - 4, GFX_DARKGREY);
+    }
+
+    /* left column: pinned programs */
     for (int i = 0; i < startm.n; i++) {
+        int iy = g.top + i * g.ih;
+        if (iy + g.ih > g.search_y) break;
         int fl = startm.it[i].flags;
         if (fl & CDE_MENU_SEP) {
-            gfx_hline(x + 4, iy + 2, w - 8, GFX_DARKGREY);
-            gfx_hline(x + 4, iy + 3, w - 8, GFX_WHITE);
-            iy += MENU_SEP_H;
+            gfx_hline(x + 8, iy + g.ih / 2, lw - 16, GFX_DARKGREY);
             continue;
         }
-        int hot = (i == startm.hover) && !(fl & CDE_MENU_DISABLED);
-        if (hot) gfx_fill_rect(x + 2, iy, w - 4, MENU_ITEM_H - 1, GFX_BLUE);
-        uint8_t col = (fl & CDE_MENU_DISABLED) ? GFX_DARKGREY
-                                              : (hot ? GFX_WHITE : GFX_BLACK);
-        /* small program bullet in the icon gutter */
-        gfx_fill_rect(x + 7, iy + 3, 6, 7, hot ? GFX_WHITE : GFX_BLUE);
-        gfx_rect(x + 7, iy + 3, 6, 7, col);
-        if (fl & CDE_MENU_CHECKED)
-            gfx_hline(x + 8, iy + 6, 5, col);
-        menu_label(x + 18, iy + 2, w - 22, col, startm.it[i].label);
-        iy += MENU_ITEM_H;
+        int hot = (startm.hover == i) && !(fl & CDE_MENU_DISABLED);
+        if (hot) {
+            if (b32)
+                px_round_rect(x + 3, iy, lw - 6, g.ih - 1, 4,
+                              ARGB(235, 204, 230, 251));
+            else
+                gfx_fill_rect(x + 3, iy, lw - 6, g.ih - 1, GFX_LBLUE);
+        }
+        uint8_t col = (fl & CDE_MENU_DISABLED) ? GFX_DARKGREY : GFX_BLACK;
+        int icon_y = iy + (g.ih - 1 - 16) / 2;
+        paint_start_icon(x + 8, icon_y, startm.it[i].icon, hot);
+        menu_label(x + 29, iy + (g.ih - 1 - GFX_GLYPH_H) / 2, lw - 34, col,
+                   startm.it[i].label);
+    }
+
+    /* left column: All programs row */
+    if (startm.programs_used) {
+        int hy = g.prog_y;
+        int hot = (startm.hover == startm.n);
+        gfx_hline(x + 8, hy - 3, lw - 16, GFX_DARKGREY);
+        if (hot) {
+            if (b32)
+                px_round_rect(x + 3, hy, lw - 6, g.prog_h, 4,
+                              ARGB(235, 204, 230, 251));
+            else
+                gfx_fill_rect(x + 3, hy, lw - 6, g.prog_h, GFX_LBLUE);
+        }
+        int ax = x + 9, ay = hy + g.prog_h / 2;
+        for (int k = 0; k < 4; k++)
+            gfx_vline(ax + k, ay - (3 - k), 2 * (3 - k) + 1, GFX_BLACK);
+        menu_label(x + 18, hy + (g.prog_h - GFX_GLYPH_H) / 2, lw - 22,
+                   GFX_BLACK, startm.programs);
+    }
+
+    /* left column: search field */
+    {
+        int sx = x + 4, sy = g.search_y, sw = lw - 8;
+        gfx_fill_rect(sx, sy, sw, g.search_h, GFX_WHITE);
+        gfx_rect(sx, sy, sw, g.search_h, GFX_DARKGREY);
+        const char *hint = startm.search[0] ? startm.search
+                                            : "Search programs and files";
+        text_clip(sx + 5, sy + (g.search_h - GFX_GLYPH_H) / 2, sw - 22,
+                  GFX_DARKGREY, hint);
+        int mcx = sx + sw - 9, mcy = sy + 5;
+        gfx_circle(mcx, mcy, 2, GFX_BLUE);
+        gfx_line(mcx + 2, mcy + 2, mcx + 4, mcy + 4, GFX_BLUE);
+    }
+
+    /* right glass column: avatar + user name */
+    paint_start_avatar(rx + 6, y + 7, 20);
+    text_clip(rx + 30, y + 13, rw - 34, GFX_WHITE,
+              startm.user[0] ? startm.user : "user");
+    if (b32) px_fill(rx + 6, y + 31, rw - 12, 1, ARGB(70, 255, 255, 255));
+
+    /* right column: places */
+    int base = start_side_base();
+    for (int i = 0; i < g.side_shown; i++) {
+        int iy = g.side_y0 + i * g.side_h;
+        int fl = startm.side[i].flags;
+        int hot = (startm.hover == base + i) && !(fl & CDE_MENU_DISABLED);
+        if (hot) {
+            if (b32)
+                px_round_rect(rx + 4, iy, rw - 8, g.side_h - 1, 4,
+                              ARGB(95, 255, 255, 255));
+            else
+                gfx_fill_rect(rx + 4, iy, rw - 8, g.side_h - 1, GFX_LBLUE);
+        }
+        uint8_t col = (fl & CDE_MENU_DISABLED) ? GFX_GREY : GFX_WHITE;
+        menu_label(rx + 9, iy + (g.side_h - GFX_GLYPH_H) / 2, rw - 14, col,
+                   startm.side[i].label);
+    }
+
+    /* right column: Shut down button */
+    if (startm.shutdown_used) {
+        int sx = rx + 6, sy = g.shut_y, sw = rw - 12, sh = g.shut_h;
+        int hot = (startm.hover == start_shutdown_idx());
+        if (b32)
+            px_round_rect(sx, sy, sw, sh, 4,
+                          hot ? ARGB(235, 165, 205, 242)
+                              : ARGB(205, 82, 122, 168));
+        else
+            box_rect(sx, sy, sw, sh, hot ? GFX_LBLUE : GFX_GREY, 0);
+        int pcx = sx + 8, pcy = sy + sh / 2;
+        gfx_fill_circle(pcx, pcy, 3, GFX_LRED);
+        gfx_vline(pcx, pcy - 3, 3, GFX_WHITE);
+        menu_label(sx + 15, sy + (sh - GFX_GLYPH_H) / 2, sw - 18, GFX_WHITE,
+                   startm.shutdown);
     }
 }
 
 static int start_item_at(int mx, int my) {
-    if (!startm.open || startm.n <= 0) return -1;
-    int x, y, w, h;
-    start_rect(&x, &y, &w, &h);
-    if (mx < x || mx >= x + w || my < y || my >= y + h) return -1;
-    int iy = y + 2;
-    for (int i = 0; i < startm.n; i++) {
-        int fl = startm.it[i].flags;
-        int ih = (fl & CDE_MENU_SEP) ? MENU_SEP_H : MENU_ITEM_H;
-        if (!(fl & CDE_MENU_SEP) && my >= iy && my < iy + ih)
-            return (fl & CDE_MENU_DISABLED) ? -2 : i;
-        iy += ih;
+    if (!startm.open) return -1;
+    start_geo_t g;
+    start_geo(&g);
+    if (mx < g.x || mx >= g.x + g.w || my < g.y || my >= g.y + g.h)
+        return -1;
+    if (mx < g.x + g.lw) {
+        for (int i = 0; i < startm.n; i++) {
+            int iy = g.top + i * g.ih;
+            if (iy + g.ih > g.search_y) break;
+            if (my >= iy && my < iy + g.ih - 1) {
+                int fl = startm.it[i].flags;
+                if (fl & (CDE_MENU_SEP | CDE_MENU_DISABLED)) return -2;
+                return i;
+            }
+        }
+        if (startm.programs_used && my >= g.prog_y &&
+            my < g.prog_y + g.prog_h)
+            return startm.n;
+        return -1;
     }
+    int rx = g.x + g.lw;
+    int base = start_side_base();
+    for (int i = 0; i < g.side_shown; i++) {
+        int iy = g.side_y0 + i * g.side_h;
+        if (my >= iy && my < iy + g.side_h - 1 &&
+            mx >= rx + 2 && mx < g.x + g.w - 2) {
+            int fl = startm.side[i].flags;
+            if (fl & (CDE_MENU_SEP | CDE_MENU_DISABLED)) return -2;
+            return base + i;
+        }
+    }
+    if (startm.shutdown_used && my >= g.shut_y &&
+        my < g.shut_y + g.shut_h && mx >= rx + 4 && mx < g.x + g.w - 4)
+        return start_shutdown_idx();
     return -1;
 }
 
 static int start_first_item(void) {
-    for (int i = 0; i < startm.n; i++)
-        if (!(startm.it[i].flags & (CDE_MENU_SEP | CDE_MENU_DISABLED)))
-            return i;
+    int total = start_total();
+    for (int i = 0; i < total; i++)
+        if (start_vir_enabled(i)) return i;
     return -1;
 }
 
 static void start_toggle(int on) {
     if (on && !startm.enabled) on = 0;
-    if (on && startm.n <= 0) on = 0;
+    if (on && start_first_item() < 0) on = 0;
     if (startm.open == on) return;
     startm.open = on;
     startm.hover = on ? start_first_item() : -1;
@@ -1556,11 +1894,22 @@ static void start_toggle(int on) {
     push_simple(CDE_EVT_START, -1, 0, 0, 0, 0, on);
 }
 
+static int start_virt_tag(int idx) {
+    int n = startm.n;
+    if (idx < 0) return 0;
+    if (idx < n) return startm.it[idx].tag;
+    idx -= n;
+    if (startm.programs_used) {
+        if (idx == 0) return startm.programs_tag;
+        idx--;
+    }
+    if (idx < startm.rn) return startm.side[idx].tag;
+    return startm.shutdown_tag;
+}
+
 static void start_activate(int idx) {
-    if (idx < 0 || idx >= startm.n) return;
-    int fl = startm.it[idx].flags;
-    if (fl & (CDE_MENU_SEP | CDE_MENU_DISABLED)) return;
-    int tag = startm.it[idx].tag;
+    if (!start_vir_enabled(idx)) return;
+    int tag = start_virt_tag(idx);
     startm.open = 0;
     startm.hover = -1;
     screen_dirty = 1;
@@ -1741,7 +2090,9 @@ static const uint16_t cursor_art[13] = {
     0x001, 0x003, 0x007, 0x00F, 0x01F, 0x03F, 0x07F,
     0x007, 0x005, 0x00B, 0x011, 0x000, 0x000
 };
-static uint32_t cur_bg[CUR_H][CUR_W];
+/* Snapshot storage is at physical resolution: CUR_W/H are logical, gscale
+ * is at most 2, so allow 2x in each dimension (see gfx_snapshot_rgb). */
+static uint32_t cur_bg[CUR_H * 2][CUR_W * 2];
 static int cur_x, cur_y;
 
 static void cursor_hide(void) {
@@ -2047,6 +2398,13 @@ int cde_enter(const char *title) {
     startm.open = 0;
     startm.hover = -1;
     startm.n = 0;
+    startm.rn = 0;
+    startm.programs_used = 0;
+    startm.shutdown_used = 0;
+    c_cpy(startm.user, "user", sizeof(startm.user));
+    c_cpy(startm.programs, "All programs", sizeof(startm.programs));
+    c_cpy(startm.shutdown, "Shut down", sizeof(startm.shutdown));
+    c_cpy(startm.search, "Search programs and files", sizeof(startm.search));
     c_cpy(startm.label, "Start", sizeof(startm.label));
     desk_bg = (uint8_t)pref_desk_color;
     c_cpy(cde_title, title ? title : "", sizeof(cde_title));
@@ -2654,20 +3012,73 @@ int cde_start_button(const char *label) {
 
 void cde_start_clear(void) {
     startm.n = 0;
+    startm.rn = 0;
+    startm.programs_used = 0;
+    startm.shutdown_used = 0;
+    startm.programs_tag = 0;
+    startm.shutdown_tag = 0;
     startm.hover = -1;
     startm.open = 0;
+    c_cpy(startm.user, "user", sizeof(startm.user));
+    c_cpy(startm.programs, "All programs", sizeof(startm.programs));
+    c_cpy(startm.shutdown, "Shut down", sizeof(startm.shutdown));
+    c_cpy(startm.search, "Search programs and files", sizeof(startm.search));
     screen_dirty = 1;
 }
 
 int cde_start_item(const char *label, int tag, int flags) {
+    return cde_start_item_icon(label, tag, CDE_START_ICON_APP, flags);
+}
+
+int cde_start_item_icon(const char *label, int tag, int icon, int flags) {
     if (guest_mode) return -1;
     if (startm.n >= CDE_START_MAX) return -1;
     int i = startm.n++;
     c_cpy(startm.it[i].label, label ? label : "", sizeof(startm.it[i].label));
     startm.it[i].tag = tag;
     startm.it[i].flags = flags;
+    startm.it[i].icon = icon;
     screen_dirty = 1;
-    return 0;
+    return i;
+}
+
+int cde_start_side_item(const char *label, int tag, int icon, int flags) {
+    if (guest_mode) return -1;
+    if (startm.rn >= CDE_START_SIDE_MAX) return -1;
+    int i = startm.rn++;
+    c_cpy(startm.side[i].label, label ? label : "", sizeof(startm.side[i].label));
+    startm.side[i].tag = tag;
+    startm.side[i].flags = flags;
+    startm.side[i].icon = icon;
+    screen_dirty = 1;
+    return i;
+}
+
+void cde_start_user(const char *name) {
+    c_cpy(startm.user, name && *name ? name : "user", sizeof(startm.user));
+    screen_dirty = 1;
+}
+
+void cde_start_shutdown(const char *label, int tag) {
+    c_cpy(startm.shutdown, label && *label ? label : "Shut down",
+          sizeof(startm.shutdown));
+    startm.shutdown_tag = tag;
+    startm.shutdown_used = 1;
+    screen_dirty = 1;
+}
+
+void cde_start_programs(const char *label, int tag) {
+    c_cpy(startm.programs, label && *label ? label : "All programs",
+          sizeof(startm.programs));
+    startm.programs_tag = tag;
+    startm.programs_used = 1;
+    screen_dirty = 1;
+}
+
+void cde_start_search(const char *hint) {
+    c_cpy(startm.search, hint && *hint ? hint : "Search programs and files",
+          sizeof(startm.search));
+    screen_dirty = 1;
 }
 
 int cde_focused_win(void) { return focused_win(); }
@@ -3373,17 +3784,17 @@ after_release:
     if (startm.open && k) {
         if (k == KB_UP || k == KB_DOWN) {
             int idx = startm.hover;
-            int n = startm.n;
-            if (idx < 0) idx = (k == KB_DOWN) ? -1 : n;
-            for (int step = 0; step < n; step++) {
-                idx += (k == KB_DOWN) ? 1 : -1;
-                if (idx < 0) idx = n - 1;
-                if (idx >= n) idx = 0;
-                if (!(startm.it[idx].flags &
-                      (CDE_MENU_SEP | CDE_MENU_DISABLED)))
-                    break;
+            int n = start_total();
+            if (n > 0) {
+                if (idx < 0) idx = (k == KB_DOWN) ? -1 : n;
+                for (int step = 0; step < n; step++) {
+                    idx += (k == KB_DOWN) ? 1 : -1;
+                    if (idx < 0) idx = n - 1;
+                    if (idx >= n) idx = 0;
+                    if (start_vir_enabled(idx)) break;
+                }
+                if (idx != startm.hover) { startm.hover = idx; screen_dirty = 1; }
             }
-            if (idx != startm.hover) { startm.hover = idx; screen_dirty = 1; }
         } else if (k == '\n') {
             if (startm.hover >= 0) start_activate(startm.hover);
         } else if (k == 27) {

@@ -56,7 +56,12 @@
 #define CMD_HOME      104
 #define CMD_DEV       105
 #define CMD_SETTINGS  106
+#define CMD_PROGRAMS  107
+#define CMD_PICTURES  108
+#define CMD_MUSIC     109
+#define CMD_HELP      110
 #define CMD_ABOUT     111
+#define CMD_ROOT      112
 #define CMD_SHUTDOWN  190
 
 /* ---- context-menu tags (300..499, dispatched separately) ----------- */

@@ -13,4 +13,9 @@ int  shell_exec_line(const char *line, int nested);
  * that do not implement it).  Never returns. */
 void power_off(void);
 
+/* Kernel-side read access to the shell environment (PATH, HOME, USER, ...).
+ * Returns a kernel pointer valid until that variable is changed; CE apps
+ * use the copying API env_get() instead. */
+const char *shell_env_get(const char *name);
+
 #endif

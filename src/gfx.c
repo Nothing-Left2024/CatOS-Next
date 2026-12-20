@@ -1616,20 +1616,31 @@ void px_get(int x, int y, px_t *out) {
         *out = pal32[*p & 15];
     }
 }
+/* Raw save-under snapshot of a logical rectangle at FULL physical-pixel
+ * resolution (w*gscale columns x h*gscale rows, row-major, no duplication).
+ * The old version stored one sample per logical cell and gfx_bitmap_rgb()
+ * smeared that sample across its whole gscale x gscale block; that was
+ * invisible for bitmap fonts expanded by gscale, but the high-resolution
+ * 8x12 UI font draws single physical pixels and got garbled wherever the
+ * mouse cursor passed.  `out` must hold w*gscale*h*gscale entries
+ * (gscale <= 2 everywhere in this kernel). */
 void gfx_snapshot_rgb(int x, int y, int w, int h, uint32_t *out) {
     if (!out || w <= 0 || h <= 0) return;
     int bytes = fb_bpp / 8;
-    for (int j = 0; j < h; j++) {
-        int ly = y + j;
-        if (ly < clip_y0 || ly > clip_y1) {
-            for (int i = 0; i < w; i++) out[j * w + i] = 0;
-            continue;
-        }
-        for (int i = 0; i < w; i++) {
-            int lx = x + i;
-            if (lx < clip_x0 || lx > clip_x1) { out[j * w + i] = 0; continue; }
-            uint8_t *p = draw + (ly * gscale) * draw_pitch + (lx * gscale) * bytes;
-            out[j * w + i] = (fb_bpp == 32) ? *(uint32_t *)p : (uint32_t)(*p);
+    int sw = w * gscale, sh = h * gscale;
+    int cx0 = clip_x0 * gscale, cx1 = (clip_x1 + 1) * gscale;
+    int cy0 = clip_y0 * gscale, cy1 = (clip_y1 + 1) * gscale;
+    for (int j = 0; j < sh; j++) {
+        int py = y * gscale + j;
+        for (int i = 0; i < sw; i++) {
+            int px = x * gscale + i;
+            if (px < cx0 || px >= cx1 || py < cy0 || py >= cy1) {
+                out[j * sw + i] = 0;
+                continue;
+            }
+            uint8_t *p = draw + (uint32_t)py * (uint32_t)draw_pitch +
+                         (uint32_t)px * (uint32_t)bytes;
+            out[j * sw + i] = (fb_bpp == 32) ? *(uint32_t *)p : (uint32_t)(*p);
         }
     }
 }
@@ -1637,22 +1648,20 @@ void gfx_snapshot_rgb(int x, int y, int w, int h, uint32_t *out) {
 void gfx_bitmap_rgb(int x, int y, int w, int h, const uint32_t *pix) {
     if (!pix || w <= 0 || h <= 0) return;
     int bytes = fb_bpp / 8;
-    for (int j = 0; j < h; j++) {
-        int ly = y + j;
-        if (ly < clip_y0 || ly > clip_y1) continue;
-        for (int i = 0; i < w; i++) {
-            int lx = x + i;
-            if (lx < clip_x0 || lx > clip_x1) continue;
-            uint32_t v = pix[j * w + i];
-            for (int r = 0; r < gscale; r++) {
-                uint8_t *p = draw + (ly * gscale + r) * draw_pitch + (lx * gscale) * bytes;
-                if (fb_bpp == 32) {
-                    uint32_t *q = (uint32_t *)p;
-                    for (int c = 0; c < gscale; c++) q[c] = v;
-                } else {
-                    for (int c = 0; c < gscale; c++) p[c] = (uint8_t)v;
-                }
-            }
+    int sw = w * gscale, sh = h * gscale;
+    int cx0 = clip_x0 * gscale, cx1 = (clip_x1 + 1) * gscale;
+    int cy0 = clip_y0 * gscale, cy1 = (clip_y1 + 1) * gscale;
+    for (int j = 0; j < sh; j++) {
+        int py = y * gscale + j;
+        if (py < cy0 || py >= cy1) continue;
+        for (int i = 0; i < sw; i++) {
+            int px = x * gscale + i;
+            if (px < cx0 || px >= cx1) continue;
+            uint32_t v = pix[j * sw + i];
+            uint8_t *p = draw + (uint32_t)py * (uint32_t)draw_pitch +
+                         (uint32_t)px * (uint32_t)bytes;
+            if (fb_bpp == 32) *(uint32_t *)p = v;
+            else              *p = (uint8_t)v;
         }
     }
     if (draw == back) gfx_dirty(x, y, w, h);

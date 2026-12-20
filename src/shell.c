@@ -33,6 +33,7 @@
 #include "sysmode.h"
 #include "bootsplash.h"
 #include "bootselect.h"
+#include "bootsrc.h"
 #include "bootorigin.h"
 #include "driver.h"
 #include "perm.h"
@@ -190,6 +191,7 @@ static const help_cmd_t help_cmds[] = {
     { "install",         "graphical panel: install CatOS to a disk",     2 },
 
     { "run FILE.ce",     "run a CE app, ring 3 (isolated)",             3 },
+    { "which NAME",      "resolve a CE program: cwd -> PATH -> /bin",   1 },
     { "spawn FILE.ce",   "start a CE app in the background",            3 },
     { "fault",           "deliberate page fault (crash reporter test)", 3 },
 
@@ -1124,6 +1126,8 @@ static const char *env_get(const char *name) {
         if (same_(envs[i].n, name)) return envs[i].v;
     return 0;
 }
+
+const char *shell_env_get(const char *name) { return env_get(name); }
 
 static void env_set(const char *name, const char *val) {
     if (!name || !*name) return;
@@ -2119,106 +2123,32 @@ static void report_status(int rc) {
  * appended ".ce" to the cwd, which turned "/bin/snake.ce" into
  * "/home/user//bin/snake.ce.ce" and let the video-mode switch through. */
 static int gui_unsafe_prog(const char *name) {
-    if (!name || !*name) return 0;
+    if (!name || !*name || !fs_fs_ready()) return 0;
     char p[FS_PATH_MAX];
-    char pwd[160];
-    int n = 0;
-    while (name[n]) n++;
-    int has_ext = n > 3 && name[n - 3] == '.' &&
-                  (name[n - 2] == 'c' || name[n - 2] == 'C') &&
-                  (name[n - 1] == 'e' || name[n - 1] == 'E');
-
-    fs_pwd(pwd, sizeof(pwd));
-    if (name[0] == '/') {
-        int i = 0;
-        for (; name[i] && i < FS_PATH_MAX - 1; i++) p[i] = name[i];
-        p[i] = 0;
-    } else {
-        if (pwd[0] == '/' && pwd[1] == 0) path_cat(p, sizeof(p), "/", name, "");
-        else                              path_cat(p, sizeof(p), pwd, name, "");
-    }
-    if (!has_ext) {
-        int i = 0;
-        while (p[i] && i < FS_PATH_MAX - 4) i++;
-        p[i++] = '.'; p[i++] = 'c'; p[i++] = 'e'; p[i] = 0;
-    }
-    int k = fs_ce_kind(p);
-    if (k < 0 && name[0] != '/') {
-        /* retry through PATH (/bin) */
-        path_cat(p, sizeof(p), "/bin", name, ".ce");
-        k = fs_ce_kind(p);
-    }
-    return k == 1;
+    if (fs_which(name, p, (int)sizeof(p)) != 0) return 0;
+    return fs_ce_kind(p) == 1;
 }
 
-/* run "cmd" as a CE program: current directory first, then /bin (PATH).
- * Returns 0 when a program ran (or failed to load), -1 when not found. */
-
-
+/* run "cmd" as a CE program.  Resolution is the shared fs_which() rule:
+ * explicit path, then the current directory's .ce, then each $PATH dir,
+ * then /bin -- all on the currently mounted (boot-medium) volume. */
 static int run_from_path(const char *cmd, char **argv, int argc, int nested) {
     if (!cmd || !*cmd) return -1;
     if (!fs_fs_ready()) return -1;
-    if (nested && !cde_guest_active() && gui_unsafe_prog(cmd)) {
+    char p[FS_PATH_MAX];
+    if (fs_which(cmd, p, (int)sizeof(p)) != 0) return -1;
+    if (nested && !cde_guest_active() && fs_ce_kind(p) == 1) {
         vga_write(cmd);
         vga_write(": graphical app - start it from the text console\n");
         return 0;
     }
-    char p[FS_PATH_MAX];
-    char pwd[160];
-    fs_pwd(pwd, sizeof(pwd));
-    uint32_t c = 0, s = 0;
-
-    /* 1) current directory */
-    if (pwd[0] == '/' && pwd[1] == 0) path_cat(p, sizeof(p), "/", cmd, ".ce");
-    else                             path_cat(p, sizeof(p), pwd, cmd, ".ce");
-    if (fs_resolve_file(p, &c, &s) == 0) {
-        vga_clear();
-        argv[0] = p;              /* argv[0] = real program path */
-        int rc = nested ? ce_run_nested(p, argc, argv)
-                        : ce_run(p, argc, argv);
-        if (rc < 0) { vga_write("run: cannot load '"); vga_write(p); vga_write("'\n"); }
-        else        { report_status(rc); }
-        return 0;
-    }
-    /* 2) every directory in $PATH, in order */
-    const char *pathvar = env_get("PATH");
-    if (!pathvar || !*pathvar) pathvar = "/bin";
-    {
-        const char *d = pathvar;
-        while (*d) {
-            const char *e = d;
-            while (*e && *e != ':') e++;
-            char dir[128];
-            int dl = (int)(e - d);
-            if (dl > (int)sizeof(dir) - 1) dl = (int)sizeof(dir) - 1;
-            for (int i = 0; i < dl; i++) dir[i] = d[i];
-            dir[dl] = 0;
-            if (dl > 0) {
-                path_cat(p, sizeof(p), dir, cmd, ".ce");
-                if (fs_resolve_file(p, &c, &s) == 0) {
-                    vga_clear();
-                    argv[0] = p;
-                    int rc = nested ? ce_run_nested(p, argc, argv)
-                                    : ce_run(p, argc, argv);
-                    if (rc < 0) { vga_write("run: cannot load '"); vga_write(p); vga_write("'\n"); }
-                    else        { report_status(rc); }
-                    return 0;
-                }
-            }
-            d = (*e == ':') ? e + 1 : e;
-        }
-    }
-    path_cat(p, sizeof(p), "/bin", cmd, ".ce");
-    if (fs_resolve_file(p, &c, &s) == 0) {
-        vga_clear();
-        argv[0] = p;              /* argv[0] = real program path */
-        int rc = nested ? ce_run_nested(p, argc, argv)
-                        : ce_run(p, argc, argv);
-        if (rc < 0) { vga_write("run: cannot load '"); vga_write(p); vga_write("'\n"); }
-        else        { report_status(rc); }
-        return 0;
-    }
-    return -1;
+    vga_clear();
+    argv[0] = p;              /* argv[0] = real program path */
+    int rc = nested ? ce_run_nested(p, argc, argv)
+                    : ce_run(p, argc, argv);
+    if (rc < 0) { vga_write("run: cannot load '"); vga_write(p); vga_write("'\n"); }
+    else        { report_status(rc); }
+    return 0;
 }
 
 static void cmd_run(char *arg, int nested) {
@@ -2229,6 +2159,8 @@ static void cmd_run(char *arg, int nested) {
     char *file = arg;
     while (*arg && *arg != ' ') arg++;
     if (*arg) { *arg = 0; arg++; }
+    char rp[FS_PATH_MAX];
+    if (fs_which(file, rp, (int)sizeof(rp)) == 0) file = rp;
     char *argv[16];
     int argc = 1;
     argv[0] = file;
@@ -2255,6 +2187,8 @@ static void cmd_spawn(char *arg) {
     char *file = arg;
     while (*arg && *arg != ' ') arg++;
     if (*arg) { *arg = 0; arg++; }
+    char rp[FS_PATH_MAX];
+    if (fs_which(file, rp, (int)sizeof(rp)) == 0) file = rp;
     char *argv[16];
     int argc = 1;
     argv[0] = file;
@@ -2268,6 +2202,29 @@ static void cmd_spawn(char *arg) {
         vga_write("[pid ");
         print_int(pid);
         vga_write(" running in background]\n");
+    }
+}
+
+/* which NAME - show which CE program the cwd -> PATH -> /bin rule picks on
+ * the currently mounted boot volume (also handy to verify volume roots). */
+static void cmd_which(char *arg) {
+    while (*arg == ' ') arg++;
+    char name[160];
+    int n = 0;
+    while (*arg > ' ' && n < (int)sizeof(name) - 1) name[n++] = *arg++;
+    name[n] = 0;
+    if (!n) { vga_write("usage: which NAME\n"); return; }
+    if (!fs_fs_ready()) { vga_write("which: no filesystem mounted\n"); return; }
+    char out[FS_PATH_MAX];
+    if (fs_which(name, out, (int)sizeof(out)) == 0) {
+        vga_write(out);
+        vga_write("  [");
+        vga_write(fs_volume_name());
+        vga_write("]\n");
+    } else {
+        vga_write("which: ");
+        vga_write(name);
+        vga_write(": not found (cwd, PATH, /bin)\n");
     }
 }
 
@@ -3136,9 +3093,11 @@ static void net_boot_status(void) {
 static void storage_boot_status(void) {
     vga_write("storage: ");
     if (block_is_ramdisk()) {
-        vga_write("no disk found -> live session on a ");
+        vga_write("live session on a ");
         print_int((int)(block_ramdisk_bytes() / (1024u * 1024u)));
-        vga_write(" MiB RAM disk (changes are lost on reboot)\n");
+        vga_write(" MiB RAM disk (booted from ");
+        vga_write(boot_medium_name());
+        vga_write("; changes are lost on reboot)\n");
         return;
     }
     vga_write(hw_storage_summary());
@@ -3180,11 +3139,36 @@ static int has_sub_boot(const char *s, const char *sub) {
 static void ensure_sys_files(void) {
     if (!fs_fs_ready()) return;
     fs_mkdir("/home/user/Desktop");
+    fs_mkdir("/home/user/Documents");
+    fs_mkdir("/home/user/Pictures");
+    fs_mkdir("/home/user/Music");
     fs_mkdir("/usr");
     fs_mkdir("/usr/bin");
     fs_mkdir("/usr/local");
     fs_mkdir("/usr/local/bin");
     char t[8];
+    /* Per-volume Start menu: the desktop reads this from the mounted boot
+     * volume (RAM disk on a CD live boot, the boot disk on a disk boot). */
+    if (fs_read_text("/etc/startmenu", t, (int)sizeof(t) - 1) < 0) {
+        static const char sm[] =
+            "# CatOS Start menu - one item per line: side|label|program|icon\r\n"
+            "# side: left (white column) or right (glass column)\r\n"
+            "# program: @builtin shortcut or a .ce name/path (cwd -> PATH -> /bin)\r\n"
+            "left|My Computer|@computer|computer\r\n"
+            "left|Terminal|@term|terminal\r\n"
+            "left|Editor|@editor|editor\r\n"
+            "left|Calculator|calc|calc\r\n"
+            "left|Snake|snake|games\r\n"
+            "left|Settings|@settings|settings\r\n"
+            "left|About CatOS|@about|info\r\n"
+            "right|Documents|@docs|docs\r\n"
+            "right|Pictures|@pictures|pictures\r\n"
+            "right|Music|@music|music\r\n"
+            "right|Computer|@computer|computer\r\n"
+            "right|Control Panel|@control|control\r\n"
+            "right|Help and Support|@help|help\r\n";
+        fs_write_raw("/etc/startmenu", sm, sizeof(sm) - 1);
+    }
     if (fs_read_text("/etc/autostart", t, (int)sizeof(t) - 1) < 0) {
         static const char au[] =
             "# CatOS boot autostart - one program path per line.\r\n"
@@ -3245,25 +3229,11 @@ static void boot_autostart(void) {
         if (*line && *line != '#') {
             char *w[7];
             int nw = split_words(line, w, 7);
-            if (nw > 0) {
+            if (nw > 0 && w[0][0] != '@') {
                 char path[160];
-                int k = 0;
-                if (w[0][0] == '/') {
-                    for (int i = 0; w[0][i] && k < 158; i++) path[k++] = w[0][i];
-                    path[k] = 0;
-                } else if (w[0][0] != '@') {
-                    const char *pre = "/bin/";
-                    for (int i = 0; pre[i] && k < 158; i++) path[k++] = pre[i];
-                    for (int i = 0; w[0][i] && k < 158; i++) path[k++] = w[0][i];
-                    path[k] = 0;
-                } else path[0] = 0;
-                if (path[0]) {
-                    uint32_t c = 0, sz = 0;
-                    if (fs_resolve_file(path, &c, &sz) != 0) {
-                        int l = 0;
-                        while (path[l]) l++;
-                        if (l < 156) { path[l++] = '.'; path[l++] = 'c'; path[l++] = 'e'; path[l] = 0; }
-                    }
+                /* Same cwd -> PATH -> /bin rule as the shell, volume-local
+                 * to the boot root the autostart file came from. */
+                if (fs_which(w[0], path, (int)sizeof(path)) == 0) {
                     w[0] = path;
                     int pid = proc_spawn(path, nw, w);
                     if (pid > 0) started++;
@@ -3289,53 +3259,33 @@ void shell_run(void) {
     dbg("[sh] clear\n");
     fs_init();
     dbg("[sh] fs_init\n");
-    /* Boot selection: if any disk already carries an installed CatOS, use it
-     * instead of the live/RAM fallback, and report the version so an older
-     * install cannot silently shadow a newer CD. */
-    {
-        bootsel_t bs;
-        if (bootselect_probe(&bs)) {
-            if ((!fs_fs_ready() || block_is_ramdisk() ||
-                 block_cur_disk() != bs.disk) &&
-                fs_switch_disk(bs.disk) == 0) {
-                vga_write("boot: using the installed system on /dev/");
-                vga_write(fs_volume_name());
-                vga_write("\n");
-            }
-            vga_write("boot: installed version 0.");
-            print_int(bs.version);
-            vga_write(" (this medium is 0.");
-            print_int(CATOS_VERSION_NUM);
-            vga_write(")");
-            if (bs.version == 0)
-                vga_write("  [no /etc/version: unknown, install to tag it]");
-            else if (bs.version < CATOS_VERSION_NUM)
-                vga_write("  [older: run install to upgrade]");
-            vga_write("\n");
-            klog_add("BOOT", "using installed system");
-        } else {
-            vga_write("boot: no installed CatOS on any disk - running live\n");
-            klog_add("BOOT", "no installed system found");
+    /* Boot-root rule: the volume mounted right now is the one the boot
+     * medium selected in kernel_main (RAM disk for a CD-ROM boot, the booted
+     * disk for a hard-disk boot).  Never silently switch to another disk:
+     * /bin, /etc/autostart, /etc/startmenu and /etc/profile (PATH) must come
+     * from the medium we booted from. */
+    if (boot_medium() == BOOT_MEDIUM_CD) {
+        vga_write("boot: CD-ROM live root = RAM disk");
+        if (fs_fs_ready()) {
+            vga_write(" /dev/");
+            vga_write(fs_volume_name());
         }
+        vga_write("\n");
+        klog_add("BOOT", "CD-ROM live session on RAM disk");
+    } else if (block_is_ramdisk()) {
+        vga_write("boot: live session on RAM disk (no boot disk volume)\n");
+        klog_add("BOOT", "live session on RAM disk");
+    } else {
+        vga_write("boot: root volume /dev/");
+        vga_write(fs_fs_ready() ? fs_volume_name() : "-");
+        vga_write(" on the boot disk\n");
+        klog_add("BOOT", "using boot-disk system volume");
     }
     /* A disk that was never partitioned/format-ted (brand new QEMU/VMware
-     * SATA disk) has nothing to mount, so every file command would fail.
-     * Create the volume on the spot -- nothing can be lost on a disk with
-     * no boot record -- instead of leaving the user at a dead prompt. */
+     * SATA disk, or the freshly built CD-ROM RAM disk) has nothing to mount,
+     * so every file command would fail.  Format the CURRENT boot volume on
+     * the spot -- nothing can be lost on a blank disk. */
     int autofmt = 0;
-    /* The resource tag may point at a disk whose volume was wiped (or a
-     * stick that is no longer there).  Fall back to disk 0 instead of
-     * greeting the user with "no filesystem" on a working machine. */
-    if (!fs_fs_ready() && block_disk_count() > 0 && block_cur_disk() != 0) {
-        int rsc = block_cur_disk();
-        if (fs_switch_disk(0) == 0) {
-            vga_write("storage: resource disk has no volume - using /dev/");
-            vga_write(fs_volume_name());
-            vga_write("\n");
-        } else if (rsc >= 0 && block_select_disk(rsc) == 0) {
-            /* stay on the resource disk: 'format' will repair it there */
-        }
-    }
     if (!fs_fs_ready() && block_disk_count() > 0 && block_is_blank_disk()) {
         /* A blank disk is being turned into a volume: if it was tagged as
          * the resource disk, keep the tag (fat_mkfs zeroes the MBR). */
@@ -3624,6 +3574,7 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "usb"))        cmd_usb(arg);
         else if (!strcmp_(cmd, "edit"))      { if (nested) vga_write("edit: desktop Editor\n"); else cmd_edit(arg); }
         else if (!strcmp_(cmd, "run"))        { if (nested && !cde_guest_active() && gui_unsafe_prog(arg)) { vga_write("run: graphical app - use the text console\n"); } else cmd_run(arg, nested); }
+        else if (!strcmp_(cmd, "which"))      cmd_which(arg);
         else if (!strcmp_(cmd, "desktop"))    cmd_desktop();
         else if (!strcmp_(cmd, "gfxtest"))    cmd_gfxtest();
         else if (!strcmp_(cmd, "curl"))        cmd_curl(arg);

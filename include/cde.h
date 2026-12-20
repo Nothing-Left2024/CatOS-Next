@@ -208,12 +208,40 @@ void cde_win_status(int win, const char *text);
 #define CDE_ICON_EDITOR   4
 #define CDE_ICON_APP      5
 
+/* Start menu icon kinds (API 2.28 two-column Start menu) */
+#ifndef CDE_START_ICON_PROGRAM
+#define CDE_START_ICON_PROGRAM  0
+#define CDE_START_ICON_COMPUTER 1
+#define CDE_START_ICON_TERMINAL 2
+#define CDE_START_ICON_EDITOR   3
+#define CDE_START_ICON_FOLDER   4
+#define CDE_START_ICON_SETTINGS 5
+#define CDE_START_ICON_CALC     6
+#define CDE_START_ICON_INFO     7
+#define CDE_START_ICON_DOCS     8
+#define CDE_START_ICON_PICTURES 9
+#define CDE_START_ICON_MUSIC    10
+#define CDE_START_ICON_GAMES    11
+#define CDE_START_ICON_HELP     12
+#define CDE_START_ICON_CONTROL  13
+#define CDE_START_ICON_DEVICES  14
+#define CDE_START_ICON_APP      15
+#define CDE_START_ICON_MAX      15
+#endif
+#define CDE_START_SIDE_MAX 8
+
 void cde_desktop_color(int color);      /* wallpaper (palette index) */
 int  cde_desk_icon(int x, int y, int kind, const char *label, int tag);
 void cde_desk_clear(void);                  /* remove all icons (refresh) */
 int  cde_start_button(const char *label);
 void cde_start_clear(void);
 int  cde_start_item(const char *label, int tag, int flags);
+int  cde_start_item_icon(const char *label, int tag, int icon, int flags);
+int  cde_start_side_item(const char *label, int tag, int icon, int flags);
+void cde_start_user(const char *name);
+void cde_start_shutdown(const char *label, int tag);
+void cde_start_programs(const char *label, int tag);
+void cde_start_search(const char *hint);
 int  cde_focused_win(void);             /* window with keyboard focus, -1 = none */
 void cde_list_select(int id, int idx);  /* select a list row and scroll it into view */
 void cde_focus_widget(int id);         /* give keyboard focus to a control */

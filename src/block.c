@@ -308,7 +308,9 @@ int block_rescan(void) {
 
 /* ---- RAM disk -------------------------------------------------------- */
 int block_ramdisk_create(uint32_t sectors) {
-    if (nbdevs > 0 || use_ram) return -1;
+    /* A CD-ROM live boot builds the RAM disk even when hard disks are
+     * attached: the live root must be the RAM disk, not an installed disk. */
+    if (use_ram || nbdevs >= BLOCK_MAX_DISKS) return -1;
     uint32_t pages = (sectors + 7u) / 8u;
     if (!pages) return -1;
     if (pages > RAMDISK_MAX_PAGES) pages = RAMDISK_MAX_PAGES;
@@ -330,5 +332,11 @@ int block_ramdisk_create(uint32_t sectors) {
     return cur_disk < 0 ? -1 : 0;
 }
 
-int block_is_ramdisk(void) { return use_ram; }
+int block_is_ramdisk(void) {
+    /* True only while the RAM disk is the ACTIVE disk.  A CD live session
+     * can have real disks in the table too; after `cd /dev/hd0` the root is
+     * a real disk again and sysmode/live checks must not call it a ramdisk. */
+    return use_ram && cur_disk >= 0 && cur_disk < nbdevs &&
+           bdevs[cur_disk].kind == BK_RAM;
+}
 uint32_t block_ramdisk_bytes(void) { return ram_sectors ? ram_sectors * 512u : 0; }

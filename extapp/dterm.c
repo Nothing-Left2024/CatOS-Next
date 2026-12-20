@@ -122,23 +122,11 @@ static void term_resolve(const char *arg, char *out) {
  * a GUI program opens in its own window with the picture scaled to fit,
  * a console program runs as a job like any other command. */
 static int term_ce_path(const char *name, char *out) {
+    /* Shared resolver (API 2.28): explicit path, cwd .ce first, then $PATH,
+     * then /bin -- on the currently mounted boot volume. */
     catos_api_t *api = CE_API();
-    char p[PATH_MAX + 8];
-    int n = slen(name);
-    int ext = n > 3 && name[n - 3] == '.' &&
-              (name[n - 2] | 0x20) == 'c' && (name[n - 1] | 0x20) == 'e';
-    term_resolve(name, out);
-    if (api->file_exists(out) && file_kind(out) >= 0) return 1;
-    if (ext) return 0;
-    scpy_n(p, name, PATH_MAX);
-    scat(p, ".ce");
-    term_resolve(p, out);
-    if (api->file_exists(out) && file_kind(out) >= 0) return 1;
-    scpy_n(p, "/bin/", sizeof(p));
-    scat(p, name);
-    scat(p, ".ce");
-    scpy_n(out, p, PATH_MAX);
-    return api->file_exists(out) && file_kind(out) >= 0;
+    if (api->fs_which && api->fs_which(name, out, PATH_MAX) == 0) return 1;
+    return 0;
 }
 
 static void term_ls(const char *path) {
@@ -442,13 +430,10 @@ static void term_dispatch(char *cmdline) {
      * shell (which cannot host a second desktop). */
     if (scmp(w[0], "run") == 0 && n == 2) {
         char rp[PATH_MAX];
-        term_resolve(w[1], rp);
-        if (!api->file_exists(rp)) {
-            char b[PATH_MAX];
-            path_join(b, "/bin", w[1]);
-            if (api->file_exists(b)) scpy(rp, b);
+        if (api->fs_which(w[1], rp, PATH_MAX) == 0) {
+            term_run_line(rp, term_cwd);
+            return;
         }
-        if (api->file_exists(rp)) { term_run_line(rp, term_cwd); return; }
         term_put("run: no such program");
         return;
     }

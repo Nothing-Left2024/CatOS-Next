@@ -108,6 +108,11 @@ int        fs_rename(const char *src, const char *dst);
  * -1 = not a readable .ce file.  The kind is baked into the header by
  * build_ce.sh (mkce.py) so a file manager can launch it correctly. */
 int        fs_ce_kind(const char *path);
+/* Resolve a CE program name to a readable path (N4: volume-aware lookup).
+ * Order: existing path (absolute or relative to cwd), else current
+ * directory's name.ce, else each $PATH directory in order, else /bin.
+ * Returns 0 and writes the found path to out; -1 when nothing matches. */
+int        fs_which(const char *name, char *out, int cap);
 /* dump a file to the console */
 int        fs_cat(const char *path);
 /* volume usage in KiB (any pointer may be NULL) */
