@@ -394,10 +394,13 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
         bootmode_boot_menu();
         break;
     case BOOT_MODE_AUTO: {
-        /* The root volume was chosen from the boot medium in storage init:
-         * CD-ROM boots run the RAM-disk live session, disk boots use that
-         * disk.  Do not scan/switch to other disks or block on a cross-disk
-         * chooser; every boot takes its own /bin, /etc and startup menu. */
+        /* Keep the classic boot chooser UI: it lists every installed CatOS
+         * volume so the user still sees the selection screen.  The root
+         * volume was already fixed from the boot medium in storage init
+         * (CD -> RAM disk, disk -> that disk); bootmode_boot_menu() only
+         * shows the list and returns on ENTER/ESC without switching disks,
+         * so every boot keeps using its own /bin, /etc and startup menu. */
+        bootmode_boot_menu();
         break;
     }
     default:

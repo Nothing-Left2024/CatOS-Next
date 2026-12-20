@@ -61,7 +61,10 @@ def main():
     if ok:
         scr = qrun.read_screen()
         r.check('dev.iso skips setup', 'CatOS Setup' not in scr, scr[-220:])
-        r.contains(scr, 'hd0p1:', 'dev.iso lands in the shell')
+        # CD boot now uses the live RAM disk as the root volume (hd1p1 when
+        # a hard disk is attached), never the installed system on hd0p1.
+        r.check('dev.iso lands in the live RAM disk shell',
+                'hd1p1:' in scr and 'live RAM disk' in scr, scr[-220:])
         lines = mode_lines()
         r.check('dev ISO passes catos_mode=live',
                 any('BOOT: live' in l for l in lines), str(lines[-4:]))
