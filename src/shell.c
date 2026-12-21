@@ -3259,27 +3259,31 @@ void shell_run(void) {
     dbg("[sh] clear\n");
     fs_init();
     dbg("[sh] fs_init\n");
-    /* Boot-root rule: the volume mounted right now is the one the boot
-     * medium selected in kernel_main (RAM disk for a CD-ROM boot, the booted
-     * disk for a hard-disk boot).  Never silently switch to another disk:
-     * /bin, /etc/autostart, /etc/startmenu and /etc/profile (PATH) must come
-     * from the medium we booted from. */
-    if (boot_medium() == BOOT_MEDIUM_CD) {
-        vga_write("boot: CD-ROM live root = RAM disk");
-        if (fs_fs_ready()) {
-            vga_write(" /dev/");
-            vga_write(fs_volume_name());
-        }
-        vga_write("\n");
-        klog_add("BOOT", "CD-ROM live session on RAM disk");
-    } else if (block_is_ramdisk()) {
-        vga_write("boot: live session on RAM disk (no boot disk volume)\n");
-        klog_add("BOOT", "live session on RAM disk");
-    } else {
+    /* Default root: land on the installed system on hd0 (disk 0) so the user
+     * does not have to type `cd /dev/hd0` by hand after every boot.  Only
+     * switch when hd0 actually holds a mountable FAT32 volume; if hd0 is
+     * blank or absent, keep whatever root the boot medium selected (a CD
+     * boot still gets its live RAM-disk session).  fs_switch_disk() falls
+     * back to the original disk on failure, so this never leaves us with no
+     * volume mounted. */
+    int auto_hd0 = 0;
+    if (block_disk_count() > 0) {
+        int orig = block_cur_disk();
+        if (orig != 0 && fs_switch_disk(0) == 0)
+            auto_hd0 = 1;
+        else if (orig != 0)
+            fs_switch_disk(orig);       /* restore the boot-medium root */
+    }
+    if (fs_fs_ready() && fs_volume_disk() >= 0) {
         vga_write("boot: root volume /dev/");
-        vga_write(fs_fs_ready() ? fs_volume_name() : "-");
-        vga_write(" on the boot disk\n");
-        klog_add("BOOT", "using boot-disk system volume");
+        vga_write(fs_volume_name());
+        if (auto_hd0) vga_write(" (hd0)");
+        else if (block_is_ramdisk()) vga_write(" (live RAM disk)");
+        vga_write("\n");
+        klog_add("BOOT", auto_hd0 ? "auto-root: hd0" : "boot-medium root volume");
+    } else {
+        vga_write("boot: live session (no mountable volume)\n");
+        klog_add("BOOT", "live session, no volume");
     }
     /* A disk that was never partitioned/format-ted (brand new QEMU/VMware
      * SATA disk, or the freshly built CD-ROM RAM disk) has nothing to mount,

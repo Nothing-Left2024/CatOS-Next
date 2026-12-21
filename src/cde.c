@@ -1342,15 +1342,36 @@ static void guest_paint(void) {
     for (int y = 0; y < ch; y++) {
         uint8_t *drow = w->buf + (uint32_t)(y * sc) * (uint32_t)dpitch;
         int inside_y = (y >= oy && y < oy + dh);
-        int sy = inside_y ? ((y - oy) * GFX_H) / dh : 0;
         for (int x = 0; x < cw; x++) {
             uint8_t px = GFX_BLACK;          /* the letterbox bars */
             if (inside_y && x >= ox && x < ox + dw) {
-                int sx = ((x - ox) * GFX_W) / dw;
-                uint32_t so = (uint32_t)(sy * sc + (sc >> 1)) * (uint32_t)spitch +
-                              (uint32_t)(sx * sc + (sc >> 1));
-                px = guest_fb[so];
-                if (guest_ovl && guest_ovl[so] != GUEST_KEY) px = guest_ovl[so];
+                /* Area sampling, not a single nearest-neighbour tap.  The
+                 * 320x200 surface is squeezed into a smaller window (~0.83x),
+                 * and a 1px font stroke sampled at one point vanished on
+                 * every other row -- text looked like dotted mush.  Walk the
+                 * source rectangle this destination pixel covers and keep
+                 * the colour farthest from the flat grey background; thin
+                 * bright strokes then survive the downscale. */
+                int sx0 = ((x - ox) * GFX_W * sc) / dw;
+                int sx1 = ((x + 1 - ox) * GFX_W * sc) / dw;
+                int sy0 = ((y - oy) * GFX_H * sc) / dh;
+                int sy1 = ((y + 1 - oy) * GFX_H * sc) / dh;
+                if (sx1 <= sx0) sx1 = sx0 + 1;
+                if (sy1 <= sy0) sy1 = sy0 + 1;
+                uint8_t best = GFX_GREY;
+                int bestd = 0;
+                for (int py = sy0; py < sy1; py++) {
+                    uint32_t row = (uint32_t)py * (uint32_t)spitch;
+                    for (int pxx = sx0; pxx < sx1; pxx++) {
+                        uint8_t v = guest_fb[row + (uint32_t)pxx];
+                        if (guest_ovl && guest_ovl[row + (uint32_t)pxx] != GUEST_KEY)
+                            v = guest_ovl[row + (uint32_t)pxx];
+                        if (v == GFX_GREY) continue;
+                        int dd = v > GFX_GREY ? (v - GFX_GREY) : (GFX_GREY - v);
+                        if (dd > bestd) { bestd = dd; best = v; }
+                    }
+                }
+                px = best;
             }
             uint8_t *d = drow + (uint32_t)x * sc;
             for (int yy = 0; yy < sc; yy++)

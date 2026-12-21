@@ -33,7 +33,6 @@ FILES = [
     ("/bin/spin.ce",     os.path.join(ROOT, "extapp", "bin", "spin.ce")),
     ("/bin/exitcode.ce", os.path.join(ROOT, "extapp", "bin", "exitcode.ce")),
     ("/bin/win_demo.ce", os.path.join(ROOT, "extapp", "bin", "win_demo.ce")),
-    ("/bin/fontview.ce", os.path.join(ROOT, "extapp", "bin", "fontview.ce")),
     ("/bin/fontset.ce",  os.path.join(ROOT, "extapp", "bin", "fontset.ce")),
     ("/bin/desktop.ce",  os.path.join(ROOT, "extapp", "bin", "desktop.ce")),
     ("/bin/iptest_ce.ce",os.path.join(ROOT, "extapp", "bin", "iptest_ce.ce")),
