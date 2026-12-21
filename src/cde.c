@@ -377,16 +377,14 @@ static void guest_layer_end(int on) {
     if (guest_layer_depth == 0 && guest_fb) gfx_set_base(guest_fb, GFX_W, GFX_H);
 }
 
-/* Where the 320x200 picture sits inside a client area: uniform scaling, so
- * the image is never squashed, plus black bars for the leftover space. */
+/* The 320x200 guest picture fills the whole client area.  No letterbox: the
+ * window is sized to the work area (~318x172), so horizontal scale stays
+ * ~1:1 and glyph strokes are not thrown away by a 0.83x squeeze.  A little
+ * vertical compression is preferable to illegible text. */
 static void guest_view_rect(int cw, int ch, int *ox, int *oy, int *dw, int *dh) {
-    int w = cw, h = (cw * GFX_H) / GFX_W;
-    if (h > ch) { h = ch; w = (ch * GFX_W) / GFX_H; }
-    if (w < 1) w = 1;
-    if (h < 1) h = 1;
-    *ox = (cw - w) / 2;
-    *oy = (ch - h) / 2;
-    *dw = w; *dh = h;
+    *ox = 0; *oy = 0;
+    *dw = cw > 0 ? cw : 1;
+    *dh = ch > 0 ? ch : 1;
 }
 
 static void paint_widget(cde_widget_t *w);
@@ -1222,20 +1220,15 @@ static void guest_reap(void) {
 int cde_guest_begin(int cw, int ch, const char *title) {
     if (!cde_active) return -2;
     if (guest_mode) return -3;
-    /* Size the viewport to the program's 8:5 picture instead of the caller's
-     * arbitrary rectangle: a 318x167 window used to squash a 320x200 scene
-     * by 16%.  Use the tallest window that still fits the work area. */
+    /* Use the full available work area.  The old code forced an 8:5
+     * letterbox (318x167 -> a 267x167 view), squeezing the 320x200 guest
+     * surface to 0.83x; a 1px font stroke was sampled away on every other
+     * row and text turned into unreadable bars.  Filling the client keeps
+     * the horizontal scale at ~1:1 (text stays crisp) with only a mild
+     * vertical compression, which is far less damaging to glyphs. */
     int max_ch = WORK_H - TITLE_H - 2;
     if (ch > max_ch) ch = max_ch;
-    if (cw * GFX_H != ch * GFX_W) {
-        cw = (ch * GFX_W) / GFX_H;
-        if (cw > GFX_W - 2) {
-            cw = GFX_W - 2;
-            ch = (cw * GFX_H) / GFX_W;
-        }
-    }
-    /* the viewport keeps a margin so the host window still looks like a
-     * window on the desktop instead of swallowing the screen */
+    if (cw > GFX_W - 2) cw = GFX_W - 2;
     int id = cde_win_create(1, 0, cw, ch, title, -2);
     if (id < 0) return -4;
     /* Device pixels, not logical ones: gfx_set_target() scales every
@@ -1333,9 +1326,8 @@ static void guest_paint(void) {
     int dpitch = cw * sc;
     int spitch = GFX_W * sc;                 /* the surface is in device px */
 
-    /* Uniform scale + letterbox: the 320x200 picture keeps its 8:5 shape at
-     * any window size, so maximising shows black bars instead of a squashed
-     * scene.  The chrome overlay is composited on top, key by key. */
+    /* The guest picture fills the client; the chrome overlay is composited
+     * on top, key by key. */
     int ox, oy, dw, dh;
     guest_view_rect(cw, ch, &ox, &oy, &dw, &dh);
 
