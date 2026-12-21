@@ -1337,33 +1337,30 @@ static void guest_paint(void) {
         for (int x = 0; x < cw; x++) {
             uint8_t px = GFX_BLACK;          /* the letterbox bars */
             if (inside_y && x >= ox && x < ox + dw) {
-                /* Area sampling, not a single nearest-neighbour tap.  The
-                 * 320x200 surface is squeezed into a smaller window (~0.83x),
-                 * and a 1px font stroke sampled at one point vanished on
-                 * every other row -- text looked like dotted mush.  Walk the
-                 * source rectangle this destination pixel covers and keep
-                 * the colour farthest from the flat grey background; thin
-                 * bright strokes then survive the downscale. */
+                /* The picture now fills the client, so the scale is ~1:1
+                 * horizontally and ~0.86x vertically.  Sample the CENTRE of
+                 * the source rectangle this destination pixel covers.  The
+                 * previous "farthest from GFX_GREY" area trick was colour-
+                 * dependent: on a white widget with black text (15 vs 0) it
+                 * picked the white background (|15-7|=8 > |0-7|=7) and threw
+                 * every glyph away -- CDE buttons/status bars turned into
+                 * blank bars.  Centre sampling keeps text intact regardless
+                 * of the fg/bg palette.  The chrome overlay wins wherever it
+                 * is not transparent, so captions/widget paints survive. */
                 int sx0 = ((x - ox) * GFX_W * sc) / dw;
                 int sx1 = ((x + 1 - ox) * GFX_W * sc) / dw;
                 int sy0 = ((y - oy) * GFX_H * sc) / dh;
                 int sy1 = ((y + 1 - oy) * GFX_H * sc) / dh;
                 if (sx1 <= sx0) sx1 = sx0 + 1;
                 if (sy1 <= sy0) sy1 = sy0 + 1;
-                uint8_t best = GFX_GREY;
-                int bestd = 0;
-                for (int py = sy0; py < sy1; py++) {
-                    uint32_t row = (uint32_t)py * (uint32_t)spitch;
-                    for (int pxx = sx0; pxx < sx1; pxx++) {
-                        uint8_t v = guest_fb[row + (uint32_t)pxx];
-                        if (guest_ovl && guest_ovl[row + (uint32_t)pxx] != GUEST_KEY)
-                            v = guest_ovl[row + (uint32_t)pxx];
-                        if (v == GFX_GREY) continue;
-                        int dd = v > GFX_GREY ? (v - GFX_GREY) : (GFX_GREY - v);
-                        if (dd > bestd) { bestd = dd; best = v; }
-                    }
-                }
-                px = best;
+                int sxp = (sx0 + sx1) >> 1;
+                int syp = (sy0 + sy1) >> 1;
+                if (sxp >= GFX_W * sc) sxp = GFX_W * sc - 1;
+                if (syp >= GFX_H * sc) syp = GFX_H * sc - 1;
+                uint32_t so = (uint32_t)syp * (uint32_t)spitch + (uint32_t)sxp;
+                px = guest_fb[so];
+                if (guest_ovl && guest_ovl[so] != GUEST_KEY)
+                    px = guest_ovl[so];
             }
             uint8_t *d = drow + (uint32_t)x * sc;
             for (int yy = 0; yy < sc; yy++)
