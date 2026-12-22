@@ -100,6 +100,42 @@ static int parse_spki(const uint8_t *spki, int len, x509_cert_t *out) {
     return 0;
 }
 
+/* Parse SAN dNSName entries from an extensions [3] block into cert->san. */
+static void parse_san(const uint8_t *ext, int len, x509_cert_t *out) {
+    der_t d={ext,len};
+    int tag;const uint8_t *val;int vlen;
+    if (der_tlv(&d,&tag,&val,&vlen)<0 || tag!=0xa3) return;  /* [3] EXPLICIT */
+    der_t exts={val,vlen};
+    if (der_tlv(&exts,&tag,&val,&vlen)<0 || tag!=0x30) return; /* SEQUENCE OF Extension */
+    der_t el={val,vlen};
+    static const uint8_t san_oid[]={0x55,0x1d,0x11};
+    while (el.len>0 && out->san_count<4) {
+        int t;const uint8_t *ev;int evlen;
+        if (der_tlv(&el,&t,&ev,&evlen)<0 || t!=0x30) break;
+        der_t e={ev,evlen};
+        int t2;const uint8_t *oid;int ol;
+        if (der_tlv(&e,&t2,&oid,&ol)<0 || t2!=0x06) continue;
+        if (ol!=3 || cmemcmp(oid,san_oid,3)) continue;
+        /* skip optional critical BOOLEAN (peek on a copy!) */
+        { der_t ep=e;
+          if (der_tlv(&ep,&t2,0,0)>=0 && t2==0x01) e=ep; }
+        /* extnValue OCTET STRING -> GeneralNames SEQUENCE */
+        if (der_tlv(&e,&t2,&ev,&evlen)<0 || t2!=0x04) continue;
+        der_t gn={ev,evlen};
+        if (der_tlv(&gn,&t2,&ev,&evlen)<0 || t2!=0x30) continue;
+        der_t names={ev,evlen};
+        while (names.len>0 && out->san_count<4) {
+            int t3;const uint8_t *dns;int dl;
+            if (der_tlv(&names,&t3,&dns,&dl)<0) break;
+            if (t3==0x82 && dl>0 && dl<64) {   /* [2] dNSName (IA5String) */
+                int k=out->san_count;
+                for (int i=0;i<dl;i++) out->san[k][i]=(char)dns[i];
+                out->san[k][dl]=0; out->san_count++;
+            }
+        }
+    }
+}
+
 int x509_parse(const uint8_t *der, uint32_t derlen, x509_cert_t *out) {
     cmemset(out,0,sizeof(*out));
     der_t top={der,(int)derlen};
@@ -144,6 +180,15 @@ int x509_parse(const uint8_t *der, uint32_t derlen, x509_cert_t *out) {
     const uint8_t *spki;int spkilen;
     if (der_tlv(&tb,&t,&spki,&spkilen)<0 || t!=0x30) return -1;
     if (parse_spki(spki,spkilen,out)<0) return -1;
+    /* optional extensions [3] in TBS carry SAN dNSName */
+    {
+        const uint8_t *extv;int extlen;
+        while (tb.len>0) {
+            const uint8_t *start=tb.p; int rem=tb.len;
+            if (der_tlv(&tb,&t,&extv,&extlen)<0) break;
+            if (t==0xa3) { parse_san(start, rem, out); break; }
+        }
+    }
     /* skip remaining extensions; get signatureAlgorithm + signatureValue */
     while (c.len>0) { der_tlv(&c,&t,&val,&vlen); if (t==0x30) break; }
     if (t!=0x30) return -1;                 /* signatureAlgorithm */
@@ -153,5 +198,47 @@ int x509_parse(const uint8_t *der, uint32_t derlen, x509_cert_t *out) {
     if (svlen>0 && sv[0]==0) {sv++;svlen--;}   /* strip DER leading zero */
     if (svlen>(int)sizeof(out->sig)) return -1;
     cmemcpy(out->sig,sv,svlen);out->siglen=svlen;
+    return 0;
+}
+
+/* case-insensitive ASCII lowercase compare */
+static int ci_eq(const char *a, const char *b) {
+    while (*a && *b) {
+        char x=*a++, y=*b++;
+        if (x>='A'&&x<='Z') x+=32;
+        if (y>='A'&&y<='Z') y+=32;
+        if (x!=y) return 0;
+    }
+    return *a==*b;
+}
+/* match one SAN/CN pattern against host (supports leftmost '*' wildcard) */
+static int host_match(const char *pat, const char *host) {
+    if (!pat[0]||!host[0]) return 0;
+    if (pat[0]=='*' && pat[1]=='.') {
+        const char *dot=host;
+        while (*dot && *dot!='.') dot++;   /* wildcard matches exactly one label */
+        if (!*dot) return 0;
+        return ci_eq(pat+1, dot);
+    }
+    return ci_eq(pat, host);
+}
+int x509_verify_host(const x509_cert_t *c, const char *host) {
+    if (!c||!host||!host[0]) return -1;
+    /* strip trailing dot from host */
+    char h[128]; int hl=0;
+    while (host[hl] && hl<127) { h[hl]=host[hl]; hl++; }
+    h[hl]=0;
+    if (hl>0 && h[hl-1]=='.') h[--hl]=0;
+    /* prefer SAN dNSName; fall back to CN when no SAN present */
+    if (c->san_count>0) {
+        for (int i=0;i<c->san_count;i++)
+            if (host_match(c->san[i],h)) return 0;
+        return -1;
+    }
+    return (c->cn[0] && host_match(c->cn,h)) ? 0 : -1;
+}
+int x509_check_validity(const x509_cert_t *c, uint32_t now) {
+    if (!c || c->not_before==0 || c->not_after==0) return -1;
+    if (now < c->not_before || now > c->not_after) return -1;
     return 0;
 }

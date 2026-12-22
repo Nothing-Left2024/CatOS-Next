@@ -18,11 +18,13 @@ C_IO_SRC = r"""
 #include "tls.h"
 #include <stdio.h>
 #include <string.h>
+/* host CRT time() - avoid <time.h> shadowed by kernel include/time.h */
+extern long time(long *tloc);
 #ifdef _WIN32
 extern int _setmode(int fd, int mode);
 #define BIN_MODE 0x8000
 #endif
-unsigned int rtc_epoch(void){return 1700000000u;}
+unsigned int rtc_epoch(void){return (unsigned int)time(0);}
 unsigned int proc_ticks(void){static unsigned int t=0;return t++;}
 static int tsend(void*ud,const uint8_t*b,int len){
     (void)ud;

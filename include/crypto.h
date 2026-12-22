@@ -80,11 +80,18 @@ typedef struct {
     uint32_t e;                              /* RSA exponent */
     uint32_t not_before, not_after;          /* Unix epoch (S2 rtc_epoch scale) */
     char     cn[64];                         /* subject CN */
+    char     san[4][64];                     /* SAN dNSName entries (T5) */
+    int      san_count;
     uint8_t  tbs_hash[32];                   /* SHA-256 of TBSCertificate */
     uint8_t  sig[BN_WORDS*4]; uint32_t siglen;
     int      sig_alg_sha256;
 } x509_cert_t;
 /* Parse one DER certificate.  Returns 0 on success, -1 on error. */
 int x509_parse(const uint8_t *der, uint32_t derlen, x509_cert_t *out);
+/* T5: verify hostname against SAN dNSName (wildcard) or CN fallback.
+ * Returns 0 on match, -1 on mismatch. */
+int x509_verify_host(const x509_cert_t *c, const char *host);
+/* T5: check not_before <= now <= not_after (Unix epoch).  Returns 0 if valid. */
+int x509_check_validity(const x509_cert_t *c, uint32_t now);
 
 #endif

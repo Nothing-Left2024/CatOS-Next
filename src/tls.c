@@ -2,6 +2,7 @@
  * Freestanding kernel; host-testable with -DCRYPTO_HOST_TEST.
  */
 #include "tls.h"
+#include "rtc.h"
 
 #ifdef CRYPTO_HOST_TEST
 #include <string.h>
@@ -324,6 +325,9 @@ hs_done:
     if (!cert_len||!sfinlen) return TLS_ERR;
     x509_cert_t cert;
     if (x509_parse(cert_der,cert_len,&cert)<0) return TLS_ERR_CERT;
+    /* T5: enforce hostname (SAN/CN) and validity window. */
+    if (server_name && x509_verify_host(&cert,server_name)<0) return TLS_ERR_CERT;
+    if (x509_check_validity(&cert,rtc_epoch())<0) return TLS_ERR_CERT;
 
     tr_get(&tr,th);
     tls_application_secrets(keys,th);
