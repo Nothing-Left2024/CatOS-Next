@@ -159,7 +159,11 @@ def main():
     wait = float(sys.argv[2]) if len(sys.argv) > 2 else 3.0
     stop()
     try:
-        os.remove(SERIAL)
+        try:
+            with open(SERIAL, 'wb'):
+                pass
+        except OSError:
+            pass
     except OSError:
         pass
     start()

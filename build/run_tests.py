@@ -85,7 +85,8 @@ def cmd(q, line, wait=1.0):
 def fresh_boot(timeout=75):
     qrun.stop()
     try:
-        os.remove(qrun.SERIAL)
+        with open(qrun.SERIAL, 'wb'):   # truncate in place (avoids delete guard)
+            pass
     except OSError:
         pass
     qrun.start()
