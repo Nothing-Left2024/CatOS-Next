@@ -3149,7 +3149,11 @@ static void ensure_sys_files(void) {
     char t[8];
     /* Per-volume Start menu: the desktop reads this from the mounted boot
      * volume (RAM disk on a CD live boot, the boot disk on a disk boot). */
-    if (fs_read_text("/etc/startmenu", t, (int)sizeof(t) - 1) < 0) {
+    /* An empty/truncated file makes fs_read_text() return 0, not < 0 -- so
+     * a zero-length startmenu used to pass this check and leave the Start
+     * menu permanently blank (Calculator/Snake entries "disappeared").
+     * Treat anything shorter than a single menu line as missing. */
+    if (fs_read_text("/etc/startmenu", t, (int)sizeof(t) - 1) <= 4) {
         static const char sm[] =
             "# CatOS Start menu - one item per line: side|label|program|icon\r\n"
             "# side: left (white column) or right (glass column)\r\n"
@@ -3169,7 +3173,7 @@ static void ensure_sys_files(void) {
             "right|Help and Support|@help|help\r\n";
         fs_write_raw("/etc/startmenu", sm, sizeof(sm) - 1);
     }
-    if (fs_read_text("/etc/autostart", t, (int)sizeof(t) - 1) < 0) {
+    if (fs_read_text("/etc/autostart", t, (int)sizeof(t) - 1) <= 4) {
         static const char au[] =
             "# CatOS boot autostart - one program path per line.\r\n"
             "# Lines starting with # are comments.  Examples://r//n"
@@ -3177,7 +3181,7 @@ static void ensure_sys_files(void) {
             "# Drivers installed with drvinstall live in /etc/drivers.conf\r\n";
         fs_write_raw("/etc/autostart", au, sizeof(au) - 1);
     }
-    if (fs_read_text("/etc/drivers.conf", t, (int)sizeof(t) - 1) < 0) {
+    if (fs_read_text("/etc/drivers.conf", t, (int)sizeof(t) - 1) <= 4) {
         static const char dc[] =
             "# CatOS drivers.conf - one path|name line per autoloaded driver\r\n"
             "# (managed by the drvinstall / drvuninstall commands)\r\n";
@@ -3185,7 +3189,7 @@ static void ensure_sys_files(void) {
     }
     static char pb[512];
     int pn = fs_read_text("/etc/profile", pb, (int)sizeof(pb) - 80);
-    if (pn < 0) {
+    if (pn <= 4) {
         static const char prof[] =
             "# CatOS shell profile - applied at every boot\r\n"
             "PATH=/bin:/usr/bin:/usr/local/bin\r\n"

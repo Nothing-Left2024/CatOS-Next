@@ -1310,13 +1310,10 @@ void cde_guest_pan(int dx, int dy) {
     (void)dx; (void)dy;
 }
 
-/* Blit the guest surface into the host window's client buffer.  Runs before
- * the frames are painted so a normal window ends up holding the picture. */
-/* Blit the guest surface into the host window's client buffer, scaled to
- * whatever the window currently is.  A GUI program renders at 320x200; the
- * window on a 320x200 screen is a little smaller than that (title bar,
- * taskbar), so a 1:1 blit used to cut off the right and bottom edges and the
- * user had to scroll around.  Nearest-neighbour scaling shows all of it. */
+/* Blit the guest surface into the host window's client buffer at native 2x
+ * device pixels -- no downscale, so 8x12 glyphs keep every stroke.  Runs
+ * before the frames are painted so a normal window ends up holding the
+ * picture. */
 static void guest_paint(void) {
     if (!guest_mode || guest_host < 0 || !guest_fb) return;
     cde_win_t *w = &wins[guest_host];
@@ -1326,46 +1323,34 @@ static void guest_paint(void) {
     int dpitch = cw * sc;
     int spitch = GFX_W * sc;                 /* the surface is in device px */
 
-    /* The guest picture fills the client; the chrome overlay is composited
-     * on top, key by key. */
-    int ox, oy, dw, dh;
-    guest_view_rect(cw, ch, &ox, &oy, &dw, &dh);
-
-    for (int y = 0; y < ch; y++) {
-        uint8_t *drow = w->buf + (uint32_t)(y * sc) * (uint32_t)dpitch;
-        int inside_y = (y >= oy && y < oy + dh);
-        for (int x = 0; x < cw; x++) {
-            uint8_t px = GFX_BLACK;          /* the letterbox bars */
-            if (inside_y && x >= ox && x < ox + dw) {
-                /* The picture now fills the client, so the scale is ~1:1
-                 * horizontally and ~0.86x vertically.  Sample the CENTRE of
-                 * the source rectangle this destination pixel covers.  The
-                 * previous "farthest from GFX_GREY" area trick was colour-
-                 * dependent: on a white widget with black text (15 vs 0) it
-                 * picked the white background (|15-7|=8 > |0-7|=7) and threw
-                 * every glyph away -- CDE buttons/status bars turned into
-                 * blank bars.  Centre sampling keeps text intact regardless
-                 * of the fg/bg palette.  The chrome overlay wins wherever it
-                 * is not transparent, so captions/widget paints survive. */
-                int sx0 = ((x - ox) * GFX_W * sc) / dw;
-                int sx1 = ((x + 1 - ox) * GFX_W * sc) / dw;
-                int sy0 = ((y - oy) * GFX_H * sc) / dh;
-                int sy1 = ((y + 1 - oy) * GFX_H * sc) / dh;
-                if (sx1 <= sx0) sx1 = sx0 + 1;
-                if (sy1 <= sy0) sy1 = sy0 + 1;
-                int sxp = (sx0 + sx1) >> 1;
-                int syp = (sy0 + sy1) >> 1;
-                if (sxp >= GFX_W * sc) sxp = GFX_W * sc - 1;
-                if (syp >= GFX_H * sc) syp = GFX_H * sc - 1;
-                uint32_t so = (uint32_t)syp * (uint32_t)spitch + (uint32_t)sxp;
-                px = guest_fb[so];
-                if (guest_ovl && guest_ovl[so] != GUEST_KEY)
-                    px = guest_ovl[so];
+    /* 1:1 physical-pixel blit -- the guest surface is drawn at the display's
+     * native 2x resolution (640x400 device px, 8x12 physical font glyphs).
+     * Any downscale threw away thin strokes: a single nearest/centre tap cut
+     * ~23% of a glyph's ink and the "farthest from GFX_GREY" trick ate all
+     * black-on-white text entirely.  Copying device pixels verbatim keeps
+     * every glyph pixel, i.e. the window shows the guest at full 2x detail.
+     * The work-area client (~318x172 logical = 636x344 device) is a little
+     * shorter than the 400-row surface, so the bottom status rows fall
+     * outside the window; GUI programs draw their content in the top rows. */
+    int copy_w = cw * sc, copy_h = ch * sc;
+    if (copy_w > GFX_W * sc) copy_w = GFX_W * sc;
+    if (copy_h > GFX_H * sc) copy_h = GFX_H * sc;
+    for (int y = 0; y < copy_h; y++) {
+        uint8_t *drow = w->buf + (uint32_t)y * (uint32_t)dpitch;
+        const uint8_t *srow = guest_fb + (uint32_t)y * (uint32_t)spitch;
+        for (int x = 0; x < copy_w; x++) {
+            uint8_t px = srow[x];
+            if (guest_ovl) {
+                uint8_t ov = guest_ovl[(uint32_t)y * (uint32_t)spitch + (uint32_t)x];
+                if (ov != GUEST_KEY) px = ov;
             }
-            uint8_t *d = drow + (uint32_t)x * sc;
-            for (int yy = 0; yy < sc; yy++)
-                for (int xx = 0; xx < sc; xx++) d[yy * dpitch + xx] = px;
+            drow[x] = px;
         }
+    }
+    /* any client rows/columns beyond the surface stay black */
+    for (int y = copy_h; y < ch * sc; y++) {
+        uint8_t *drow = w->buf + (uint32_t)y * (uint32_t)dpitch;
+        for (int x = 0; x < cw * sc; x++) drow[x] = GFX_BLACK;
     }
 }
 
