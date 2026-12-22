@@ -18,6 +18,11 @@
 
 #include "syscall.h"
 #include "ce.h"
+#include "linux_abi.h"
+
+/* S0 gateway with trap-frame access (exit/exit_group).  Defined in
+ * linux_syscall.c; declared here to avoid pulling idt.h into linux_abi.h. */
+frame_t *linux_syscall_gate(int nr, uint32_t *up, frame_t *f);
 #include "proc.h"
 #include "paging.h"
 #include "mm.h"
@@ -88,6 +93,7 @@ frame_t *syscall_dispatch(frame_t *f) {
     int idx_alloc = CE_API_INDEX(alloc);
     int idx_free = CE_API_INDEX(free);
     int idx_fork = CE_API_INDEX(fork);
+    int idx_ce_syscall = CE_API_INDEX(ce_syscall);
 
     if ((int)nr == idx_fork) {
         /* fork cannot use the generic table dispatch: it creates a second
@@ -114,6 +120,13 @@ frame_t *syscall_dispatch(frame_t *f) {
         proc_user_free((void *)args[0]);
         f->eax = 0;
         return f;
+    }
+
+    if ((int)nr == idx_ce_syscall) {
+        /* S0 gateway: args[0]=Linux nr, args[1]=user block pointer.  Route
+         * through the gate so exit/exit_group can terminate the caller. */
+        uint32_t *up = (uint32_t *)(uintptr_t)args[1];
+        return linux_syscall_gate((int)args[0], up, f);
     }
 
     void *fn = ce_api_fn((int)nr);

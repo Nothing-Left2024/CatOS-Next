@@ -187,8 +187,10 @@ static int  net_ping_t0 = 0;      /* ping 发出时刻 (RTT 计算) */
 /* ---------------- TCP (HTTP 客户端, 最小实现) ---------------- */
 /* 固定缓冲: PCnet 收发区止于 0x2C6200, 之后为身份映射空闲 RAM */
 #define TCP_TX_BUF   0x2C7000      /* IP+TCP 组包缓冲 2KB */
-#define TCP_RX_BUF   0x2C7800      /* HTTP 响应接收缓冲 4KB */
-#define TCP_RX_MAX   4096
+#define TCP_RX_BUF   0x2C7800      /* legacy marker (tcp_rxstore in .bss now) */
+/* S3: TLS records are up to 16 KiB and certificate chains often exceed 4 KiB.
+ * 4 connections x 32 KiB = 128 KiB in .bss, acceptable on 64 MiB QEMU. */
+#define TCP_RX_MAX   32768
 
 /* Phase 6b: TCP connection table.
  *

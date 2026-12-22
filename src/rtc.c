@@ -42,3 +42,24 @@ void rtc_read(rtc_time_t *t) {
     t->second = ss; t->minute = mm; t->hour = hh;
     t->day = dy; t->month = mo; t->year = 2000 + yr;
 }
+
+/* Days from civil date to 1970-01-01 (Howard Hinnant's algorithm, adjusted
+ * for a day count starting at 1970).  Works for any positive Gregorian year. */
+static long days_from_civil(int y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    long era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (long)doe - 719468;
+}
+
+unsigned int rtc_epoch(void) {
+    rtc_time_t t;
+    rtc_read(&t);
+    long days = days_from_civil(t.year, (unsigned)t.month, (unsigned)t.day);
+    long secs = days * 86400L + (long)t.hour * 3600L +
+                (long)t.minute * 60L + (long)t.second;
+    if (secs < 0) secs = 0;
+    return (unsigned int)secs;
+}

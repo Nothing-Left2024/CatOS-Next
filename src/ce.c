@@ -20,6 +20,7 @@
 #include "shell.h"
 #include "vma.h"
 #include "bootsrc.h"
+#include "linux_abi.h"
 
 /* ------------------------------------------------------------------ */
 /* console / input / time wrappers                                    */
@@ -738,6 +739,12 @@ static void api_taskbar_clear(void) { cde_taskbar_clear(); }
 static int api_taskbar_item(const char *label, int tag, int icon) {
     return cde_taskbar_item(label, tag, icon);
 }
+/* API 2.30 (S0): Linux syscall gateway.  exit/exit_group need the trap
+ * frame, so those are intercepted in syscall_dispatch via linux_syscall_gate;
+ * this wrapper handles every other nr. */
+static int api_ce_syscall(int nr, void *args) {
+    return linux_syscall(nr, (uint32_t *)args);
+}
 
 /* API 2.24: streamed file reads for user-mode drivers.  The editor-view
  * fd_open/fd_read path is capped at FS_BUFFER_MAX (128 KB) and has no seek
@@ -1055,7 +1062,9 @@ static catos_api_t ce_api = {
     api_start_item_icon, api_start_side_item, api_start_user,
     api_start_shutdown, api_start_programs, api_start_search,
     /* API 2.29: pinned taskbar launchers */
-    api_taskbar_clear, api_taskbar_item
+    api_taskbar_clear, api_taskbar_item,
+    /* API 2.30 (S0): Linux syscall gateway */
+    api_ce_syscall
 };
 
 /* Runtime view of the table for the ring-3 trampoline builder.  Every

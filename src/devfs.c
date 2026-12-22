@@ -7,7 +7,7 @@
  * get identical semantics from their normal file calls.
  *
  * Node list (order = `ls /dev` order):
- *   null zero random full console tty0 version hostname uptime meminfo cpuinfo
+ *   null zero random full console tty0 version hostname uptime meminfo cpuinfo urandom
  *   hd0 hd0p1 hd0p2 hd1 ...      one entry per disk, then its partitions
  *
  * /dev/hdN is a *directory-like* node: `cd /dev/hd1` mounts that disk's
@@ -24,6 +24,7 @@
 #include "block.h"
 #include "vol.h"
 #include "smp.h"
+#include "crypto.h"
 #include <stdint.h>
 
 typedef struct {
@@ -46,6 +47,7 @@ static const dev_ent_t devs[] = {
     { "uptime",    0, 1, 0 },
     { "meminfo",   0, 1, 0 },
     { "cpuinfo",   0, 1, 0 },
+    { "urandom",  32, 1, 1 },   /* read: CSPRNG raw bytes */
 };
 #define NSTATIC ((int)(sizeof(devs) / sizeof(devs[0])))
 
@@ -352,13 +354,14 @@ int devfs_read(int i, char *buf, int max) {
         for (int j = 0; j < n; j++) buf[j] = 0;
         return n;
     }
-    case 2: {                                 /* /dev/random (printable PRNG) */
-        static uint32_t lcg = 0x9E3779B9u;
-        int n = max - 1 < 16 ? max - 1 : 16;
-        for (int j = 0; j < n; j++) {
-            lcg = lcg * 1664525u + 1013904223u + proc_ticks();
-            buf[j] = (char)('0' + ((lcg >> 24) % 10));
-        }
+    case 2: {                                 /* /dev/random (CSPRNG raw bytes) */
+        int n = max - 1 < 32 ? max - 1 : 32;
+        crypto_rng_bytes((uint8_t *)buf, (uint32_t)n);
+        return n;
+    }
+    case 11: {                                /* /dev/urandom (CSPRNG raw bytes) */
+        int n = max - 1 < 32 ? max - 1 : 32;
+        crypto_rng_bytes((uint8_t *)buf, (uint32_t)n);
         return n;
     }
     case 6:                                   /* /dev/version */

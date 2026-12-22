@@ -17,6 +17,7 @@ FILES = [
     ("/bin/hello.ce",    os.path.join(ROOT, "extapp", "bin", "hello.ce")),
     ("/bin/calc.ce",     os.path.join(ROOT, "extapp", "bin", "calc.ce")),
     ("/bin/sysinfo.ce",  os.path.join(ROOT, "extapp", "bin", "sysinfo.ce")),
+    ("/bin/syscall_probe.ce", os.path.join(ROOT, "extapp", "bin", "syscall_probe.ce")),
     ("/bin/demo.ce",     os.path.join(ROOT, "extapp", "bin", "demo.ce")),
     ("/bin/curl.ce",     os.path.join(ROOT, "extapp", "bin", "curl.ce")),
     ("/bin/netinfo.ce",  os.path.join(ROOT, "extapp", "bin", "netinfo.ce")),

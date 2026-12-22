@@ -425,6 +425,10 @@ typedef struct catos_api {
     /* API 2.29: pinned taskbar launchers from /etc/taskbar/*.cl */
     void     (*cde_taskbar_clear)(void);
     int      (*cde_taskbar_item)(const char *label, int tag, int icon);
+    /* API 2.30 (S0): universal Linux-syscall gateway.  nr is a Linux i386
+     * __NR_* number, args points to 6 uint32_t words.  Returns >=0 or -errno.
+     * New Linux/POSIX calls only extend the kernel table, never this ABI. */
+    int      (*ce_syscall)(int nr, void *args);
 } catos_api_t;
 
 #define CE_PROT_READ   1
@@ -434,7 +438,7 @@ typedef struct catos_api {
 
 /* Number of callable slots; used by the stub builder and as a compile-time
  * cross-check between the two headers (see ce.c). */
-#define CE_API_SLOTS 202
+#define CE_API_SLOTS 203
 
 /* install the API table (called once at boot) */
 void ce_init(void);
