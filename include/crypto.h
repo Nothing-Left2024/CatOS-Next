@@ -73,4 +73,18 @@ typedef struct { const uint8_t *p; int len; } der_t;
 /* Read a DER TLV: returns tag, sets *val/*vlen, advances *d past the TLV. */
 int der_tlv(der_t *d, int *tag, const uint8_t **val, int *vlen);
 
+
+/* ---------------- X.509 certificate (minimal) ---------------- */
+typedef struct {
+    uint8_t  n[BN_WORDS*4]; uint32_t nlen;   /* RSA modulus (big-endian) */
+    uint32_t e;                              /* RSA exponent */
+    uint32_t not_before, not_after;          /* Unix epoch (S2 rtc_epoch scale) */
+    char     cn[64];                         /* subject CN */
+    uint8_t  tbs_hash[32];                   /* SHA-256 of TBSCertificate */
+    uint8_t  sig[BN_WORDS*4]; uint32_t siglen;
+    int      sig_alg_sha256;
+} x509_cert_t;
+/* Parse one DER certificate.  Returns 0 on success, -1 on error. */
+int x509_parse(const uint8_t *der, uint32_t derlen, x509_cert_t *out);
+
 #endif

@@ -14,7 +14,11 @@ if not CC: print('NO_GCC'); sys.exit(1)
 
 srcs = [os.path.join(ROOT,'src','crypto','sha256.c'),
         os.path.join(ROOT,'src','crypto','hmac_hkdf.c'),
-        os.path.join(ROOT,'src','crypto','chacha20.c')]
+        os.path.join(ROOT,'src','crypto','chacha20.c'),
+        os.path.join(ROOT,'src','crypto','x25519.c'),
+        os.path.join(ROOT,'src','crypto','bignum.c'),
+        os.path.join(ROOT,'src','crypto','rsa.c'),
+        os.path.join(ROOT,'src','crypto','base64.c')]
 test = os.path.join(HERE,'t_crypto_all.c')
 with open(test,'w') as f:
     f.write(r'''#include "crypto.h"
@@ -41,6 +45,14 @@ int main(void){
  printf("cipher ");ph(cipher,pl);printf("tag ");ph(tag,16);
  int r=chacha20_poly1305_decrypt(key,nonce,aad,12,cipher,back,pl,tag);
  printf("decok %d\n",r==0&&memcmp(back,plain,pl)==0);
+ /* X25519: scalar=1, base=9 -> 2fe57da3... */
+ uint8_t sk[32]={0};sk[0]=1;uint8_t xo[32];
+ x25519_base(xo,sk);printf("x25519 ");ph(xo,32);
+ /* X25519 shared secret agreement */
+ uint8_t a[32],b[32],A[32],B[32],sa[32],sb[32];
+ memset(a,0,32);a[0]=0x11;memset(b,0,32);b[0]=0x22;
+ x25519_base(A,a);x25519_base(B,b);x25519(sa,a,B);x25519(sb,b,A);
+ printf("xagree %d\n",memcmp(sa,sb,32)==0);
  return 0;
 }''')
 exe = os.path.join(HERE,'t_crypto_all.exe')
@@ -72,5 +84,7 @@ exp_cipher='d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbe
 allok &= chk('chacha20 cipher', got.get('cipher'), exp_cipher)
 allok &= chk('poly1305 tag', got.get('tag'), 'd9a91881af5f6b1c1c2af62854b0e6e0')
 allok &= chk('chacha decrypt', got.get('decok'), '1')
+allok &= chk('x25519 base', got.get('x25519'), '2fe57da347cd62431528daac5fbb290730fff684afc4cfc2ed90995f58cb3b74')
+allok &= chk('x25519 agree', got.get('xagree'), '1')
 print('CRYPTO', 'ALL PASS' if allok else 'FAILED')
 sys.exit(0 if allok else 1)
