@@ -59,4 +59,25 @@ int tls_open_record(tls_keys_t *keys, int server_to_client,
                     const uint8_t *rec, uint32_t reclen,
                     uint8_t *plain, uint32_t plainmax, int *inner_type);
 
+
+/* ---- T2: TLS 1.3 client handshake ---- */
+/* I/O abstraction so the state machine is host-testable with a mock server. */
+typedef struct {
+    int  (*send)(void *ud, const uint8_t *buf, int len);   /* all bytes or <0 */
+    int  (*recv)(void *ud, uint8_t *buf, int max);         /* >0, 0=would-block, <0=closed */
+    uint32_t (*now)(void *ud);                             /* ms tick */
+    void *ud;
+} tls_io_t;
+
+/* Perform a full TLS 1.3 handshake over io.  On success keys->established=1
+ * and keys holds application traffic keys.  peer_cert receives the parsed
+ * server certificate (optional, pass 0).  Returns TLS_OK or a TLS_ERR_*. */
+int tls_handshake(tls_io_t *io, const char *server_name,
+                  tls_keys_t *keys, x509_cert_t *peer_cert);
+
+/* Read one TLS record into buf (max), returning inner content length and
+ * setting *inner_type.  Handles read-exact + multi-record reassembly. */
+int tls_recv_record(tls_io_t *io, tls_keys_t *keys, int server_to_client,
+                    uint8_t *buf, int max, int *inner_type);
+
 #endif

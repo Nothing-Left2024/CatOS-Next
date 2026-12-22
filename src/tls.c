@@ -5,6 +5,7 @@
 
 #ifdef CRYPTO_HOST_TEST
 #include <string.h>
+#include <stdio.h>
 #define cmemcpy memcpy
 #define cmemset memset
 #else
@@ -157,4 +158,184 @@ int tls_open_record(tls_keys_t *keys, int server_to_client,
     if (plen > plainmax) return TLS_ERR;
     cmemcpy(plain, tmp, plen);
     return (int)plen;
+}
+
+/* ==================== T2: TLS 1.3 client handshake ==================== */
+
+static int io_read_exact(tls_io_t *io, uint8_t *buf, int len, int timeout_ms) {
+    uint32_t t0=io->now?io->now(io->ud):0;
+    int got=0;
+    while (got<len) {
+        int n=io->recv(io->ud, buf+got, len-got);
+        if (n>0) { got+=n; continue; }
+        if (n<0) return TLS_ERR;
+        if (io->now && (int)(io->now(io->ud)-t0)>timeout_ms) return TLS_ERR_TIMEOUT;
+    }
+    return got;
+}
+
+static void hs_hdr(uint8_t *out, int type, int len) {
+    out[0]=(uint8_t)type;
+    out[1]=(uint8_t)(len>>16); out[2]=(uint8_t)(len>>8); out[3]=(uint8_t)len;
+}
+
+static int ext_put(uint8_t *b, int p, uint16_t type, const uint8_t *data, int dlen) {
+    b[p++]=(uint8_t)(type>>8); b[p++]=(uint8_t)type;
+    b[p++]=(uint8_t)(dlen>>8); b[p++]=(uint8_t)dlen;
+    cmemcpy(b+p,data,dlen); return p+dlen;
+}
+
+static const uint8_t *find_ext(const uint8_t *body, int len, uint16_t want, int *outlen) {
+    int p=0;
+    while (p+4<=len) {
+        uint16_t type=(uint16_t)((body[p]<<8)|body[p+1]);
+        int elen=(body[p+2]<<8)|body[p+3]; p+=4;
+        if (p+elen>len) return 0;
+        if (type==want) { *outlen=elen; return body+p; }
+        p+=elen;
+    }
+    return 0;
+}
+
+typedef struct { sha256_ctx ctx; } transcript_t;
+static void tr_init(transcript_t *t){ sha256_init(&t->ctx); }
+static void tr_add(transcript_t *t, const uint8_t *msg, int len){ sha256_update(&t->ctx,msg,len); }
+static void tr_get(transcript_t *t, uint8_t out[32]){
+    sha256_ctx c; cmemcpy(&c,&t->ctx,sizeof(c)); sha256_final(&c,out);
+}
+
+int tls_recv_record(tls_io_t *io, tls_keys_t *keys, int server_to_client,
+                    uint8_t *buf, int max, int *inner_type) {
+    uint8_t hdr[5];
+    if (io_read_exact(io,hdr,5,10000)<0) return TLS_ERR_TIMEOUT;
+    int rlen=(hdr[3]<<8)|hdr[4];
+    if (rlen<1 || rlen>TLS_REC_MAX+17) return TLS_ERR;
+    static uint8_t rec[TLS_REC_MAX+22];
+    cmemcpy(rec,hdr,5);
+    if (io_read_exact(io,rec+5,rlen,10000)<0) return TLS_ERR_TIMEOUT;
+    return tls_open_record(keys,server_to_client,rec,5+rlen,buf,max,inner_type);
+}
+
+int tls_handshake(tls_io_t *io, const char *server_name,
+                  tls_keys_t *keys, x509_cert_t *peer_cert) {
+    static uint8_t ch[512], hs[512], rec[600], sh[512], msg[8192], cert_der[4096];
+    static uint8_t tmp[256], sni[220], list[224], ks[38], sa[6], pm[2];
+    static uint8_t finmsg[40], frec[TLS_REC_MAX+32];
+    uint8_t sv[3], sg[4], client_random[32], priv[32], pub[32];
+    crypto_rng_bytes(client_random,32);
+    crypto_rng_bytes(priv,32);
+    x25519_base(pub,priv);
+
+    int q=0;
+    ch[q++]=0x03; ch[q++]=0x03;
+    cmemcpy(ch+q,client_random,32); q+=32;
+    ch[q++]=0;
+    ch[q++]=0; ch[q++]=2; ch[q++]=0x13; ch[q++]=0x03;
+    ch[q++]=1; ch[q++]=0;
+    int ext=0;
+    if (server_name) {
+        int sl=0; while(server_name[sl] && sl<200) sl++;
+        int sp=0;
+        sni[sp++]=0; sni[sp++]=0; sni[sp++]=(uint8_t)sl; cmemcpy(sni+sp,server_name,sl); sp+=sl; /* NameType + HostName len(2B) */
+        int lp=0;
+        list[lp++]=(uint8_t)(sp>>8); list[lp++]=(uint8_t)sp;  /* ServerNameList len 2B */
+        cmemcpy(list+lp,sni,sp); lp+=sp;
+        ext=ext_put(tmp,ext,0x0000,list,lp);
+    }
+    sv[0]=2;sv[1]=3;sv[2]=4; ext=ext_put(tmp,ext,0x002b,sv,3);
+    sg[0]=0;sg[1]=2;sg[2]=0;sg[3]=0x1d; ext=ext_put(tmp,ext,0x000a,sg,4);
+    ks[0]=0;ks[1]=36;ks[2]=0;ks[3]=0x1d;ks[4]=0;ks[5]=32;  /* client_shares_len=36 */
+    cmemcpy(ks+6,pub,32); ext=ext_put(tmp,ext,0x0033,ks,38);
+    sa[0]=0;sa[1]=4;sa[2]=0x08;sa[3]=0x04;sa[4]=0x04;sa[5]=0x03;
+    ext=ext_put(tmp,ext,0x000d,sa,6);
+    pm[0]=1;pm[1]=1; ext=ext_put(tmp,ext,0x002d,pm,2);
+    ch[q++]=(uint8_t)(ext>>8); ch[q++]=(uint8_t)ext;   /* extension_length is 2 bytes */
+    cmemcpy(ch+q,tmp,ext); q+=ext;
+    int hlen=q;
+    hs[0]=0x01; hs[1]=(uint8_t)(hlen>>16); hs[2]=(uint8_t)(hlen>>8); hs[3]=(uint8_t)hlen;
+    cmemcpy(hs+4,ch,hlen);
+
+    transcript_t tr; tr_init(&tr);
+    tr_add(&tr,hs,4+hlen);
+
+    int total=4+hlen;
+    rec[0]=0x16; rec[1]=0x03; rec[2]=0x01;
+    rec[3]=(uint8_t)(total>>8); rec[4]=(uint8_t)total;
+    cmemcpy(rec+5,hs,total);
+    if (io->send(io->ud,rec,5+total)<0) return TLS_ERR;
+
+    /* ServerHello is PLAINTEXT (record type 22, legacy version) - read raw. */
+    int it=22;
+    uint8_t shhdr[5];
+    if (io_read_exact(io,shhdr,5,10000)<0) return TLS_ERR_TIMEOUT;
+    if (shhdr[0]!=0x16) return TLS_ERR;
+    int shrl=(shhdr[3]<<8)|shhdr[4];
+    if (shrl<4||shrl>(int)sizeof(sh)) return TLS_ERR;
+    if (io_read_exact(io,sh,shrl,10000)<0) return TLS_ERR_TIMEOUT;
+    int shlen=shrl;
+    if (shlen<4||sh[0]!=0x02) return TLS_ERR;
+    int shmsglen=(sh[1]<<16)|(sh[2]<<8)|sh[3];
+    if (shmsglen>shlen-4) return TLS_ERR;
+    const uint8_t *shbody=sh+4;
+    int sidlen=shbody[34];
+    int sp=34+1+sidlen+2+1;
+    const uint8_t *shks=0; int shkslen=0;
+    int elen=(shbody[sp]<<8)|shbody[sp+1]; sp+=2;
+    const uint8_t *ex=shbody+sp;
+    shks=find_ext(ex,elen,0x0033,&shkslen);
+    int svl=0; const uint8_t *sv2=find_ext(ex,elen,0x002b,&svl);
+    if (!sv2||svl<2||sv2[svl-1]!=0x04) return TLS_ERR;
+    if (!shks||shkslen<36) return TLS_ERR;
+    const uint8_t *peer_pub=shks+4;
+    uint8_t ecdhe[32]; x25519(ecdhe,priv,peer_pub);
+    tr_add(&tr,sh,4+shmsglen);
+
+    uint8_t th[32]; tr_get(&tr,th);
+    tls_key_schedule(ecdhe,th,keys);
+
+    int cert_len=0, sfinlen=0;
+    for (;;) {
+        int ml=tls_recv_record(io,keys,1,msg,sizeof(msg),&it);
+        if (ml<0) return ml;
+        if (it==21) return TLS_ERR_ALERT;
+        int off=0;
+        while (off+4<=ml) {
+            int mtype=msg[off];
+            int mlen=(msg[off+1]<<16)|(msg[off+2]<<8)|msg[off+3];
+            if (off+4+mlen>ml) break;
+            const uint8_t *mb=msg+off+4;
+            if (mtype==0x0b && mlen>=7) {
+                int cp=4;
+                int tot=(mb[1]<<16)|(mb[2]<<8)|mb[3];
+                int e=cp+tot;
+                if (e<=mlen && cp+3<=e) {
+                    int cl=(mb[cp]<<16)|(mb[cp+1]<<8)|mb[cp+2]; cp+=3;
+                    if (cl<(int)sizeof(cert_der) && cp+cl<=e) {
+                        cmemcpy(cert_der,mb+cp,cl); cert_len=cl;
+                    }
+                }
+            }
+            tr_add(&tr,msg+off,4+mlen);
+            off+=4+mlen;
+            if (mtype==0x14) { sfinlen=mlen; goto hs_done; }
+        }
+    }
+hs_done:
+    if (!cert_len||!sfinlen) return TLS_ERR;
+    x509_cert_t cert;
+    if (x509_parse(cert_der,cert_len,&cert)<0) return TLS_ERR_CERT;
+
+    tr_get(&tr,th);
+    tls_application_secrets(keys,th);
+    if (peer_cert) cmemcpy(peer_cert,&cert,sizeof(cert));
+
+    uint8_t fin_secret[32], verify[32];
+    tls_hkdf_expand_label(keys->c_hs_key,"finished",0,0,fin_secret,32);
+    uint8_t th_full[32]; tr_get(&tr,th_full);
+    hmac_sha256(fin_secret,32,th_full,32,verify);
+    hs_hdr(finmsg,0x14,32); cmemcpy(finmsg+4,verify,32);
+    int fn=tls_seal_record(keys,0,finmsg+4,32,0x14,frec,sizeof(frec));
+    if (fn<0) return TLS_ERR;
+    if (io->send(io->ud,frec,fn)<0) return TLS_ERR;
+    return TLS_OK;
 }

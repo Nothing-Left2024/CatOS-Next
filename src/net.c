@@ -17,6 +17,7 @@
 #include "klog.h"
 #include "paging.h"
 #include "proc.h"
+#include "tls.h"
 #include "io.h"
 
 /* The reference kernel had its own tiny libc and a 100 Hz `net_now()`
@@ -2335,6 +2336,9 @@ int net_udp_recv(char *ip_out, int *port_out, uint8_t *buf, int max)
 	return n;
 }
 
+/* ---- HTTPS GET (T3): DNS -> TCP -> TLS1.3 -> HTTP -> close ---- */
+int net_https_get(const char *url, char *out, int max);
+
 /* ---- HTTP GET: [http://]host[:port][/path] -> net_curl() ---- */
 int net_http_get(const char *url, char *out, int max)
 {
@@ -2347,7 +2351,7 @@ int net_http_get(const char *url, char *out, int max)
 
 	if (!net_ready || !url || max <= 0) return -1;
 	if (p[0] == 'h' && p[1] == 't' && p[2] == 't' && p[3] == 'p') {
-		if (p[4] == 's') return -1;             /* 没有 TLS */
+		if (p[4] == 's') return net_https_get(url, out, max);  /* TLS 1.3 (T3) */
 		p += 4;
 		if (p[0] == ':' && p[1] == '/' && p[2] == '/') p += 3;
 	}
@@ -2600,3 +2604,81 @@ int net_selftest(char *out, int max)
 	return fails;
 }
 
+
+
+/* ---- HTTPS GET (T3) ---- */
+struct tls_sock_ud { int fd; };
+static int tls_sock_send(void *ud, const uint8_t *buf, int len) {
+    struct tls_sock_ud *u=(struct tls_sock_ud*)ud;
+    /* TCP send is capped at 1500 bytes per segment; TLS records fit here. */
+    if (len > 1400) return -1;
+    return sock_send(u->fd, buf, len);
+}
+static int tls_sock_recv(void *ud, uint8_t *buf, int max) {
+    struct tls_sock_ud *u=(struct tls_sock_ud*)ud;
+    return sock_recv(u->fd, buf, max);
+}
+static uint32_t tls_sock_now(void *ud) { (void)ud; return proc_ticks()*10; } /* ms */
+
+int net_https_get(const char *url, char *out, int max)
+{
+    const char *p=url;
+    char host[96], path[192];
+    int hp=0, pp=0, port=443;
+    if (!net_ready || !url || max<=0) return -1;
+    if (p[0]=='h'&&p[1]=='t'&&p[2]=='t'&&p[3]=='p') {
+        if (p[4]!='s') return -1;
+        p+=4; if (p[0]==':') p+=3;
+    }
+    while (*p && *p!=':' && *p!='/' && hp<(int)sizeof(host)-1) host[hp++]=*p++;
+    host[hp]=0;
+    if (*p==':') { port=0;p++; while(*p>='0'&&*p<='9'){port=port*10+(*p-'0');p++;} }
+    path[pp++]='/';
+    if (*p=='/') p++;
+    while (*p && pp<(int)sizeof(path)-1) path[pp++]=*p++;
+    path[pp]=0;
+    if (!hp) return -1;
+
+    int fd=sock_open();
+    if (fd<0) return -1;
+    if (sock_connect(fd,host,port)!=0) { sock_close(fd); return -2; }
+
+    struct tls_sock_ud ud={fd};
+    tls_io_t io={tls_sock_send,tls_sock_recv,tls_sock_now,&ud};
+    tls_keys_t keys;
+    x509_cert_t cert;
+    int r=tls_handshake(&io,host,&keys,&cert);
+    if (r!=TLS_OK) { sock_close(fd); return -3; }
+
+    /* send HTTP GET over TLS */
+    char req[512];
+    int rl=0;
+    const char *h1="GET ";
+    for(int i=0;h1[i];i++)req[rl++]=h1[i];
+    for(int i=0;path[i];i++)req[rl++]=path[i];
+    const char *h2=" HTTP/1.1\r\nHost: ";
+    for(int i=0;h2[i];i++)req[rl++]=h2[i];
+    for(int i=0;host[i];i++)req[rl++]=host[i];
+    const char *h3="\r\nUser-Agent: CatOS/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+    for(int i=0;h3[i];i++)req[rl++]=h3[i];
+    static uint8_t sealed[TLS_REC_MAX+32];
+    int sn=tls_seal_record(&keys,0,(const uint8_t*)req,rl,23,sealed,sizeof(sealed));
+    if (sn<0||sn>1400) { sock_close(fd); return -4; }
+    if (sock_send(fd,sealed,sn)<0) { sock_close(fd); return -4; }
+
+    /* read TLS application records until close/EOF */
+    int total=0;
+    uint32_t t0=proc_ticks();
+    while (total<max-1) {
+        static uint8_t plain[TLS_REC_MAX]; int it;
+        int n=tls_recv_record(&io,&keys,1,plain,sizeof(plain),&it);
+        if (n<=0) break;
+        if (it==21) break;                 /* alert */
+        int take=n; if (total+take>max-1) take=max-1-total;
+        net_memcpy(out+total,plain,take); total+=take;
+        if (proc_ticks()-t0>600) break;    /* 60s timeout */
+    }
+    out[total]=0;
+    sock_close(fd);
+    return total>0?total:-5;
+}

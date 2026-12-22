@@ -92,8 +92,8 @@ static int parse_spki(const uint8_t *spki, int len, x509_cert_t *out) {
     const uint8_t *nv,*ev;int nl,el;
     if (der_tlv(&nums,&t,&nv,&nl)<0 || t!=0x02) return -1;
     if (der_tlv(&nums,&t,&ev,&el)<0 || t!=0x02) return -1;
+    if (nl>0 && nv[0]==0) {nv++;nl--;}   /* strip DER leading zero BEFORE size check */
     if (nl>(int)sizeof(out->n)) return -1;
-    if (nv[0]==0) {nv++;nl--;}   /* optional leading zero */
     cmemcpy(out->n,nv,nl);out->nlen=nl;
     uint32_t e=0;for(int i=0;i<el;i++)e=(e<<8)|ev[i];
     out->e=e;
@@ -150,6 +150,7 @@ int x509_parse(const uint8_t *der, uint32_t derlen, x509_cert_t *out) {
     out->sig_alg_sha256=1;                  /* assume sha256WithRSA */
     if (der_tlv(&c,&t,&val,&vlen)<0 || t!=0x03 || vlen<1) return -1;
     const uint8_t *sv=val+1;int svlen=vlen-1;
+    if (svlen>0 && sv[0]==0) {sv++;svlen--;}   /* strip DER leading zero */
     if (svlen>(int)sizeof(out->sig)) return -1;
     cmemcpy(out->sig,sv,svlen);out->siglen=svlen;
     return 0;
