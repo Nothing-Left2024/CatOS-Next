@@ -733,6 +733,11 @@ static void api_start_programs(const char *label, int tag) {
     cde_start_programs(label, tag);
 }
 static void api_start_search(const char *hint) { cde_start_search(hint); }
+/* API 2.29: pinned taskbar launchers */
+static void api_taskbar_clear(void) { cde_taskbar_clear(); }
+static int api_taskbar_item(const char *label, int tag, int icon) {
+    return cde_taskbar_item(label, tag, icon);
+}
 
 /* API 2.24: streamed file reads for user-mode drivers.  The editor-view
  * fd_open/fd_read path is capped at FS_BUFFER_MAX (128 KB) and has no seek
@@ -1048,7 +1053,9 @@ static catos_api_t ce_api = {
     /* API 2.28: lookup/env/boot medium/rich Start menu */
     api_fs_which, api_env_get, api_boot_medium,
     api_start_item_icon, api_start_side_item, api_start_user,
-    api_start_shutdown, api_start_programs, api_start_search
+    api_start_shutdown, api_start_programs, api_start_search,
+    /* API 2.29: pinned taskbar launchers */
+    api_taskbar_clear, api_taskbar_item
 };
 
 /* Runtime view of the table for the ring-3 trampoline builder.  Every

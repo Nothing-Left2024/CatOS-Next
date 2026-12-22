@@ -377,16 +377,6 @@ static void guest_layer_end(int on) {
     if (guest_layer_depth == 0 && guest_fb) gfx_set_base(guest_fb, GFX_W, GFX_H);
 }
 
-/* The 320x200 guest picture fills the whole client area.  No letterbox: the
- * window is sized to the work area (~318x172), so horizontal scale stays
- * ~1:1 and glyph strokes are not thrown away by a 0.83x squeeze.  A little
- * vertical compression is preferable to illegible text. */
-static void guest_view_rect(int cw, int ch, int *ox, int *oy, int *dw, int *dh) {
-    *ox = 0; *oy = 0;
-    *dw = cw > 0 ? cw : 1;
-    *dh = ch > 0 ? ch : 1;
-}
-
 static void paint_widget(cde_widget_t *w);
 static void win_clamp(cde_win_t *w);
 
@@ -898,6 +888,28 @@ int cde_set_theme(const char *name) {
 static void paint_win_frame(cde_win_t *w) {
     if (!w->used || w->minimized) return;
     int gl = guest_layer_begin(w->guest);   /* guest windows are chrome */
+
+    /* A window a hosted GUI program created (w->guest) already lives inside
+     * the host window the desktop made for it.  Painting a second full frame
+     * + caption on top gave the "double window" look.  Draw only its client
+     * buffer (including the old caption strip so nothing is cut off) and let
+     * the host frame be the single visible chrome. */
+    if (w->guest) {
+        int cx = win_cx(w), cy = win_cy(w);
+        int top = w->y + 1;                 /* where the guest caption began */
+        int ph = cy + w->ch - top;          /* cover caption + client */
+        gfx_fill_rect(w->x + 1, top, w->cw, ph, GFX_WHITE);
+        gfx_blit(w->buf, w->cw * gfx_scale(), cx, cy, w->cw, w->ch);
+        if (w->status[0]) {
+            int sy = cy + w->ch;
+            gfx_fill_rect(cx, sy, w->cw, STATUS_H, GFX_GREY);
+            gfx_hline(cx, sy, w->cw, GFX_DARKGREY);
+            text_clip(cx + 4, sy + 2, w->cw - 8, GFX_BLACK, w->status);
+        }
+        guest_layer_end(gl);
+        return;
+    }
+
     int fw = win_fw(w), fh = win_fh(w);
     int active = w->focused;
 
@@ -1013,6 +1025,22 @@ typedef struct {
     int  flags;
     int  icon;              /* CDE_START_ICON_* */
 } start_item_t;
+
+/* Fixed taskbar launchers (API 2.29): pinned shortcuts read by the desktop
+ * from /etc/taskbar/*.cl.  Drawn as compact icon buttons right of Start;
+ * clicking one emits CDE_EVT_MENU with the item's tag, so it launches exactly
+ * like a Start-menu entry.  x/w are the hit rect filled by paint_taskbar(). */
+#define CDE_TASKBAR_LAUNCH_MAX 6
+typedef struct {
+    char label[20];
+    int  tag;
+    int  icon;
+    int  x, w;
+} taskbar_launcher_t;
+static struct {
+    int n;
+    taskbar_launcher_t it[CDE_TASKBAR_LAUNCH_MAX];
+} tblaunch = {0};
 
 /* Win7-style two-column Start menu (API 2.28).  The left white column
  * holds pinned programs + All programs + search; the right glass column
@@ -1970,15 +1998,35 @@ static void paint_taskbar(void) {
     gfx_fill_rect(8, y + 8, 3, 3, GFX_YELLOW);
     gfx_text(16, y + 5, glass ? GFX_WHITE : GFX_BLACK, sl);
 
+    /* Pinned launchers from /etc/taskbar/*.cl (API 2.29).  Compact icon
+     * buttons sit right of Start; label is the hover/tooltip text. */
+    int bx = start_w + 6;
+    for (int i = 0; i < tblaunch.n; i++) {
+        taskbar_launcher_t *ln = &tblaunch.it[i];
+        int lw = 18;
+        if (bx + lw > GFX_W - 54) break;    /* leave room for clock */
+        ln->x = bx;
+        ln->w = lw;
+        if (glass)
+            px_round_rect(bx, y + 2, lw, 12, 4, ARGB(150, 55, 95, 155));
+        else
+            box_rect(bx, y + 2, lw, 12, GFX_GREY, 0);
+        paint_start_icon(bx + 1, y + 1, ln->icon, 0);
+        bx += lw + 2;
+    }
+
     /* one button per window: sunken when it is the active window.  Widths
      * are shared out so every window keeps a button on a 320px taskbar. */
-    int bx = start_w + 6;
     int clock_x = GFX_W - 48;
     int nwin = 0;
     for (int i = 0; i < CDE_MAX_WINS; i++) {
         table_x[i] = -1;
         table_w[i] = 0;
-        if (wins[i].used) nwin++;
+        /* Windows a hosted program created live inside their host window;
+         * giving them their own taskbar button produced stale/duplicate
+         * entries ("System Font" next to "fontset.ce") that lingered after
+         * the program exited.  Only top-level windows get a button. */
+        if (wins[i].used && !wins[i].guest) nwin++;
     }
     /* One equal-width button per window.  The old code divided the free
      * space by the *remaining* count and skipped buttons narrower than 24;
@@ -1992,7 +2040,7 @@ static void paint_taskbar(void) {
     if (bw > 72) bw = 72;
     if (bw < 18) bw = 18;               /* always clickable (a few glyphs) */
     for (int i = 0; i < CDE_MAX_WINS; i++) {
-        if (!wins[i].used) continue;
+        if (!wins[i].used || wins[i].guest) continue;
         table_x[i] = bx;
         table_w[i] = bw;
         int active = wins[i].focused && !wins[i].minimized;
@@ -2957,6 +3005,17 @@ static int taskbtn_at(int mx, int my) {
     return -1;
 }
 
+/* index of a pinned launcher under the pointer, or -1 */
+static int launcher_at(int mx, int my) {
+    int y = GFX_H - TASKBAR_H;
+    if (my < y + 1 || my >= y + 15) return -1;
+    for (int i = 0; i < tblaunch.n; i++)
+        if (tblaunch.it[i].w > 0 && mx >= tblaunch.it[i].x &&
+            mx < tblaunch.it[i].x + tblaunch.it[i].w)
+            return i;
+    return -1;
+}
+
 static int startbtn_at(int mx, int my) {
     int y = GFX_H - TASKBAR_H;
     if (my < y + 2 || my >= y + 14) return 0;
@@ -3045,6 +3104,24 @@ int cde_start_side_item(const char *label, int tag, int icon, int flags) {
     startm.side[i].tag = tag;
     startm.side[i].flags = flags;
     startm.side[i].icon = icon;
+    screen_dirty = 1;
+    return i;
+}
+
+void cde_taskbar_clear(void) {
+    tblaunch.n = 0;
+    screen_dirty = 1;
+}
+
+int cde_taskbar_item(const char *label, int tag, int icon) {
+    if (guest_mode) return -1;
+    if (tblaunch.n >= CDE_TASKBAR_LAUNCH_MAX) return -1;
+    int i = tblaunch.n++;
+    c_cpy(tblaunch.it[i].label, label ? label : "", sizeof(tblaunch.it[i].label));
+    tblaunch.it[i].tag = tag;
+    tblaunch.it[i].icon = icon;
+    tblaunch.it[i].x = -1;
+    tblaunch.it[i].w = 0;
     screen_dirty = 1;
     return i;
 }
@@ -3205,22 +3282,17 @@ int cde_poll_event(cde_event_t *ev) {
         if (hw->cw > 0 && hw->ch > 0 &&
             mx >= cx0 && mx < cx0 + hw->cw &&
             my >= cy0 && my < cy0 + hw->ch) {
-            /* undo the letterbox + uniform scale guest_paint() applied, or
-             * the pointer would land on the wrong guest pixel */
-            int ox, oy, dw, dh;
-            guest_view_rect(hw->cw, hw->ch, &ox, &oy, &dw, &dh);
-            int px = mx - cx0 - ox, py = my - cy0 - oy;
+            /* guest_paint() blits the surface 1:1 in DEVICE pixels, so the
+             * pointer maps straight from client pixels to guest pixels.  The
+             * old inverse used here still assumed letterbox + uniform scale
+             * and put the cursor on the wrong widget (click landed on a
+             * different button than the arrow pointed at). */
+            int px = mx - cx0, py = my - cy0;
             if (px < 0) px = 0;
             if (py < 0) py = 0;
-            if (px > dw - 1) px = dw - 1;
-            if (py > dh - 1) py = dh - 1;
-            int gx = px * GFX_W / dw;
-            int gy = py * GFX_H / dh;
-            if (gx < 0) gx = 0;
-            if (gy < 0) gy = 0;
-            if (gx > GFX_W - 1) gx = GFX_W - 1;
-            if (gy > GFX_H - 1) gy = GFX_H - 1;
-            mx = gx; my = gy;
+            if (px > GFX_W - 1) px = GFX_W - 1;
+            if (py > GFX_H - 1) py = GFX_H - 1;
+            mx = px; my = py;
             hit_ignore_win = guest_host;
         } else {
             hit_skip_guest = 1;
@@ -3393,8 +3465,16 @@ int cde_poll_event(cde_event_t *ev) {
         screen_dirty = 1;
     }
 
+    /* pinned launcher click: same MENU/tag path as a Start-menu item so the
+     * desktop launches the program through shell_cmd(). */
+    int lb = launcher_at(mx, my);
+    if (click && lb >= 0 && !on_start) {
+        push_simple(CDE_EVT_MENU, -1, tblaunch.it[lb].tag, mx, my, bt, lb);
+        screen_dirty = 1;
+    }
+
     int tb = taskbtn_at(mx, my);
-    if (click && tb >= 0 && !on_start) {
+    if (click && tb >= 0 && !on_start && lb < 0) {
         if (wins[tb].focused && !wins[tb].minimized)
             cde_win_minimize(tb);
         else

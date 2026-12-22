@@ -383,6 +383,9 @@ typedef struct catos_api {
     void     (*cde_start_shutdown)(const char *label, int tag);
     void     (*cde_start_programs)(const char *label, int tag);
     void     (*cde_start_search)(const char *hint);
+    /* API 2.29: pinned taskbar launchers from /etc/taskbar/*.cl */
+    void     (*cde_taskbar_clear)(void);
+    int      (*cde_taskbar_item)(const char *label, int tag, int icon);
 } catos_api_t;
 
 #define CE_PROT_READ   1
@@ -414,7 +417,7 @@ typedef struct catos_api {
 
 /* Must match include/ce.h and CE_API_SLOTS; the kernel asserts this at
  * compile time so a forgotten member cannot fail silently at runtime. */
-#define CE_ABI_SLOTS 200
+#define CE_ABI_SLOTS 202
 
 /* the kernel overwrites this slot before entry; declare it in each app */
 extern catos_api_t *__ce_api;

@@ -433,10 +433,73 @@ static void startmenu_load(catos_api_t *api) {
     api->cde_start_shutdown("Shut down", CMD_SHUTDOWN);
 }
 
-static unsigned int desk_dir_sig(catos_api_t *api) {
+/* ---- Taskbar launchers from /etc/taskbar/*.cl (API 2.29) ------------
+ * Each .cl file is one pinned shortcut.  Format (one item per line):
+ *     label|target|icon
+ *   label:  text shown as the button tooltip (kept short, <= 20 chars)
+ *   target: @builtin shortcut, or a .ce name/path (cwd -> PATH -> /bin)
+ *   icon:   app / computer / terminal / editor / folder / settings / calc /
+ *           info / docs / pictures / music / games / help / control / devices
+ * Lines starting with '#' or ';' and blank lines are ignored.  Multiple
+ * items may live in one .cl file, and files are loaded in sorted order. */
+#define TASKBAR_DIR "/etc/taskbar"
+
+static void taskbar_load(catos_api_t *api) {
+    api->cde_taskbar_clear();
+    static struct ls_buf tb;
+    tb.n = 0;
+    if (api->ls(TASKBAR_DIR, ui_ls_cb, &tb) != 0) return;
+    ls_sort(&tb);
+    char b[2048];
+    for (int f = 0; f < tb.n; f++) {
+        if (tb.dir[f]) continue;
+        int nl = api->strlen(tb.name[f]);
+        if (nl < 3) continue;
+        /* only .cl files (case-insensitive) */
+        const char *nm = tb.name[f];
+        if (!(nm[nl-3]=='.' && (nm[nl-2]=='c'||nm[nl-2]=='C') &&
+              (nm[nl-1]=='l'||nm[nl-1]=='L'))) continue;
+        char path[160];
+        path_join(path, TASKBAR_DIR, nm);
+        int n = api->cat(path, b, (int)sizeof(b) - 1);
+        if (n <= 0) continue;
+        b[n] = 0;
+        char *p = b;
+        while (*p) {
+            char *e = p;
+            while (*e && *e != '\n' && *e != '\r') e++;
+            char sv = *e;
+            *e = 0;
+            if (*p && *p != '#' && *p != ';') {
+                char *lab = p, *tgt = 0, *ico = 0;
+                char *q = p;
+                while (*q && *q != '|') q++;
+                if (*q == '|') { *q = 0; tgt = q + 1; }
+                if (tgt) {
+                    q = tgt;
+                    while (*q && *q != '|') q++;
+                    if (*q == '|') { *q = 0; ico = q + 1; }
+                }
+                if (tgt && *tgt) {
+                    int tag = builtin_tag(tgt);
+                    if (tag < 0) tag = prog_add(api, tgt);
+                    if (tag >= 0) {
+                        int ik = start_icon_from(ico ? ico : "app");
+                        api->cde_taskbar_item(lab, tag, ik);
+                    }
+                }
+            }
+            *e = sv;
+            if (sv == 0) break;
+            p = e + 1;
+        }
+    }
+}
+
+static unsigned int dir_sig(catos_api_t *api, const char *path) {
     static struct ls_buf sl;
     sl.n = 0;
-    if (api->ls(DESK_DIR, ui_ls_cb, &sl) != 0) return 0;
+    if (api->ls(path, ui_ls_cb, &sl) != 0) return 0;
     ls_sort(&sl);
     unsigned int h = 2166136261u;
     for (int i = 0; i < sl.n; i++) {
@@ -705,13 +768,14 @@ int ce_main(int argc, char **argv) {
 
     icons_load(api);
     {
-        unsigned int sig0 = desk_dir_sig(api);
+        unsigned int sig0 = dir_sig(api, DESK_DIR);
         unsigned int poll_at = api->ticks();
         (void)sig0; (void)poll_at;
     }
 
     api->cde_start_button("Start");
     startmenu_load(api);
+    taskbar_load(api);
 
     api->cde_redraw();
 
@@ -743,14 +807,35 @@ int ce_main(int argc, char **argv) {
             static unsigned int sig_at;
             static int sig_init;
             unsigned int nowt = api->ticks();
-            if (!sig_init) { sig_last = desk_dir_sig(api); sig_at = nowt; sig_init = 1; }
+            if (!sig_init) { sig_last = dir_sig(api, DESK_DIR); sig_at = nowt; sig_init = 1; }
             else if ((unsigned int)(nowt - sig_at) >= 200) {
                 sig_at = nowt;
-                unsigned int sg = desk_dir_sig(api);
+                unsigned int sg = dir_sig(api, DESK_DIR);
                 if (sg != sig_last) {
                     sig_last = sg;
                     api->cde_desk_clear();
                     icons_load(api);
+                    api->cde_redraw();
+                }
+            }
+        }
+
+        /* Drop/remove a .cl into /etc/taskbar and the launcher strip updates
+         * within ~2 s, no reboot needed. */
+        {
+            static unsigned int tb_sig_last, tb_sig_at;
+            static int tb_sig_init;
+            unsigned int nowt = api->ticks();
+            if (!tb_sig_init) {
+                tb_sig_last = dir_sig(api, TASKBAR_DIR);
+                tb_sig_at = nowt;
+                tb_sig_init = 1;
+            } else if ((unsigned int)(nowt - tb_sig_at) >= 200) {
+                tb_sig_at = nowt;
+                unsigned int sg = dir_sig(api, TASKBAR_DIR);
+                if (sg != tb_sig_last) {
+                    tb_sig_last = sg;
+                    taskbar_load(api);
                     api->cde_redraw();
                 }
             }

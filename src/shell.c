@@ -3173,6 +3173,21 @@ static void ensure_sys_files(void) {
             "right|Help and Support|@help|help\r\n";
         fs_write_raw("/etc/startmenu", sm, sizeof(sm) - 1);
     }
+    /* Pinned taskbar launchers: /etc/taskbar/*.cl, one shortcut per line
+     * (label|target|icon).  Seeded with the programs users ask for most;
+     * add/remove .cl files at runtime and the desktop reloads them. */
+    fs_mkdir("/etc/taskbar");
+    if (fs_read_text("/etc/taskbar/apps.cl", t, (int)sizeof(t) - 1) <= 4) {
+        static const char cl[] =
+            "# CatOS taskbar launchers - one per line: label|target|icon\r\n"
+            "# icon: computer terminal editor folder settings calc info docs\r\n"
+            "#       pictures music games help control devices app\r\n"
+            "Calc|calc|calc\r\n"
+            "Snake|snake|games\r\n"
+            "Terminal|@term|terminal\r\n"
+            "My Computer|@computer|computer\r\n";
+        fs_write_raw("/etc/taskbar/apps.cl", cl, sizeof(cl) - 1);
+    }
     if (fs_read_text("/etc/autostart", t, (int)sizeof(t) - 1) <= 4) {
         static const char au[] =
             "# CatOS boot autostart - one program path per line.\r\n"

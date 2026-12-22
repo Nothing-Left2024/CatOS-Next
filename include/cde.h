@@ -242,6 +242,10 @@ void cde_start_user(const char *name);
 void cde_start_shutdown(const char *label, int tag);
 void cde_start_programs(const char *label, int tag);
 void cde_start_search(const char *hint);
+/* API 2.29: pinned taskbar launchers from /etc/taskbar/*.cl.  Click emits
+ * CDE_EVT_MENU with the item's tag, identical to a Start-menu entry. */
+void cde_taskbar_clear(void);
+int  cde_taskbar_item(const char *label, int tag, int icon);
 int  cde_focused_win(void);             /* window with keyboard focus, -1 = none */
 void cde_list_select(int id, int idx);  /* select a list row and scroll it into view */
 void cde_focus_widget(int id);         /* give keyboard focus to a control */

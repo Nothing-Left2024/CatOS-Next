@@ -422,6 +422,9 @@ typedef struct catos_api {
     void     (*cde_start_shutdown)(const char *label, int tag);
     void     (*cde_start_programs)(const char *label, int tag);
     void     (*cde_start_search)(const char *hint);
+    /* API 2.29: pinned taskbar launchers from /etc/taskbar/*.cl */
+    void     (*cde_taskbar_clear)(void);
+    int      (*cde_taskbar_item)(const char *label, int tag, int icon);
 } catos_api_t;
 
 #define CE_PROT_READ   1
@@ -431,7 +434,7 @@ typedef struct catos_api {
 
 /* Number of callable slots; used by the stub builder and as a compile-time
  * cross-check between the two headers (see ce.c). */
-#define CE_API_SLOTS 200
+#define CE_API_SLOTS 202
 
 /* install the API table (called once at boot) */
 void ce_init(void);
