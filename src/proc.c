@@ -43,6 +43,7 @@ typedef struct {
     int      wait_target;        /* lockdep: pid whose lock we wait on */
     uint32_t wake_tick;          /* timed sleep wake-up tick (0 = none) */
     int      wait_pid;           /* proc_wait target pid (0 = none) */
+    int      abi_mode;           /* L1: PROC_ABI_CE or PROC_ABI_LINUX */
 } proc_t;
 
 static proc_t   procs[PROC_MAX];
@@ -51,6 +52,8 @@ static int      current;
 static int      slice;
 static volatile uint32_t ticks;
 static int      started;
+
+int proc_abi_mode(void) { return procs[current].abi_mode; }
 
 /* ---- N3.4: per-process user heap free list ---------------------------
  * Offsets are relative to uheap_base[owner].  The array is sorted by offset
@@ -1242,3 +1245,165 @@ int      proc_ready(void)        { return started; }
 int      proc_count(void)        { return PROC_MAX; }
 uint32_t proc_ticks(void)        { return ticks; }
 int      proc_current_pid(void)  { return current; }   /* 0 = kernel */
+
+/* =====================================================================
+ * L2: static i386 ELF32 loader (ET_EXEC, EM_386), Linux ABI (L1).
+ * Segments are rebased to USER_HIGH_BASE (1 GiB private window) so the
+ * kernel's low identity map is never aliased.  Builds an i386 SysV stack
+ * (argc/argv/envp/auxv) and marks the process PROC_ABI_LINUX.
+ * ===================================================================== */
+typedef struct {
+    uint8_t  e_ident[16];
+    uint16_t e_type, e_machine;
+    uint32_t e_version;
+    uint32_t e_entry, e_phoff, e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
+} __attribute__((packed)) elf32_ehdr_t;
+
+typedef struct {
+    uint32_t p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align;
+} __attribute__((packed)) elf32_phdr_t;
+
+#define ELF_PT_LOAD 1
+#define ELF_ET_EXEC 2
+#define ELF_EM_386  3
+
+static void elf_zero_user(proc_t *p, uint32_t va, uint32_t len) {
+    uint8_t z[256]; mem_zero(z, sizeof(z));
+    while (len > 0) {
+        uint32_t off = va & 0xFFFu, n = 4096 - off;
+        if (n > len) n = len;
+        if (off == 0 && n == 4096) {
+            uint32_t phys = virt_to_phys(p->pd, va & ~0xFFFu);
+            if (phys) mem_zero((uint8_t *)phys, 4096);
+        } else {
+            user_write(p->pd, va, z, n);
+        }
+        va += n; len -= n;
+    }
+}
+
+int proc_spawn_elf(const char *path, int argc, char **argv) {
+    if (!started || !path) return -1;
+    int slot = free_slot();
+    if (slot < 0) return -2;
+    uint32_t clus = 0, size = 0;
+    if (fs_resolve_file(path, &clus, &size) != 0) return -3;
+    if (size < sizeof(elf32_ehdr_t) || size > 512 * 1024) return -4;
+    uint8_t *img = (uint8_t *)kmalloc(size + 8);
+    if (!img) return -5;
+    if (fat_read_file(clus, size, (char *)img) != 0) { kfree(img); return -6; }
+    elf32_ehdr_t *eh = (elf32_ehdr_t *)img;
+    if (eh->e_ident[0] != 0x7f || eh->e_ident[1] != 'E' ||
+        eh->e_ident[2] != 'L' || eh->e_ident[3] != 'F' ||
+        eh->e_ident[4] != 1 || eh->e_ident[5] != 1) { kfree(img); return -7; }
+    if (eh->e_type != ELF_ET_EXEC || eh->e_machine != ELF_EM_386 ||
+        eh->e_phentsize < sizeof(elf32_phdr_t) || eh->e_phnum == 0 ||
+        eh->e_phoff + eh->e_phnum * eh->e_phentsize > size) { kfree(img); return -8; }
+
+    /* find lowest PT_LOAD vaddr (rebase origin) */
+    uint32_t min_va = 0xFFFFFFFFu, max_va = 0, tmp;
+    for (int i = 0; i < eh->e_phnum; i++) {
+        elf32_phdr_t *ph = (elf32_phdr_t *)(img + eh->e_phoff + i * eh->e_phentsize);
+        if (ph->p_type != ELF_PT_LOAD || ph->p_memsz == 0) continue;
+        if (ph->p_vaddr < min_va) min_va = ph->p_vaddr;
+        tmp = ph->p_vaddr + ph->p_memsz;
+        if (tmp > max_va) max_va = tmp;
+        if (ph->p_offset + ph->p_filesz > size) { kfree(img); return -9; }
+    }
+    if (min_va == 0xFFFFFFFFu || (max_va - min_va) > 256 * 1024 * 1024) {
+        kfree(img); return -10;
+    }
+
+    proc_t *p = &procs[slot];
+    mem_zero(p, sizeof(*p));
+    p->pid = slot;
+    p->state = PROC_RUNNING;
+    p->parent = current;
+    p->abi_mode = PROC_ABI_LINUX;
+    {
+        const char *base = path;
+        for (const char *q = path; *q; q++) if (*q == '/') base = q + 1;
+        int i = 0;
+        while (base[i] && i < (int)sizeof(p->name) - 1) { p->name[i] = base[i]; i++; }
+        p->name[i] = 0;
+    }
+    uint32_t pt = 0;
+    p->pd = paging_new_pd(&pt);
+    if (!p->pd) { kfree(img); p->state = PROC_FREE; return -12; }
+    p->kstack_top = (uint32_t)kstacks[slot] + PROC_KSTACK;
+
+    /* load PT_LOAD segments rebased to USER_HIGH_BASE */
+    for (int i = 0; i < eh->e_phnum; i++) {
+        elf32_phdr_t *ph = (elf32_phdr_t *)(img + eh->e_phoff + i * eh->e_phentsize);
+        if (ph->p_type != ELF_PT_LOAD || ph->p_memsz == 0) continue;
+        uint32_t va = USER_HIGH_BASE + (ph->p_vaddr - min_va);
+        uint32_t n = ph->p_filesz;
+        uint32_t copied = 0;
+        while (copied < n) {
+            uint32_t pg = va & ~0xFFFu, off = va & 0xFFFu;
+            uint32_t phys = virt_to_phys(p->pd, pg);
+            if (!phys) {
+                if (alloc_user_page(p, pg, PAGE_RW | PAGE_USER) != 0) goto fail;
+                phys = virt_to_phys(p->pd, pg);
+            }
+            uint32_t take = 4096 - off;
+            if (take > n - copied) take = n - copied;
+            mem_copy((uint8_t *)phys + off, img + ph->p_offset + copied, take);
+            va += take; copied += take;
+        }
+        /* zero BSS tail (p_memsz > p_filesz) */
+        if (ph->p_memsz > ph->p_filesz)
+            elf_zero_user(p, USER_HIGH_BASE + (ph->p_vaddr - min_va) + ph->p_filesz,
+                          ph->p_memsz - ph->p_filesz);
+    }
+
+    /* user stack (same low window as CE) */
+    for (uint32_t va = USER_STACK_TOP - USER_STACK_SIZE; va < USER_STACK_TOP;
+         va += MM_PAGE_SIZE) {
+        if (alloc_user_page(p, va, PAGE_RW | PAGE_USER) != 0) goto fail;
+    }
+    /* i386 SysV initial stack: argc, argv[], NULL, envp[], NULL, auxv[] */
+    {
+        uint32_t esp = USER_STACK_TOP;
+        int an = argc; if (an < 0) an = 0; if (an > 31) an = 31;
+        uint32_t argptr[32];
+        for (int i = an - 1; i >= 0; i--) {
+            const char *s = (argv && argv[i]) ? argv[i] : "";
+            int len = str_len(s) + 1;
+            esp -= (uint32_t)len;
+            if (user_write(p->pd, esp, s, (uint32_t)len) != 0) goto fail;
+            argptr[i] = esp;
+        }
+        esp &= ~3u;
+        uint32_t zero = 0;
+        /* AT_NULL auxiliary vector entry (2 words) */
+        esp -= 4; if (user_write(p->pd, esp, &zero, 4) != 0) goto fail;
+        esp -= 4; if (user_write(p->pd, esp, &zero, 4) != 0) goto fail;
+        /* envp terminator (empty environment) */
+        esp -= 4; if (user_write(p->pd, esp, &zero, 4) != 0) goto fail;
+        /* argv terminator */
+        esp -= 4; if (user_write(p->pd, esp, &zero, 4) != 0) goto fail;
+        for (int i = an - 1; i >= 0; i--) {
+            esp -= 4;
+            if (user_write(p->pd, esp, &argptr[i], 4) != 0) goto fail;
+        }
+        /* final SysV stack from low to high: argc, argv[0..n-1], NULL,
+         * envp[] (empty -> NULL), auxv[] (AT_NULL,0), strings. */
+        uint32_t ac = (uint32_t)an;
+        esp -= 4; if (user_write(p->pd, esp, &ac, 4) != 0) goto fail;       /* argc */
+        p->user_esp = esp;
+    }
+    uint32_t entry = USER_HIGH_BASE + (eh->e_entry - min_va);
+    kfree(img);
+    p->user_entry = entry;
+    build_user_frame(p, entry, p->user_esp);
+    p->state = PROC_READY;
+    klog_add("PROC", p->name);
+    return slot;
+fail:
+    kfree(img);
+    proc_reap(slot);
+    return -13;
+}

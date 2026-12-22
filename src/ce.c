@@ -1174,6 +1174,18 @@ int ce_run_ring0(const char *path, int argc, char **argv) {
  * process table is full -- fall back to the historical ring-0 path. */
 int ce_run(const char *path, int argc, char **argv) {
     if (paging_enabled() && proc_ready()) {
+        /* L2: dispatch by magic -- CE01 vs ELF32 (Linux ABI). */
+        uint32_t clus = 0, fsz = 0;
+        if (path && fs_resolve_file(path, &clus, &fsz) == 0 && fsz >= 4) {
+            char magic[8];
+            if (fat_read_file(clus, 4, magic) == 0 &&
+                (uint8_t)magic[0] == 0x7f && magic[1] == 'E' &&
+                magic[2] == 'L' && magic[3] == 'F') {
+                int pid = proc_spawn_elf(path, argc, argv);
+                if (pid < 0) return pid;
+                return proc_wait(pid);
+            }
+        }
         int pid = proc_spawn(path, argc, argv);
         if (pid < 0) return pid;            /* propagate the loader error */
         return proc_wait(pid);

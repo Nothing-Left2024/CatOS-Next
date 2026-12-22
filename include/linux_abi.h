@@ -94,6 +94,9 @@ typedef struct {
 /* Core dispatcher.  nr is a Linux __NR_* number, args holds up to 6 words.
  * Returns >= 0 on success, -errno on failure.  Shared by S0 gateway and
  * the L1 native int 0x80 path. */
+#include "idt.h"
 int linux_syscall(int nr, uint32_t *args);
+/* Gateway entry for int 0x80 in LINUX_ABI mode (handles exit/exit_group). */
+frame_t *linux_syscall_gate(int nr, uint32_t *args, frame_t *f);
 
 #endif

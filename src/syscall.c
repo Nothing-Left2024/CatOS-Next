@@ -16,6 +16,8 @@
  * layout sits right after the interrupt frame's EIP/CS/EFLAGS.
  */
 
+#include "proc.h"
+#include "linux_abi.h"
 #include "syscall.h"
 #include "ce.h"
 #include "linux_abi.h"
@@ -74,6 +76,13 @@ static int sys_exec(const char *path, int argc, char **argv) {
 }
 
 frame_t *syscall_dispatch(frame_t *f) {
+    /* L1: Linux i386 ABI uses register arguments (ebx/ecx/edx/esi/edi/ebp)
+     * and Linux syscall numbers in eax; frame_t already holds the full
+     * register snapshot from the int 0x80 entry. */
+    if (proc_abi_mode() == PROC_ABI_LINUX) {
+        uint32_t largs[6] = { f->ebx, f->ecx, f->edx, f->esi, f->edi, f->ebp };
+        return linux_syscall_gate((int)f->eax, largs, f);
+    }
     uint32_t nr = f->eax;
     int count = ce_api_count();
     if ((int)nr >= count) { f->eax = (uint32_t)-1; return f; }

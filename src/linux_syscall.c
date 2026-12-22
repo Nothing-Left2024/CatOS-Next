@@ -12,6 +12,7 @@
 #include "vga.h"
 #include "rtc.h"
 #include "net.h"
+#include "io.h"
 
 /* copy a user-space arg block into a local array (user window is mapped) */
 static void ls_args(uint32_t *up, uint32_t *out) {
@@ -26,7 +27,13 @@ static int ls_write(uint32_t *a) {
     int len = (int)a[2];
     if ((fd != 1 && fd != 2) || !buf || len < 0) return -LINUX_EBADF;
     if (len > 65536) len = 65536;
-    for (int i = 0; i < len; i++) vga_putc(buf[i]);
+    for (int i = 0; i < len; i++) {
+        vga_putc(buf[i]);
+        /* Mirror to COM1 so headless/serial test harnesses see Linux-ABI
+         * program output (matches how CE api->write() is mirrored). */
+        for (int w = 0; w < 10000; w++) if (inb(0x3F8 + 5) & 0x20) break;
+        outb(0x3F8, (uint8_t)buf[i]);
+    }
     return len;
 }
 

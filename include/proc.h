@@ -38,9 +38,16 @@ int      proc_count(void);
 int      proc_current_pid(void);
 uint32_t proc_ticks(void);
 
+/* ABI mode for int 0x80 interpretation (L1). */
+#define PROC_ABI_CE     0       /* cdecl stack args, CE API index */
+#define PROC_ABI_LINUX  1       /* Linux i386 register args -> linux_syscall */
+int      proc_abi_mode(void);
+
 /* Load a .ce into a fresh address space and make it runnable.
  * Returns the pid (>0) or a negative error code. */
 int      proc_spawn(const char *path, int argc, char **argv);
+/* L2: load a static i386 ELF32 ET_EXEC with Linux ABI (register syscall). */
+int      proc_spawn_elf(const char *path, int argc, char **argv);
 
 /* Wait for `pid` to exit, reap it and return its exit code. */
 int      proc_wait(int pid);

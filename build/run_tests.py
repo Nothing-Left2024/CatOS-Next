@@ -30,7 +30,7 @@ os.environ['QRUN_ISO'] = '1'  # force the El Torito path, like a real machine
 import qrun                                        # noqa: E402
 from testlib import Results, fail_fast              # noqa: E402
 
-ALL = ('boot', 'shell', 'fat', 'net', 'gui')
+ALL = ('boot', 'shell', 'fat', 'net', 'gui', 'elf')
 
 
 # ---------------------------------------------------------------- helpers
@@ -194,12 +194,32 @@ def s_gui(q, r):
             str(faults(serial_text())[:3]))
 
 
+def s_elf(q, r):
+    # L1/L2: boot the live RAM disk (fresh builtins incl. lxhello.elf) and
+    # run a static i386 ELF32 binary through the Linux ABI int 0x80.
+    old = os.environ.get('QRUN_NO_DISK')
+    os.environ['QRUN_NO_DISK'] = '1'
+    try:
+        if not fresh_boot():
+            r.check('elf scenario boot', False)
+            return
+        cmd(q, 'echo WARM', 1.5)
+        scr = cmd(q, 'run /bin/lxhello.elf', 4.0)
+        r.contains(scr, 'HELLO_LINUX_ABI_ELF', 'ELF32 Linux ABI program ran')
+    finally:
+        if old is None:
+            os.environ.pop('QRUN_NO_DISK', None)
+        else:
+            os.environ['QRUN_NO_DISK'] = old
+
+
 SCENARIOS = {
     'boot': s_boot,
     'shell': s_shell,
     'fat': s_fat,
     'net': s_net,
     'gui': s_gui,
+    'elf': s_elf,
 }
 
 
