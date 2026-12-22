@@ -11,6 +11,7 @@
 #include "proc.h"
 #include "vga.h"
 #include "rtc.h"
+#include "net.h"
 
 /* copy a user-space arg block into a local array (user window is mapped) */
 static void ls_args(uint32_t *up, uint32_t *out) {
@@ -82,6 +83,22 @@ static int ls_brk(uint32_t *a) {
     return (int)ls_brk_base;
 }
 
+/* socketcall (102) subcall 20: CATOS_HTTPS_GET(url, buf, max).
+ * Exposes T4 HTTP/1.1 fetch through the S0 gateway (no new ABI slot).
+ * a[0]=20 (subcall), a[1]=url*, a[2]=buf*, a[3]=max. */
+#define CATOS_SC_HTTPS_GET 20
+static int ls_socketcall(uint32_t *a) {
+    if ((int)a[0] != CATOS_SC_HTTPS_GET) return -LINUX_ENOSYS;
+    const char *url = (const char *)(uintptr_t)a[1];
+    char *buf = (char *)(uintptr_t)a[2];
+    int max = (int)a[3];
+    if (!url || !buf || max<=0) return -LINUX_EINVAL;
+    if (max > 65536) max = 65536;
+    int n = net_fetch(url, buf, max);
+    if (n < 0) return -LINUX_EAGAIN;   /* map fetch error to a Linux errno */
+    return n;
+}
+
 /* Core dispatcher.  Returns >=0 or -errno. */
 int linux_syscall(int nr, uint32_t *args) {
     uint32_t a[6];
@@ -99,6 +116,7 @@ int linux_syscall(int nr, uint32_t *args) {
         case __NR_time:      return ls_time(a);
         case __NR_uname:     return ls_uname(a);
         case __NR_brk:       return ls_brk(a);
+        case __NR_socketcall: return ls_socketcall(a);
         case __NR_sched_yield: proc_sleep_ticks(0); return 0;
         case __NR_nanosleep: proc_sleep_ticks(1); return 0;
         default:             return -LINUX_ENOSYS;

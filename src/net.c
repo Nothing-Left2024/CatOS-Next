@@ -18,6 +18,7 @@
 #include "paging.h"
 #include "proc.h"
 #include "tls.h"
+#include "http.h"
 #include "io.h"
 
 /* The reference kernel had its own tiny libc and a 100 Hz `net_now()`
@@ -2681,4 +2682,47 @@ int net_https_get(const char *url, char *out, int max)
     out[total]=0;
     sock_close(fd);
     return total>0?total:-5;
+}
+
+
+/* ---- net_fetch (T4): HTTP/1.1 GET with status, chunked decode, redirects.
+ * Returns decoded body length, or -errno-style negative on failure. ---- */
+int net_fetch(const char *url, char *out, int max)
+{
+    static char cururl[512];
+    static char raw[32768];
+    static uint8_t decoded[32768];
+    if (!url || !out || max<=0) return -1;
+    int sl=0; while (url[sl] && sl<500) cururl[sl]=url[sl], sl++; cururl[sl]=0;
+    for (int hop=0; hop<5; hop++) {
+        int n=net_http_get(cururl,raw,sizeof(raw)-1);
+        if (n<=0) return -5;
+        int st=http_status((const uint8_t*)raw,n);
+        if (st>=300 && st<400) {
+            char path[512];
+            if (http_redirect_path((const uint8_t*)raw,n,path,sizeof(path))<0) return -6;
+            /* rebuild URL: scheme://host + path */
+            const char *pp=cururl; int scheme=0;
+            while (pp[scheme] && pp[scheme]!='/') scheme++;
+            /* find "://" then host end */
+            const char *h=cururl; int hs=0;
+            while (h[hs] && h[hs]!='/') hs++;
+            int auth_start=0;
+            /* locate start of authority (after ://) */
+            for (int i=0;i+2<hs;i++) if (cururl[i]==':'&&cururl[i+1]=='/'&&cururl[i+2]=='/') { auth_start=i+3; break; }
+            int authority_len=hs-auth_start;
+            int o=0;
+            for (int i=0;i<auth_start && o<500;i++) cururl[o++]=cururl[i]; /* "http://" prefix */
+            for (int i=0;i<authority_len && o<500;i++) cururl[o++]=cururl[auth_start+i];
+            for (int i=0;path[i] && o<500;i++) cururl[o++]=path[i];
+            cururl[o]=0;
+            continue;
+        }
+        int dl=http_decode_body((const uint8_t*)raw,n,decoded,sizeof(decoded));
+        if (dl<0) return -7;
+        if (dl>max) dl=max;
+        for (int i=0;i<dl;i++) out[i]=(char)decoded[i];
+        return dl;
+    }
+    return -8; /* too many redirects */
 }

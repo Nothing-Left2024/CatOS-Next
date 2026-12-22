@@ -120,6 +120,10 @@ def s_shell(q, r):
     r.check('user fault isolated on COM1', '[kill]' in serial_text(),
             'expected [kill] from crashtest')
     r.check('shell survives user fault', is_prompt(scr), scr[:120])
+    # T4: socketcall(102) subcall 20 gateway is wired through ce_syscall
+    scr = cmd(q, 'run /bin/syscall_probe.ce', 3.0)
+    r.contains(scr, 'socketcall20=22-', 'HTTPS gateway wired (not -ENOSYS)')
+    r.contains(scr, 'unknown=38-', 'unknown syscall still -ENOSYS')
 
 
 def s_fat(q, r):

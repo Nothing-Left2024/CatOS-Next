@@ -29,6 +29,14 @@ int ce_main(int argc, char **argv) {
     api->print_int(pid);
     api->write("\n");
 
+    /* socketcall(102) subcall 20 = CATOS_HTTPS_GET: pass NULL url ->
+     * -EINVAL (-22).  Proves the T4 gateway is wired (not -ENOSYS). */
+    a[0] = 20; a[1] = 0; a[2] = 0; a[3] = 0;
+    int sc = api->ce_syscall(102, a);
+    api->write("socketcall20=");
+    api->print_int(sc);
+    api->write(" (expect -22)\n");
+
     /* unknown syscall -> -38 (ENOSYS) */
     a[0] = 0;
     int u = api->ce_syscall(0x3fff, a);

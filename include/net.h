@@ -63,6 +63,7 @@ int  net_ping(const char *host);                        /* 0 = reply received */
 int  net_udp_send(const char *ip, uint16_t port, const uint8_t *data, uint32_t len);
 int  net_udp_recv(char *ip_out, int *port_out, uint8_t *buf, int max);
 int  net_http_get(const char *url, char *buf, int max); /* [http://]host[:port][/path] */
+int  net_fetch(const char *url, char *buf, int max);      /* T4: decoded body + redirects */
 int  net_selftest(char *out, int max);                  /* `nettest` report */
 
 /* ---- sockets: up to TCP_MAX_CONN (4) concurrent connections.
