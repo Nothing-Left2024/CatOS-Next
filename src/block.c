@@ -18,6 +18,7 @@
  * without disturbing the mounted volume.
  */
 #include "block.h"
+#include "io.h"
 #include "ata.h"
 #include "ahci.h"
 #include "usb.h"
@@ -130,6 +131,21 @@ void block_init(void) {
         int na = ata_scan();
         for (int i = 0; i < na; i++)
             add_disk(BK_ATA, "ata", i, ata_dev_sectors(i));
+    }
+    /* Keep the COM1 boot trace informative about which backend won. */
+    {
+        const char *s = "[blk] ";
+        while (*s) {
+            for (int w = 0; w < 10000; w++) if (inb(0x3F8 + 5) & 0x20) break;
+            outb(0x3F8, (uint8_t)*s++);
+        }
+        const char *k = block_backend();
+        while (*k) {
+            for (int w = 0; w < 10000; w++) if (inb(0x3F8 + 5) & 0x20) break;
+            outb(0x3F8, (uint8_t)*k++);
+        }
+        for (int w = 0; w < 10000; w++) if (inb(0x3F8 + 5) & 0x20) break;
+        outb(0x3F8, '\n');
     }
 }
 
