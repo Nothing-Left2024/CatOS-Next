@@ -134,9 +134,10 @@ _lm64_syscall:
     popq  %rcx                     /* arg4 (original r10) */
     movq  %rcx, 32(%r11)
 
-    /* Switch to the saved 32-bit kernel stack. */
-    leaq  _lm64_saved_esp(%rip), %r10
-    movl  (%r10), %esp
+    /* Switch to the saved 32-bit kernel stack (use rcx, now free; r10 is a
+     * callee-preserved user GPR that must survive the syscall). */
+    leaq  _lm64_saved_esp(%rip), %rcx
+    movl  (%rcx), %esp
 
     /* lretq to the 32-bit compatibility-mode C dispatch trampoline. */
     pushq $0x08
@@ -174,15 +175,18 @@ _lm64_sc32:
 .code64
 .global _lm64_reentry64
 _lm64_reentry64:
-    leaq  _lm64_regs(%rip), %r10
-    movq  72(%r10), %rax           /* user RSP */
+    /* Only rcx and r11 are clobberable by the syscall ABI; use r11 as the
+     * base pointer so every other user GPR (notably r10) is preserved. */
+    leaq  _lm64_regs(%rip), %r11
+    movq  72(%r11), %rax           /* user RSP */
     pushq $0x4B
     pushq %rax
-    movq  64(%r10), %rax           /* user RFLAGS */
+    movq  64(%r11), %rax           /* user RFLAGS */
     pushq %rax
     pushq $0x43
-    movq  56(%r10), %rax           /* user RIP */
+    movq  56(%r11), %rax           /* user RIP */
     pushq %rax
+    movq  0(%r11), %rax            /* syscall return value -> user RAX */
     iretq
 
 /* ---- back in 32-bit compatibility mode (ring 0) ------------------- */

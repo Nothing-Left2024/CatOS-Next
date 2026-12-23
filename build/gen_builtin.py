@@ -21,6 +21,7 @@ FILES = [
     ("/bin/lxhello.elf", os.path.join(ROOT, "build", "hello_linux.elf")),
     ("/bin/lxtest_file.elf", os.path.join(ROOT, "build", "lxtest_file.elf")),
     ("/bin/lxhello64.elf", os.path.join(ROOT, "build", "lxhello64.elf")),
+    ("/bin/lxgcc64.elf", os.path.join(ROOT, "build", "lxgcc64.elf")),
     ("/bin/demo.ce",     os.path.join(ROOT, "extapp", "bin", "demo.ce")),
     ("/bin/curl.ce",     os.path.join(ROOT, "extapp", "bin", "curl.ce")),
     ("/bin/netinfo.ce",  os.path.join(ROOT, "extapp", "bin", "netinfo.ce")),
@@ -102,6 +103,7 @@ def ensure_lxelf():
         ("build/gen_lxhello.py", "build/hello_linux.elf"),
         ("build/gen_lxfs.py", "build/lxtest_file.elf"),
         ("build/gen_lxhello64.py", "build/lxhello64.elf"),
+        ("build/gen_lxgcc64.py", "build/lxgcc64.elf"),
     ):
         if os.path.exists(os.path.join(ROOT, out)):
             continue

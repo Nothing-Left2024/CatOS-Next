@@ -14,6 +14,7 @@
 #include "lm64.h"
 #include "vga.h"
 #include "io.h"
+#include "linux_abi.h"
 
 /* 4-level IA-32e tables, aligned to their hardware requirements. */
 static uint64_t lm64_pml4[512] __attribute__((aligned(4096)));
@@ -40,11 +41,41 @@ typedef struct {
 } lm64_regs_t;
 lm64_regs_t lm64_regs;
 
-/* Linux x86-64 syscall numbers (used by the tiny hand-assembled test prog). */
-#define NR64_WRITE      1
-#define NR64_GETPID     39
-#define NR64_EXIT       60
-#define NR64_EXIT_GROUP 231
+/* Linux x86-64 syscall numbers (arch/x86/entry/syscalls/syscall_64.tbl). */
+#define NR64_READ            0
+#define NR64_WRITE           1
+#define NR64_OPEN            2
+#define NR64_CLOSE           3
+#define NR64_STAT            4
+#define NR64_FSTAT           5
+#define NR64_LSEEK           8
+#define NR64_MMAP            9
+#define NR64_MPROTECT        10
+#define NR64_MUNMAP          11
+#define NR64_BRK             12
+#define NR64_RT_SIGACTION    13
+#define NR64_RT_SIGPROCMASK  14
+#define NR64_ACCESS          21
+#define NR64_DUP             32
+#define NR64_DUP2            33
+#define NR64_GETPID          39
+#define NR64_EXIT            60
+#define NR64_UNAME           63
+#define NR64_FCNTL           72
+#define NR64_GETCWD          79
+#define NR64_CHDIR           80
+#define NR64_MKDIR           83
+#define NR64_RMDIR           84
+#define NR64_UNLINK          87
+#define NR64_GETTIMEOFDAY    96
+#define NR64_TIMES           100
+#define NR64_ARCH_PRCTL      158
+#define NR64_GETTID          186
+#define NR64_SET_TID_ADDRESS 218
+#define NR64_EXIT_GROUP      231
+#define NR64_SET_ROBUST_LIST 273
+#define NR64_PRLIMIT64       302
+#define NR64_GETRANDOM       318
 
 static void lm64_com1_write(const char *buf, uint32_t len) {
     for (uint32_t i = 0; i < len; i++) {
@@ -53,11 +84,45 @@ static void lm64_com1_write(const char *buf, uint32_t len) {
     }
 }
 
+/* Map an x86-64 syscall number to the i386 number handled by linux_syscall().
+ * Only calls whose argument/struct ABI is identical between i386 and x86-64
+ * are mapped here; 64-bit-specific calls are handled explicitly below. */
+static int x64_to_i386(uint64_t nr) {
+    switch (nr) {
+    case NR64_READ:          return __NR_read;
+    case NR64_OPEN:          return __NR_open;
+    case NR64_CLOSE:         return __NR_close;
+    case NR64_LSEEK:         return __NR_lseek;
+    case NR64_MPROTECT:      return __NR_mprotect;
+    case NR64_MUNMAP:        return __NR_munmap;
+    case NR64_BRK:           return __NR_brk;
+    case NR64_ACCESS:        return __NR_access;
+    case NR64_DUP:           return __NR_dup;
+    case NR64_DUP2:          return __NR_dup2;
+    case NR64_UNAME:         return __NR_uname;
+    case NR64_FCNTL:         return __NR_fcntl;
+    case NR64_GETCWD:        return __NR_getcwd;
+    case NR64_CHDIR:         return __NR_chdir;
+    case NR64_MKDIR:         return __NR_mkdir;
+    case NR64_RMDIR:         return __NR_rmdir;
+    case NR64_UNLINK:        return __NR_unlink;
+    case NR64_TIMES:         return __NR_times;
+    default:                 return -1;
+    }
+}
+
 /* Called from 32-bit compatibility mode (_lm64_sc32) with the syscall frame
  * already in lm64_regs.  Returns 0 to resume the user program via iretq,
  * nonzero to tear down long mode and return to the original C caller. */
 int lm64_syscall_handle(void) {
     uint64_t nr = lm64_regs.rax;
+    /* x86-64 ABI args: rdi, rsi, rdx, r10, r8, r9 (all < 4 GiB in our map). */
+    uint32_t a[6] = {
+        (uint32_t)lm64_regs.rdi, (uint32_t)lm64_regs.rsi,
+        (uint32_t)lm64_regs.rdx, (uint32_t)lm64_regs.r10,
+        (uint32_t)lm64_regs.r8,  (uint32_t)lm64_regs.r9
+    };
+
     switch (nr) {
     case NR64_WRITE: {
         uint64_t fd = lm64_regs.rdi;
@@ -69,20 +134,34 @@ int lm64_syscall_handle(void) {
             for (uint32_t i = 0; i < len; i++) vga_putc(buf[i]);
             lm64_regs.rax = len;
         } else {
-            lm64_regs.rax = (uint64_t)-9;   /* -EBADF */
+            lm64_regs.rax = (uint64_t)linux_syscall(__NR_write, a);
         }
         return 0;
     }
     case NR64_GETPID:
+    case NR64_GETTID:
         lm64_regs.rax = 1;
+        return 0;
+    case NR64_SET_TID_ADDRESS:
+        lm64_regs.rax = 1;
+        return 0;
+    case NR64_SET_ROBUST_LIST:
+    case NR64_ARCH_PRCTL:
+        lm64_regs.rax = 0;
         return 0;
     case NR64_EXIT:
     case NR64_EXIT_GROUP:
         return 1;
     default:
-        lm64_regs.rax = (uint64_t)-38;      /* -ENOSYS */
+        break;
+    }
+    int mapped = x64_to_i386(nr);
+    if (mapped >= 0) {
+        lm64_regs.rax = (uint64_t)(int64_t)linux_syscall(mapped, a);
         return 0;
     }
+    lm64_regs.rax = (uint64_t)-38;      /* -ENOSYS */
+    return 0;
 }
 
 /* Hand-assembled x86-64 user program:

@@ -326,6 +326,12 @@ def s_longmode(q, r):
         r.contains(scr, 'run64: done (exit 0)', 'ELF64 exited cleanly')
         r.check('ELF64 output reached COM1', 'HELLO_ELF64_SYSCALL' in serial_text(),
                 str(serial_text()[-120:]))
+        scr = cmd(q, 'run64 /bin/lxgcc64.elf', 3.0)
+        r.contains(scr, 'GCC_X64_ELF64_OK', 'gcc-compiled ELF64 ran in 64-bit ring-3')
+        r.contains(scr, 'X64_SYSCALL_CHAIN',
+                   'getpid syscall returned correct value to gcc code')
+        r.check('gcc ELF64 output reached COM1', 'GCC_X64_ELF64_OK' in serial_text(),
+                str(serial_text()[-120:]))
         r.check('long mode left no faults', not faults(serial_text()),
                 str(faults(serial_text())[:3]))
         r.check('shell survived round-trip', is_prompt(scr), scr[-160:])
