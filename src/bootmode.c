@@ -5,6 +5,8 @@
 #include "keyboard.h"
 #include "vga.h"
 #include "klog.h"
+#include "proc.h"
+#include "block.h"
 
 static boot_mode_t mode = BOOT_MODE_AUTO;
 
@@ -48,6 +50,11 @@ void bootmode_parse(uint32_t mb_info) {
     }
     klog_add("BOOT", bootmode_name());
 }
+
+/* Auto-return timeout for the boot chooser (8 s at 100 Hz).  Without a
+ * keyboard (headless / unattended boot / automated harness) the menu used to
+ * spin forever waiting for ENTER/ESC, which looked like a hung boot. */
+#define BOOTSEL_TIMEOUT_TICKS 800
 
 static void wait_key(void) {
     while (kb_getkey() == 0) { }
@@ -155,6 +162,12 @@ void bootmode_boot_menu(void) {
         return;
     }
 
+    /* A CD / RAM-disk live session has no installed disk to choose from.
+     * Probing every ATA/IDE slot here can stall for seconds on a slow or
+     * absent PIO drive (the "stuck at boot" symptom on ISO boots), so go
+     * straight to the shell -- identical to what live mode does. */
+    if (block_is_ramdisk()) return;
+
     /* Every installed volume, newest first -- multi-disk machines used to
      * show only the newest one, hiding the rest completely. */
     bootsel_t found[BOOTSEL_MAX];
@@ -163,13 +176,17 @@ void bootmode_boot_menu(void) {
     /* Even with nothing installed the setup entry must be reachable, so the
      * menu never collapses to a "no system" dead end. */
     int sel = 0;
+    uint32_t deadline = proc_ticks() + BOOTSEL_TIMEOUT_TICKS;
     for (;;) {
         draw_boot_menu(found, n, sel);
 
         int key = 0;
         while (key != '\n' && key != 27 &&
-               key != KB_UP && key != KB_DOWN)
+               key != KB_UP && key != KB_DOWN) {
             key = kb_getkey();
+            if (!key && (int32_t)(proc_ticks() - deadline) >= 0)
+                return;   /* no input: auto-enter the live session */
+        }
 
         if (key == 27) return;
         if (key == KB_UP) {

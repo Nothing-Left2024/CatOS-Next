@@ -2,6 +2,7 @@
 #include "bootsplash.h"
 #include "vga.h"
 #include "bootorigin.h"
+#include "io.h"
 
 #define SP_TOP     3
 #define BAR_X      12
@@ -75,6 +76,24 @@ void bootsplash_step(int pct, const char *what) {
     if (pct > 100) pct = 100;
     if (pct == sp_last) return;
     sp_last = pct;
+
+    /* Mirror progress to COM1 so headless/serial harnesses can pinpoint a
+     * boot hang instead of guessing from the last VGA frame. */
+    {
+        static const char d[] = "0123456789";
+        char c1 = d[(pct / 10) % 10], c2 = d[pct % 10];
+        const char *p = "[boot] ";
+        while (*p) { for (int w = 0; w < 10000; w++) if (inb(0x3F8 + 5) & 0x20) break; outb(0x3F8, (uint8_t)*p++); }
+        for (int w = 0; w < 10000; w++) if (inb(0x3F8 + 5) & 0x20) break;
+        outb(0x3F8, (uint8_t)c1);
+        for (int w = 0; w < 10000; w++) if (inb(0x3F8 + 5) & 0x20) break;
+        outb(0x3F8, (uint8_t)c2);
+        for (int w = 0; w < 10000; w++) if (inb(0x3F8 + 5) & 0x20) break;
+        outb(0x3F8, ' ');
+        if (what) while (*what) { for (int w = 0; w < 10000; w++) if (inb(0x3F8 + 5) & 0x20) break; outb(0x3F8, (uint8_t)*what++); }
+        for (int w = 0; w < 10000; w++) if (inb(0x3F8 + 5) & 0x20) break;
+        outb(0x3F8, '\n');
+    }
 
     int fill = pct * BAR_W / 100;
     vga_set_color(VGA_LIGHT_GREEN, VGA_BLACK);
