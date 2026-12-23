@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """gen_lxfs.py - emit a static i386 ELF32 Linux-ABI test binary exercising L3
-file/memory/path syscalls: open/read/write/close/stat/getdents64/mmap2/mprotect/munmap/getcwd/access.
+file/memory/path syscalls: open/read/write/close/stat/getdents64/mmap2/mprotect/munmap/getcwd/access/
+clock_gettime/times/dup/dup2/mkdir/rmdir/rename/unlink.
 
 Uses nasm -f bin (position-independent: call/pop base, all data via [ebp+rel])
 wrapped in a minimal ET_EXEC/EM_386 ELF32 header.  The kernel loader rebases
@@ -156,6 +157,101 @@ base:
     test eax, eax
     jnz fail_hex
 
+    ; ---- clock_gettime(CLOCK_MONOTONIC=1, &ts) -> 265 ----
+    mov eax, 265
+    mov ebx, 1
+    lea ecx, [ebp + ts - base]
+    int 0x80
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jnz fail_hex
+    mov edx, [ebp + ts - base]
+    test edx, edx
+    jz fail
+
+    ; ---- times(&tms) -> 43 ----
+    mov eax, 43
+    lea ebx, [ebp + tms - base]
+    int 0x80
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jl fail_hex
+
+    ; ---- dup(1) -> 41, dup2(dupfd, 5) -> 63, write via both, close ----
+    mov eax, 41
+    mov ebx, 1
+    int 0x80
+    mov [ebp + dupfd - base], eax
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jl fail_hex
+    mov eax, 63
+    mov ebx, [ebp + dupfd - base]
+    mov ecx, 5
+    int 0x80
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jl fail_hex
+    mov eax, 4
+    mov ebx, 5
+    lea ecx, [ebp + s_dup - base]
+    mov edx, s_dup_len
+    int 0x80
+    mov eax, 6
+    mov ebx, 5
+    int 0x80
+    mov eax, 6
+    mov ebx, [ebp + dupfd - base]
+    int 0x80
+
+    ; ---- mkdir("/tdir") -> 39, rmdir("/tdir") -> 40 ----
+    mov eax, 39
+    lea ebx, [ebp + tdir - base]
+    int 0x80
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jnz fail_hex
+    mov eax, 40
+    lea ebx, [ebp + tdir - base]
+    int 0x80
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jnz fail_hex
+
+    ; ---- open("/tf1", O_WRONLY|O_CREAT), write, close ----
+    mov eax, 5
+    lea ebx, [ebp + tf1 - base]
+    mov ecx, 0x41
+    xor edx, edx
+    int 0x80
+    mov [ebp + tfd - base], eax
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jl fail_hex
+    mov eax, 4
+    mov ebx, [ebp + tfd - base]
+    lea ecx, [ebp + s_tf - base]
+    mov edx, s_tf_len
+    int 0x80
+    mov eax, 6
+    mov ebx, [ebp + tfd - base]
+    int 0x80
+
+    ; ---- rename("/tf1", "/tf2") -> 38, unlink("/tf2") -> 10 ----
+    mov eax, 38
+    lea ebx, [ebp + tf1 - base]
+    lea ecx, [ebp + tf2 - base]
+    int 0x80
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jnz fail_hex
+    mov eax, 10
+    lea ebx, [ebp + tf2 - base]
+    int 0x80
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jnz fail_hex
+
     mov eax, 4
     mov ebx, 1
     lea ecx, [ebp + s_ok - base]
@@ -207,6 +303,13 @@ fail_hex:
 
 path:     db "/etc/startmenu", 0
 dirpath:  db "/etc", 0
+tdir:     db "/tdir", 0
+tf1:      db "/tf1", 0
+tf2:      db "/tf2", 0
+s_dup:    db "L3_DUP_OK", 10
+s_dup_len equ $-s_dup
+s_tf:     db "HI", 10
+s_tf_len  equ $-s_tf
 s_stat:   db "L3_STAT_OK", 10
 s_stat_len equ $-s_stat
 s_dents:  db "L3_DENTS_OK", 10
@@ -225,7 +328,11 @@ mmaddr:   dd 0
 cwdbuf:   times 128 db 0
 fd:       dd 0
 dfd:      dd 0
+tfd:      dd 0
+dupfd:    dd 0
 nread:    dd 0
+ts:       times 2 dd 0
+tms:      times 4 dd 0
 st:       times 68 db 0
 dents:    times 512 db 0
 buf:      times 256 db 0

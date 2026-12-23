@@ -209,6 +209,7 @@ def s_elf(q, r):
         scr2 = cmd(q, 'run /bin/lxtest_file.elf', 5.0)
         r.contains(scr2, 'L3_STAT_OK', 'L3 stat() syscall works')
         r.contains(scr2, 'L3_DENTS_OK', 'L3 getdents64() syscall works')
+        r.contains(scr2, 'L3_DUP_OK', 'L3 dup/dup2/clock_gettime/times/mkdir/rename/unlink work')
         r.contains(scr2, 'L3_FILE_OK', 'L3 file/memory/path syscalls work')
     finally:
         if old is None:

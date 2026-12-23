@@ -79,6 +79,15 @@
 #define __NR_chdir             12
 #define __NR_getcwd            183
 #define __NR_fcntl             55
+#define __NR_unlink            10
+#define __NR_rename            38
+#define __NR_mkdir             39
+#define __NR_rmdir             40
+#define __NR_dup               41
+#define __NR_dup2              63
+#define __NR_waitpid            7
+#define __NR_clock_gettime    265
+#define __NR_times             43
 #endif
 
 /* mmap(2) protection and flags (i386 Linux) */
@@ -113,6 +122,7 @@
 #define LINUX_EISDIR   21
 #define LINUX_ESPIPE   29
 #define LINUX_EIO      5
+#define LINUX_EEXIST  17
 
 /* A syscall takes six 32-bit args; Linux uses -errno on failure. */
 typedef struct {

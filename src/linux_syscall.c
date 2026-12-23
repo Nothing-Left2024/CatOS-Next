@@ -33,6 +33,7 @@ static void ls_args(uint32_t *up, uint32_t *out) {
 #define LS_FILE_BUF (128u * 1024u)
 typedef struct {
     int      used;
+    int      stdio_fd;          /* -1 = file/dir, 0/1/2 = stdio alias (dup) */
     uint32_t cluster;
     uint32_t size;
     uint32_t offset;
@@ -58,9 +59,17 @@ static int ls_alloc_fd(void) {
             for (int i = 0; i < (int)(sizeof(ls_fd_t) / 4); i++)
                 ((uint32_t *)&ls_fds[s])[i] = 0;
             ls_fds[s].used = 1;
+            ls_fds[s].stdio_fd = -1;
             return s + 3;
         }
     return -1;
+}
+
+/* Return the stdio target (0/1/2) for a fd, or -1 for a file/dir fd. */
+static int ls_fd_stdio(int fd) {
+    if (fd == 0 || fd == 1 || fd == 2) return fd;
+    int s = ls_fd_slot(fd);
+    return (s >= 0) ? ls_fds[s].stdio_fd : -1;
 }
 
 static void ls_console_write(const char *buf, int len) {
@@ -80,7 +89,9 @@ static int ls_write(uint32_t *a) {
     int len = (int)a[2];
     if (!buf || len < 0) return -LINUX_EFAULT;
     if (len > 65536) len = 65536;
-    if (fd == 1 || fd == 2) { ls_console_write(buf, len); return len; }
+    int std = ls_fd_stdio(fd);
+    if (std == 1 || std == 2) { ls_console_write(buf, len); return len; }
+    if (std == 0) return -LINUX_EBADF;
     int s = ls_fd_slot(fd);
     if (s < 0) return -LINUX_EBADF;
     ls_fd_t *f = &ls_fds[s];
@@ -107,7 +118,9 @@ static int ls_read(uint32_t *a) {
     int fd = (int)a[0];
     char *buf = (char *)(uintptr_t)a[1];
     int len = (int)a[2];
-    if (fd == 0) return 0;   /* stdin: EOF so callers never hang */
+    int std = ls_fd_stdio(fd);
+    if (std == 0) return 0;   /* stdin: EOF so callers never hang */
+    if (std == 1 || std == 2) return -LINUX_EBADF;
     int s = ls_fd_slot(fd);
     if (s < 0) return -LINUX_EBADF;
     ls_fd_t *f = &ls_fds[s];
@@ -401,6 +414,94 @@ static int ls_fcntl(uint32_t *a) {
     return -LINUX_EINVAL;
 }
 
+/* dup(oldfd) / dup2(oldfd, newfd): copy a fd slot, including stdio aliases. */
+static int ls_dup_impl(int oldfd, int newfd) {
+    if (oldfd < 0 || oldfd >= LS_MAX_FD) return -LINUX_EBADF;
+    int std = ls_fd_stdio(oldfd);
+    int olds = (std < 0) ? ls_fd_slot(oldfd) : -1;
+    if (std < 0 && olds < 0) return -LINUX_EBADF;
+    if (newfd < 0 || newfd >= LS_MAX_FD) return -LINUX_EBADF;
+    if (newfd == oldfd) return newfd;
+    if (newfd < 3) {
+        /* Replacing 0/1/2 is not supported: stdio writes to the console
+         * directly and cannot be retargeted to an arbitrary file slot. */
+        return -LINUX_EINVAL;
+    }
+    int news = newfd - 3;
+    if (ls_fds[news].used) ls_fds[news].used = 0;   /* dup2 closes newfd first */
+    if (std >= 0) {
+        for (int i = 0; i < (int)(sizeof(ls_fd_t) / 4); i++)
+            ((uint32_t *)&ls_fds[news])[i] = 0;
+        ls_fds[news].used = 1;
+        ls_fds[news].stdio_fd = std;
+    } else {
+        ls_fds[news] = ls_fds[olds];
+        ls_fds[news].used = 1;
+    }
+    return newfd;
+}
+static int ls_dup(uint32_t *a) {
+    int fd = ls_alloc_fd();
+    if (fd < 0) return -LINUX_ENOMEM;
+    /* Undo the alloc and let ls_dup_impl fill it at that exact slot. */
+    ls_fds[fd - 3].used = 0;
+    return ls_dup_impl((int)a[0], fd);
+}
+static int ls_dup2(uint32_t *a) { return ls_dup_impl((int)a[0], (int)a[1]); }
+
+/* POSIX file/directory operations mapped onto the FAT32 fs layer. */
+static int ls_mkdir(uint32_t *a) {
+    const char *path = (const char *)(uintptr_t)a[0];
+    if (!path || !*path) return -LINUX_EFAULT;
+    int rc = fs_mkdir(path);
+    if (rc == FS_OK) return 0;
+    if (rc == FS_ERR_EXIST) return -LINUX_EEXIST;
+    return -LINUX_EINVAL;
+}
+static int ls_rmdir(uint32_t *a) {
+    const char *path = (const char *)(uintptr_t)a[0];
+    if (!path || !*path) return -LINUX_EFAULT;
+    int rc = fs_remove(path, 0);
+    return rc == FS_OK ? 0 : -LINUX_ENOENT;
+}
+static int ls_unlink(uint32_t *a) {
+    const char *path = (const char *)(uintptr_t)a[0];
+    if (!path || !*path) return -LINUX_EFAULT;
+    int rc = fs_remove(path, 0);
+    return rc == FS_OK ? 0 : -LINUX_ENOENT;
+}
+static int ls_rename(uint32_t *a) {
+    const char *src = (const char *)(uintptr_t)a[0];
+    const char *dst = (const char *)(uintptr_t)a[1];
+    if (!src || !*src || !dst || !*dst) return -LINUX_EFAULT;
+    int rc = fs_rename(src, dst);
+    return rc == FS_OK ? 0 : -LINUX_ENOENT;
+}
+
+/* clock_gettime(clk_id, struct timespec*): i386 timespec is 2x uint32. */
+static int ls_clock_gettime(uint32_t *a) {
+    uint32_t *ts = (uint32_t *)(uintptr_t)a[1];
+    if (!ts) return -LINUX_EFAULT;
+    uint32_t sec = rtc_epoch();
+    uint32_t nsec = (uint32_t)(proc_ticks() % 100) * 10000000u;
+    if ((int)a[0] == 1) {          /* CLOCK_MONOTONIC: uptime since boot */
+        sec = proc_ticks() / 100;
+        nsec = (uint32_t)(proc_ticks() % 100) * 10000000u;
+    } else if ((int)a[0] != 0) {   /* CLOCK_REALTIME */
+        return -LINUX_EINVAL;
+    }
+    ts[0] = sec;
+    ts[1] = nsec;
+    return 0;
+}
+
+/* times(struct tms*): i386 tms is 4x uint32, returns uptime in ticks. */
+static int ls_times(uint32_t *a) {
+    uint32_t *tms = (uint32_t *)(uintptr_t)a[0];
+    if (tms) for (int i = 0; i < 4; i++) tms[i] = 0;
+    return (int)proc_ticks();
+}
+
 /* Core dispatcher.  Returns >=0 or -errno. */
 int linux_syscall(int nr, uint32_t *args) {
     uint32_t a[6];
@@ -427,7 +528,16 @@ int linux_syscall(int nr, uint32_t *args) {
         case __NR_chdir:     return ls_chdir(a);
         case __NR_getcwd:    return ls_getcwd(a);
         case __NR_fcntl:     return ls_fcntl(a);
+        case __NR_dup:       return ls_dup(a);
+        case __NR_dup2:      return ls_dup2(a);
+        case __NR_mkdir:     return ls_mkdir(a);
+        case __NR_rmdir:     return ls_rmdir(a);
+        case __NR_unlink:    return ls_unlink(a);
+        case __NR_rename:    return ls_rename(a);
+        case __NR_clock_gettime: return ls_clock_gettime(a);
+        case __NR_times:     return ls_times(a);
         case __NR_wait4:     return proc_wait((int)a[0]);
+        case __NR_waitpid:   return proc_wait((int)a[0]);
         case __NR_gettimeofday: return ls_gettimeofday(a);
         case __NR_time:      return ls_time(a);
         case __NR_uname:     return ls_uname(a);
