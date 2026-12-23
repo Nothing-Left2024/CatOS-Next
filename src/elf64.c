@@ -111,7 +111,10 @@ int elf64_run(const char *path) {
     /* argc */
     sp -= 1; put64(sp, 1);
     uint64_t rsp = (uint64_t)(uintptr_t)sp;
-    rsp &= ~15ULL;                            /* ABI: entry RSP 16-aligned */
+    /* GCC-compiled C _start expects entry RSP+8 to be 16-aligned (as if
+     * entered via call); glibc's assembler _start does `and $-16,%rsp`
+     * itself.  RSP == 8 (mod 16) satisfies both. */
+    rsp = (rsp & ~15ULL) - 8ULL;
 
     uint32_t entry = (uint32_t)eh->e_entry;
     kfree(img);

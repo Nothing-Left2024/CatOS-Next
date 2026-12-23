@@ -330,6 +330,10 @@ def s_longmode(q, r):
         r.contains(scr, 'GCC_X64_ELF64_OK', 'gcc-compiled ELF64 ran in 64-bit ring-3')
         r.contains(scr, 'X64_SYSCALL_CHAIN',
                    'getpid syscall returned correct value to gcc code')
+        r.contains(scr, 'X64_HEAP_MMAP_OK',
+                   '64-bit brk/mmap heap 64-bit load/store round-trip')
+        r.contains(scr, 'X64_STAT_TIME_OK',
+                   '64-bit fstat/clock_gettime/getrandom ABI')
         r.check('gcc ELF64 output reached COM1', 'GCC_X64_ELF64_OK' in serial_text(),
                 str(serial_text()[-120:]))
         r.check('long mode left no faults', not faults(serial_text()),

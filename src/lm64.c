@@ -15,8 +15,11 @@
 #include "vga.h"
 #include "io.h"
 #include "linux_abi.h"
+#include "rtc.h"
+#include "proc.h"
 
-/* 4-level IA-32e tables, aligned to their hardware requirements. */
+/* 4-level IA-32e tables, aligned to their hardware requirements.
+ * PD0 maps [0, 1 GiB) with 2-MiB US identity pages. */
 static uint64_t lm64_pml4[512] __attribute__((aligned(4096)));
 static uint64_t lm64_pdpt[512] __attribute__((aligned(4096)));
 static uint64_t lm64_pd[512]   __attribute__((aligned(4096)));
@@ -71,8 +74,11 @@ lm64_regs_t lm64_regs;
 #define NR64_TIMES           100
 #define NR64_ARCH_PRCTL      158
 #define NR64_GETTID          186
+#define NR64_FUTEX           202
 #define NR64_SET_TID_ADDRESS 218
+#define NR64_CLOCK_GETTIME   228
 #define NR64_EXIT_GROUP      231
+#define NR64_NEWFSTATAT      262
 #define NR64_SET_ROBUST_LIST 273
 #define NR64_PRLIMIT64       302
 #define NR64_GETRANDOM       318
@@ -95,7 +101,6 @@ static int x64_to_i386(uint64_t nr) {
     case NR64_LSEEK:         return __NR_lseek;
     case NR64_MPROTECT:      return __NR_mprotect;
     case NR64_MUNMAP:        return __NR_munmap;
-    case NR64_BRK:           return __NR_brk;
     case NR64_ACCESS:        return __NR_access;
     case NR64_DUP:           return __NR_dup;
     case NR64_DUP2:          return __NR_dup2;
@@ -106,9 +111,58 @@ static int x64_to_i386(uint64_t nr) {
     case NR64_MKDIR:         return __NR_mkdir;
     case NR64_RMDIR:         return __NR_rmdir;
     case NR64_UNLINK:        return __NR_unlink;
-    case NR64_TIMES:         return __NR_times;
     default:                 return -1;
     }
+}
+
+/* Linux x86-64 struct stat (144 bytes, 64-bit fields).  We first obtain the
+ * i386 struct via linux_syscall() into a local buffer, then expand it. */
+typedef struct {
+    uint32_t dev, ino, mode, nlink, uid, gid, rdev;
+    uint32_t size, blksize, blocks, atime, mtime, ctime;
+} lm64_i386_stat_t;
+
+/* 64-bit user heap inside real RAM and the PD0 identity map, above the 32-bit
+ * kernel image (~28 MiB) and below QEMU's default 256 MiB RAM.  The 32-bit
+ * kernel's ls_brk/vma_mmap hand out 0x40000000+ addresses that have no backing
+ * physical RAM under the 64-bit identity map, so the 64-bit bridge uses its
+ * own bump allocator here.  Cleared on each lm64_setup_paging(). */
+#define LM64_HEAP_LO 0x02000000u
+#define LM64_HEAP_HI 0x0F000000u
+static uint32_t lm64_brk_cur = 0;
+static uint32_t lm64_mmap_cur = LM64_HEAP_HI;
+
+static uint32_t lm64_brk(uint32_t req) {
+    if (!lm64_brk_cur) lm64_brk_cur = LM64_HEAP_LO;
+    if (req == 0) return lm64_brk_cur;
+    if (req >= LM64_HEAP_LO && req < lm64_mmap_cur - 0x100000u) {
+        lm64_brk_cur = req;
+    }
+    return lm64_brk_cur;
+}
+
+static uint32_t lm64_mmap_alloc(uint32_t len) {
+    if (!len) return 0;
+    len = (len + 4095u) & ~4095u;
+    if (len > lm64_mmap_cur - lm64_brk_cur) return 0;
+    lm64_mmap_cur -= len;
+    return lm64_mmap_cur;
+}
+
+static void lm64_stat64_fill(uint64_t *o, const lm64_i386_stat_t *s) {
+    for (int i = 0; i < 18; i++) o[i] = 0;
+    o[0] = s->dev;                             /* st_dev */
+    o[1] = s->ino;                             /* st_ino */
+    o[2] = s->nlink;                           /* st_nlink */
+    o[3] = (uint64_t)s->mode | ((uint64_t)s->uid << 32);  /* mode + uid */
+    o[4] = (uint64_t)s->gid;                   /* gid + __pad0 */
+    o[5] = s->rdev;                            /* st_rdev */
+    o[6] = s->size;                            /* st_size */
+    o[7] = s->blksize;                         /* st_blksize */
+    o[8] = s->blocks;                          /* st_blocks */
+    o[9]  = s->atime;                          /* st_atime */
+    o[11] = s->mtime;                          /* st_mtime */
+    o[13] = s->ctime;                          /* st_ctime */
 }
 
 /* Called from 32-bit compatibility mode (_lm64_sc32) with the syscall frame
@@ -149,6 +203,88 @@ int lm64_syscall_handle(void) {
     case NR64_ARCH_PRCTL:
         lm64_regs.rax = 0;
         return 0;
+    case NR64_FUTEX:
+        lm64_regs.rax = 0;              /* single-threaded: no wait needed */
+        return 0;
+    case NR64_GETRANDOM: {
+        uint8_t *buf = (uint8_t *)(uintptr_t)lm64_regs.rdi;
+        uint32_t len = (uint32_t)lm64_regs.rsi;
+        if (!buf || len > 4096) { lm64_regs.rax = (uint64_t)-14; return 0; }
+        uint32_t seed = (uint32_t)rtc_epoch() ^ (uint32_t)proc_ticks() ^ 0x9E3779B9u;
+        for (uint32_t i = 0; i < len; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            buf[i] = (uint8_t)(seed >> 24);
+        }
+        lm64_regs.rax = len;
+        return 0;
+    }
+    case NR64_STAT:
+    case NR64_NEWFSTATAT: {
+        /* newfstatat(dirfd, path, buf, flags); AT_FDCWD=-100, flags=0 => stat */
+        const char *path = (const char *)(uintptr_t)
+            (nr == NR64_STAT ? lm64_regs.rdi : lm64_regs.rsi);
+        uint64_t *out = (uint64_t *)(uintptr_t)
+            (nr == NR64_STAT ? lm64_regs.rsi : lm64_regs.rdx);
+        if (!path || !out) { lm64_regs.rax = (uint64_t)-14; return 0; }
+        lm64_i386_stat_t st;
+        uint32_t sa[2] = { (uint32_t)(uintptr_t)path, (uint32_t)(uintptr_t)&st };
+        int r = linux_syscall(__NR_stat, sa);
+        if (r < 0) { lm64_regs.rax = (uint64_t)(int64_t)r; return 0; }
+        lm64_stat64_fill(out, &st);
+        lm64_regs.rax = 0;
+        return 0;
+    }
+    case NR64_FSTAT: {
+        uint64_t *out = (uint64_t *)(uintptr_t)lm64_regs.rsi;
+        if (!out) { lm64_regs.rax = (uint64_t)-14; return 0; }
+        lm64_i386_stat_t st;
+        uint32_t sa[2] = { (uint32_t)lm64_regs.rdi, (uint32_t)(uintptr_t)&st };
+        int r = linux_syscall(__NR_fstat, sa);
+        if (r < 0) { lm64_regs.rax = (uint64_t)(int64_t)r; return 0; }
+        lm64_stat64_fill(out, &st);
+        lm64_regs.rax = 0;
+        return 0;
+    }
+    case NR64_GETTIMEOFDAY: {
+        uint64_t *tv = (uint64_t *)(uintptr_t)lm64_regs.rdi;
+        if (tv) {
+            tv[0] = rtc_epoch();
+            tv[1] = (uint64_t)(proc_ticks() % 100) * 10000ULL;
+        }
+        lm64_regs.rax = 0;
+        return 0;
+    }
+    case NR64_CLOCK_GETTIME: {
+        uint64_t *ts = (uint64_t *)(uintptr_t)lm64_regs.rsi;
+        if (!ts) { lm64_regs.rax = (uint64_t)-14; return 0; }
+        /* CLOCK_REALTIME=0, CLOCK_MONOTONIC=1 (and 6) */
+        uint64_t clk = lm64_regs.rdi;
+        if (clk == 0) {
+            ts[0] = rtc_epoch();
+            ts[1] = (uint64_t)(proc_ticks() % 100) * 10000000ULL;
+        } else {
+            uint64_t t = proc_ticks();
+            ts[0] = t / 100;
+            ts[1] = (t % 100) * 10000000ULL;
+        }
+        lm64_regs.rax = 0;
+        return 0;
+    }
+    case NR64_TIMES: {
+        uint64_t *tms = (uint64_t *)(uintptr_t)lm64_regs.rdi;
+        if (tms) for (int i = 0; i < 4; i++) tms[i] = 0;
+        lm64_regs.rax = proc_ticks();
+        return 0;
+    }
+    case NR64_BRK:
+        lm64_regs.rax = lm64_brk((uint32_t)lm64_regs.rdi);
+        return 0;
+    case NR64_MMAP: {
+        /* Anonymous private mmap from the 64-bit heap (top-down). */
+        uint32_t p = lm64_mmap_alloc(a[1]);
+        lm64_regs.rax = p ? (uint64_t)p : (uint64_t)-12;  /* -ENOMEM */
+        return 0;
+    }
     case NR64_EXIT:
     case NR64_EXIT_GROUP:
         return 1;
@@ -191,6 +327,8 @@ uint32_t lm64_setup_paging(void) {
     lm64_pdpt[0] = (uint64_t)(uintptr_t)&lm64_pd[0]   | 0x07ULL;
     for (int i = 0; i < 512; i++)
         lm64_pd[i] = ((uint64_t)i << 21) | 0x87ULL;
+    lm64_brk_cur = 0;
+    lm64_mmap_cur = LM64_HEAP_HI;
     return (uint32_t)(uintptr_t)&lm64_pml4[0];
 }
 
