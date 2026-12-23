@@ -2675,6 +2675,7 @@ int net_https_get(const char *url, char *out, int max)
         int n=tls_recv_record(&io,&keys,1,plain,sizeof(plain),&it);
         if (n<=0) break;
         if (it==21) break;                 /* alert */
+        if (it!=23) continue;              /* NewSessionTicket (22) etc: not HTTP body */
         int take=n; if (total+take>max-1) take=max-1-total;
         net_memcpy(out+total,plain,take); total+=take;
         if (proc_ticks()-t0>600) break;    /* 60s timeout */

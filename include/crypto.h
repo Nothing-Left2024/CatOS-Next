@@ -62,6 +62,10 @@ int rsa_verify_pkcs1v15(const uint8_t *n_bytes, uint32_t nlen,
                         const uint8_t *sig, uint32_t siglen,
                         const uint8_t *digest, uint32_t digestlen,
                         uint32_t digest_oid);
+/* TLS 1.3 CertificateVerify: RSA-PSS-SHA256 (salt 32) over msg. */
+int rsa_verify_pss_sha256(const uint8_t *n_bytes, uint32_t nlen,
+                          const uint8_t *sig, uint32_t siglen,
+                          const uint8_t *msg, uint32_t msglen);
 
 /* ---------------- Base64 / PEM ---------------- */
 int base64_decode(const char *in, int inlen, uint8_t *out, int outmax);

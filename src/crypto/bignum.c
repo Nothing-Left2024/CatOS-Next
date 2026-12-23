@@ -27,8 +27,8 @@ void bn_from_bytes(bignum_t *n, const uint8_t *b, uint32_t len) {
     }
 }
 
-static int bn_bits(const uint32_t *w) {
-    for (int i=BN_WORDS-1;i>=0;i--)
+static int bn_bits_n(const uint32_t *w, int n) {
+    for (int i=n-1;i>=0;i--)
         if (w[i]) {
             uint32_t v=w[i]; int b=0;
             while (v) { v>>=1; b++; }
@@ -36,6 +36,7 @@ static int bn_bits(const uint32_t *w) {
         }
     return 0;
 }
+static int bn_bits(const uint32_t *w) { return bn_bits_n(w, BN_WORDS); }
 
 /* r = a * b (2N limbs).  Work in static scratch. */
 static void bn_mul(uint32_t *r, const uint32_t *a, const uint32_t *b) {
@@ -65,7 +66,7 @@ static void bn_mod(uint32_t *r, const uint32_t *a, const uint32_t *m) {
     cmemset(mod+BN_WORDS,0,sizeof(uint32_t)*BN_WORDS);
     int mbits=bn_bits(mod);
     if (mbits<=0) { cmemset(r,0,sizeof(uint32_t)*BN_WORDS); return; }
-    int abits=bn_bits(src);
+    int abits=bn_bits_n(src, BN_WORDS*2);
     for (int bit=abits-1;bit>=0;bit--) {
         /* rem <<= 1 */
         int carryin = (src[bit/32]>>(bit%32))&1;
@@ -74,8 +75,8 @@ static void bn_mod(uint32_t *r, const uint32_t *a, const uint32_t *m) {
             rem[i]=(v<<1)|carryin;
             carryin=(v>>31)&1;
         }
-        /* if rem >= mod: rem -= mod */
-        int ge=0;
+        /* if rem >= mod: rem -= mod  (equal counts as >=, so start ge=1) */
+        int ge=1;
         for (int i=BN_WORDS*2-1;i>=0;i--) {
             if (rem[i]>mod[i]) { ge=1; break; }
             if (rem[i]<mod[i]) { ge=0; break; }

@@ -166,16 +166,21 @@ def main():
         # transcript for CV = ch+sh+EE+Cert
         t_cv=hashlib.sha256(transcript+ee+certmsg).digest()
         sig=rsa_key.sign(b"\x20"*64+b"TLS 1.3, server CertificateVerify\x00"+t_cv,
-                         padding.PKCS1v15(),hashes.SHA256())
-        cv=hsmsg(15,bytes.fromhex("0804")+sig)
+                         padding.PSS(mgf=padding.MGF1(hashes.SHA256()),salt_length=32),
+                         hashes.SHA256())
+        cv=hsmsg(15,bytes.fromhex("0804")+len(sig).to_bytes(2,"big")+sig)
         t_fin=hashlib.sha256(transcript+ee+certmsg+cv).digest()
-        finkey=EL(s_hs_key,b"finished",b"",32)
+        # RFC 8446 4.4.4: finished_key = HKDF-Expand-Label(s_hs traffic secret,
+        # "finished", "", 32) -- NOT the s_hs AEAD key.
+        finkey=EL(s_hs,b"finished",b"",32)
         verify=hmac.new(finkey,t_fin,hashlib.sha256).digest()
         fin=hsmsg(20,verify)
         # transcript full
         full=transcript+ee+certmsg+cv+fin
         # send ServerHello plaintext
         write_frame(p,bytes([22,3,1])+len(sh).to_bytes(2,"big")+sh)
+        # RFC 8446 D.4 middlebox compatibility: plaintext ChangeCipherSpec
+        write_frame(p,bytes([20,3,3,0,1,1]))
         # send encrypted handshake records (one per message, seq increments)
         seq=0
         for m in (ee,certmsg,cv,fin):

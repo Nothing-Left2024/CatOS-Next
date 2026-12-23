@@ -18,6 +18,8 @@
 #define TLS_REC_MAX 16384
 
 typedef struct {
+    uint8_t  c_hs_secret[32]; /* client_handshake_traffic_secret (RFC 8446) */
+    uint8_t  s_hs_secret[32]; /* server_handshake_traffic_secret */
     uint8_t  c_hs_key[32];    /* client handshake traffic key */
     uint8_t  s_hs_key[32];    /* server handshake traffic key */
     uint8_t  c_hs_iv[12], s_hs_iv[12];

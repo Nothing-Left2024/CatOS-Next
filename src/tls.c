@@ -6,7 +6,6 @@
 
 #ifdef CRYPTO_HOST_TEST
 #include <string.h>
-#include <stdio.h>
 #define cmemcpy memcpy
 #define cmemset memset
 #else
@@ -68,6 +67,8 @@ void tls_key_schedule(const uint8_t ecdhe[32], const uint8_t th[32],
     uint8_t c_hs[32], s_hs[32];
     tls_derive_secret(hs_secret, "c hs traffic", th, c_hs);
     tls_derive_secret(hs_secret, "s hs traffic", th, s_hs);
+    cmemcpy(keys->c_hs_secret, c_hs, 32);
+    cmemcpy(keys->s_hs_secret, s_hs, 32);
     tls_hkdf_expand_label(c_hs, "key", 0, 0, keys->c_hs_key, 32);
     tls_hkdf_expand_label(s_hs, "key", 0, 0, keys->s_hs_key, 32);
     tls_hkdf_expand_label(c_hs, "iv", 0, 0, keys->c_hs_iv, 12);
@@ -207,21 +208,34 @@ static void tr_get(transcript_t *t, uint8_t out[32]){
 
 int tls_recv_record(tls_io_t *io, tls_keys_t *keys, int server_to_client,
                     uint8_t *buf, int max, int *inner_type) {
-    uint8_t hdr[5];
-    if (io_read_exact(io,hdr,5,10000)<0) return TLS_ERR_TIMEOUT;
-    int rlen=(hdr[3]<<8)|hdr[4];
-    if (rlen<1 || rlen>TLS_REC_MAX+17) return TLS_ERR;
-    static uint8_t rec[TLS_REC_MAX+22];
-    cmemcpy(rec,hdr,5);
-    if (io_read_exact(io,rec+5,rlen,10000)<0) return TLS_ERR_TIMEOUT;
-    return tls_open_record(keys,server_to_client,rec,5+rlen,buf,max,inner_type);
+    for (;;) {
+        uint8_t hdr[5];
+        if (io_read_exact(io,hdr,5,10000)<0) return TLS_ERR_TIMEOUT;
+        /* TLS 1.3 middlebox compatibility mode (RFC 8446 D.4): a plaintext
+         * ChangeCipherSpec (type 20, len 1, body 0x01) may be interleaved
+         * right after ServerHello.  Skip it: it does not belong to the
+         * handshake transcript and does not advance record sequence numbers. */
+        if (hdr[0] == 20) {
+            int clen = (hdr[3]<<8)|hdr[4];
+            if (clen < 1 || clen > 64) return TLS_ERR;
+            static uint8_t ccs[64];
+            if (io_read_exact(io,ccs,clen,10000)<0) return TLS_ERR_TIMEOUT;
+            continue;
+        }
+        int rlen=(hdr[3]<<8)|hdr[4];
+        if (rlen<1 || rlen>TLS_REC_MAX+17) return TLS_ERR;
+        static uint8_t rec[TLS_REC_MAX+22];
+        cmemcpy(rec,hdr,5);
+        if (io_read_exact(io,rec+5,rlen,10000)<0) return TLS_ERR_TIMEOUT;
+        return tls_open_record(keys,server_to_client,rec,5+rlen,buf,max,inner_type);
+    }
 }
 
 int tls_handshake(tls_io_t *io, const char *server_name,
                   tls_keys_t *keys, x509_cert_t *peer_cert) {
-    static uint8_t ch[512], hs[512], rec[600], sh[512], msg[8192], cert_der[4096];
+    static uint8_t ch[512], hs[512], rec[600], sh[512], msg[TLS_REC_MAX+32], cert_der[8192];
     static uint8_t tmp[256], sni[220], list[224], ks[38], sa[6], pm[2];
-    static uint8_t finmsg[40], frec[TLS_REC_MAX+32];
+    static uint8_t finmsg[40], frec[TLS_REC_MAX+32], cv_msg[160];
     uint8_t sv[3], sg[4], client_random[32], priv[32], pub[32];
     crypto_rng_bytes(client_random,32);
     crypto_rng_bytes(priv,32);
@@ -294,7 +308,10 @@ int tls_handshake(tls_io_t *io, const char *server_name,
     uint8_t th[32]; tr_get(&tr,th);
     tls_key_schedule(ecdhe,th,keys);
 
-    int cert_len=0, sfinlen=0;
+    int cert_len=0, cv_len=0, sfin_len=0;
+    uint16_t cv_alg=0;
+    uint8_t th_cv[32], th_sfin[32], sfin_verify[32];
+    static uint8_t cv_sig[512];
     for (;;) {
         int ml=tls_recv_record(io,keys,1,msg,sizeof(msg),&it);
         if (ml<0) return ml;
@@ -305,7 +322,7 @@ int tls_handshake(tls_io_t *io, const char *server_name,
             int mlen=(msg[off+1]<<16)|(msg[off+2]<<8)|msg[off+3];
             if (off+4+mlen>ml) break;
             const uint8_t *mb=msg+off+4;
-            if (mtype==0x0b && mlen>=7) {
+            if (mtype==0x0b && mlen>=7) {          /* Certificate */
                 int cp=4;
                 int tot=(mb[1]<<16)|(mb[2]<<8)|mb[3];
                 int e=cp+tot;
@@ -315,31 +332,75 @@ int tls_handshake(tls_io_t *io, const char *server_name,
                         cmemcpy(cert_der,mb+cp,cl); cert_len=cl;
                     }
                 }
+            } else if (mtype==0x0f && mlen>=4) {   /* CertificateVerify */
+                tr_get(&tr,th_cv);   /* transcript through Certificate */
+                cv_alg=(uint16_t)((mb[0]<<8)|mb[1]);
+                int sl=(mb[2]<<8)|mb[3];
+                if (sl>0 && sl<=(int)sizeof(cv_sig) && 4+sl<=mlen) {
+                    cmemcpy(cv_sig,mb+4,sl); cv_len=sl;
+                }
+            } else if (mtype==0x14 && mlen>=32) {  /* server Finished */
+                tr_get(&tr,th_sfin); /* transcript through CertificateVerify */
+                cmemcpy(sfin_verify,mb,32); sfin_len=mlen;
             }
             tr_add(&tr,msg+off,4+mlen);
             off+=4+mlen;
-            if (mtype==0x14) { sfinlen=mlen; goto hs_done; }
+            if (mtype==0x14) goto hs_done;
         }
     }
 hs_done:
-    if (!cert_len||!sfinlen) return TLS_ERR;
+    if (!cert_len||!cv_len||!sfin_len) return TLS_ERR;
     x509_cert_t cert;
     if (x509_parse(cert_der,cert_len,&cert)<0) return TLS_ERR_CERT;
     /* T5: enforce hostname (SAN/CN) and validity window. */
     if (server_name && x509_verify_host(&cert,server_name)<0) return TLS_ERR_CERT;
     if (x509_check_validity(&cert,rtc_epoch())<0) return TLS_ERR_CERT;
 
-    tr_get(&tr,th);
-    tls_application_secrets(keys,th);
-    if (peer_cert) cmemcpy(peer_cert,&cert,sizeof(cert));
+    /* RFC 8446 4.4.3: verify CertificateVerify signature over
+     * 64*0x20 || "TLS 1.3, server CertificateVerify" || 0x00 || th_cv. */
+    {
+        static uint8_t cv_content[64+33+1+32];
+        cmemset(cv_content,0x20,64);
+        const char *ctx="TLS 1.3, server CertificateVerify";
+        int cl=0; while(ctx[cl]){cv_content[64+cl]=(uint8_t)ctx[cl];cl++;}
+        cv_content[64+cl]=0;
+        cmemcpy(cv_content+64+cl+1,th_cv,32);
+        int clen=64+cl+1+32;
+        int ok=-1;
+        if (cv_alg==0x0804)   /* rsa_pss_rsae_sha256 */
+            ok=rsa_verify_pss_sha256(cert.n,cert.nlen,cv_sig,(uint32_t)cv_len,
+                                     cv_content,(uint32_t)clen);
+        else if (cv_alg==0x0401) { /* rsa_pkcs1_sha256 (legacy servers) */
+            uint8_t dig[32]; sha256(cv_content,(uint32_t)clen,dig);
+            ok=rsa_verify_pkcs1v15(cert.n,cert.nlen,cv_sig,(uint32_t)cv_len,dig,32,0);
+        }
+        if (ok<0) return TLS_ERR_CERT;
+    }
 
-    uint8_t fin_secret[32], verify[32];
-    tls_hkdf_expand_label(keys->c_hs_key,"finished",0,0,fin_secret,32);
-    uint8_t th_full[32]; tr_get(&tr,th_full);
+    /* RFC 8446 4.4.4: verify server Finished MAC = HMAC(finished_key, th_sfin)
+     * where finished_key = HKDF-Expand-Label(s_hs_secret, "finished", "", 32). */
+    {
+        uint8_t sfin_key[32], expect[32];
+        tls_hkdf_expand_label(keys->s_hs_secret,"finished",0,0,sfin_key,32);
+        hmac_sha256(sfin_key,32,th_sfin,32,expect);
+        for (int i=0;i<32;i++) if (expect[i]!=sfin_verify[i]) return TLS_ERR_VERIFY;
+    }
+
+    /* Client Finished: HMAC over transcript through server Finished. */
+    uint8_t fin_secret[32], verify[32], th_full[32];
+    tls_hkdf_expand_label(keys->c_hs_secret,"finished",0,0,fin_secret,32);
+    tr_get(&tr,th_full);
     hmac_sha256(fin_secret,32,th_full,32,verify);
     hs_hdr(finmsg,0x14,32); cmemcpy(finmsg+4,verify,32);
-    int fn=tls_seal_record(keys,0,finmsg+4,32,0x14,frec,sizeof(frec));
+    /* The full handshake message (4-byte header + 32-byte verify_data) is the
+     * record plaintext; AEAD appends inner content type 22 (handshake). */
+    int fn=tls_seal_record(keys,0,finmsg,36,22,frec,sizeof(frec));
     if (fn<0) return TLS_ERR;
     if (io->send(io->ud,frec,fn)<0) return TLS_ERR;
+
+    /* RFC 8446 7.1: application traffic secrets use the transcript hash
+     * through server Finished (th_full), NOT including client Finished. */
+    tls_application_secrets(keys,th_full);
+    if (peer_cert) cmemcpy(peer_cert,&cert,sizeof(cert));
     return TLS_OK;
 }
