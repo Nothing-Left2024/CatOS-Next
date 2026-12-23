@@ -41,6 +41,7 @@
 #include "time.h"
 #include "idt.h"
 #include "ioapic.h"
+#include "longmode.h"
 
 /* ---------- tiny libc ---------- */
 static void dbg(const char *s) {
@@ -126,6 +127,7 @@ static const help_cmd_t help_cmds[] = {
     { "usb",             "USB controllers, mass-storage drives, rescan", 1 },
     { "hwinfo",          "CPU, RAM, SATA ports, PCI, NIC (alias: hw)",  1 },
     { "cpu",             "CPUs detected, per-CPU ticks and IPI counts",  1 },
+    { "lmtest",          "x86-64 long mode probe + 32<->64 round-trip",  1 },
     { "smptest",         "N2 AP job / timer / IPI / TLB shootdown test", 1 },
     { "memtest",         "allocator self test",                         1 },
     { "pagesweep",       "map/unmap every page frame once",             1 },
@@ -522,6 +524,21 @@ static void cmd_cpu(void) {
         vga_write("            AP worker (LAPIC timer + job queue)\n");
     }
     vga_write("scheduler    : BSP runs ring-3; APs run per-CPU jobs/timers\n");
+}
+
+/* Long-mode foundation check (ELF64 / QQ Linux compatibility layer).
+ * Probes CPUID.LM and runs a 32->64->32-bit round-trip through PAE pages. */
+static void cmd_lmtest(void) {
+    vga_write("lmtest: long mode ");
+    if (!lm_supported()) {
+        vga_write("NOT supported by this CPU\n");
+        return;
+    }
+    vga_write("supported, running 64-bit round-trip...\n");
+    int rc = lm_selftest();
+    vga_write("lmtest: ");
+    if (rc == 0) vga_write("LM64_OK (entered long mode and returned safely)\n");
+    else         vga_write("LM64_FAIL (round-trip failed)\n");
 }
 
 /* N2 acceptance: run a kernel job on an AP while the BSP waits, prove both
@@ -3516,6 +3533,7 @@ int shell_exec_line(const char *line, int nested) {
         }
         else if (!strcmp_(cmd, "mount"))      { if (*arg) cmd_partmount(arg); else cmd_mount(); }
         else if (!strcmp_(cmd, "cpu"))        cmd_cpu();
+        else if (!strcmp_(cmd, "lmtest"))     cmd_lmtest();
         else if (!strcmp_(cmd, "smptest"))    cmd_smptest();
         else if (!strcmp_(cmd, "memtest"))    cmd_memtest();
         else if (!strcmp_(cmd, "pagesweep"))  cmd_pagesweep();

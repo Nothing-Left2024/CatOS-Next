@@ -35,7 +35,7 @@ typedef struct {
     uint16_t iomap_base;
 } __attribute__((packed)) tss_t;
 
-static gdt_ent_t gdt[6];
+static gdt_ent_t gdt[8];
 static gdtr_t    gdtr;
 static tss_t     tss;
 
@@ -67,6 +67,13 @@ void gdt_init(void) {
     tss.esp0 = 0;                                   /* set per task */
     tss.iomap_base = (uint16_t)sizeof(tss);
     set_entry(5, (uint32_t)&tss, sizeof(tss) - 1, 0x89, 0x00);
+
+    /* Long-mode descriptors (used only by the ELF64 / QQ compatibility
+     * layer; the resident kernel stays 32-bit protected mode).
+     *   0x30 = 64-bit code: access 0x9A (P|DPL0|S|code|R), gran 0x20 (L=1).
+     *   0x38 = 64-bit data: access 0x92, gran 0x00 (base/limit ignored). */
+    set_entry(6, 0, 0, 0x9A, 0x20);
+    set_entry(7, 0, 0, 0x92, 0x00);
 
     gdtr.limit = (uint16_t)(sizeof(gdt) - 1);
     gdtr.base  = (uint32_t)&gdt[0];

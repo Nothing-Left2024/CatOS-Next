@@ -36,8 +36,8 @@ for _c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ':
 
 
 def stop():
-    subprocess.run(['taskkill', '/F', '/IM', 'qemu-system-i386.exe'],
-                   capture_output=True)
+    for img in ('qemu-system-i386.exe', 'qemu-system-x86_64.exe'):
+        subprocess.run(['taskkill', '/F', '/IM', img], capture_output=True)
     time.sleep(1)
 
 
@@ -56,8 +56,9 @@ def _disk_args():
 
 def start():
     extra = os.environ.get('QRUN_EXTRA', '').split()
+    qemu = os.environ.get('QRUN_QEMU') or QEMU
     if os.environ.get('QRUN_ISO'):
-        args = [QEMU, '-m', os.environ.get('QRUN_MEM', '256'),
+        args = [qemu, '-m', os.environ.get('QRUN_MEM', '256'),
                 '-display', 'none',
                 '-serial', 'file:' + SERIAL,
                 '-monitor', 'tcp:127.0.0.1:4444,server,nowait',
@@ -67,7 +68,7 @@ def start():
         subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          creationflags=DETACHED, close_fds=True)
         return
-    args = [QEMU, '-kernel', os.path.join(ROOT, 'build', 'kernel.bin'),
+    args = [qemu, '-kernel', os.path.join(ROOT, 'build', 'kernel.bin'),
             '-m', os.environ.get('QRUN_MEM', '256'), '-display', 'none',
             '-serial', 'file:' + SERIAL,
             '-monitor', 'tcp:127.0.0.1:4444,server,nowait',

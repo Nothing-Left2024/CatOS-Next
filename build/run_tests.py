@@ -13,6 +13,7 @@ Scenarios:
     gui    - CDE launches into graphics mode and returns to text shell
     elf    - static i386 ELF32 via the Linux ABI int 0x80
     sata   - AHCI/SATA disk: detect, format, 8 KiB write, reboot persistence
+    longmode - CPUID.LM + 32->64->32 round-trip (needs qemu-system-x86_64)
 
 Usage:
     python build/run_tests.py                # all scenarios
@@ -32,7 +33,8 @@ os.environ['QRUN_ISO'] = '1'  # force the El Torito path, like a real machine
 import qrun                                        # noqa: E402
 from testlib import Results, fail_fast              # noqa: E402
 
-ALL = ('boot', 'shell', 'fat', 'net', 'gui', 'elf', 'sata')
+ALL = ('boot', 'shell', 'fat', 'net', 'gui', 'elf', 'sata', 'longmode')
+QEMU64 = r'F:\Tools\qemu\qemu-system-x86_64.exe'
 
 
 # ---------------------------------------------------------------- helpers
@@ -290,6 +292,40 @@ def s_sata(q, r):
         # it back to zeros, so no delete is needed.
 
 
+def s_longmode(q, r):
+    # qemu-system-i386's TCG masks CPUID.80000001.EDX.LM, so long mode can
+    # only be exercised with qemu-system-x86_64 (still a 32-bit guest).
+    old = {
+        k: os.environ.get(k)
+        for k in ('QRUN_QEMU', 'QRUN_NO_DISK', 'QRUN_DRIVE', 'QRUN_EXTRA')
+    }
+    try:
+        if not os.path.isfile(QEMU64):
+            r.check('qemu-system-x86_64 present', False, QEMU64)
+            return
+        os.environ['QRUN_QEMU'] = QEMU64
+        os.environ.pop('QRUN_DRIVE', None)
+        os.environ.pop('QRUN_EXTRA', None)
+        os.environ['QRUN_NO_DISK'] = '1'
+        if not fresh_boot():
+            r.check('longmode scenario boot', False)
+            return
+        scr = cmd(q, 'lmtest', 3.0)
+        r.contains(scr, 'long mode supported', 'CPUID reports LM support')
+        r.contains(scr, 'LM64_OK', '32->64->32 round-trip succeeded')
+        r.check('64-bit stub reached COM1', 'LM64_OK' in serial_text(),
+                str(serial_text()[-120:]))
+        r.check('long mode left no faults', not faults(serial_text()),
+                str(faults(serial_text())[:3]))
+        r.check('shell survived round-trip', is_prompt(scr), scr[-160:])
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 SCENARIOS = {
     'boot': s_boot,
     'shell': s_shell,
@@ -298,6 +334,7 @@ SCENARIOS = {
     'gui': s_gui,
     'elf': s_elf,
     'sata': s_sata,
+    'longmode': s_longmode,
 }
 
 
