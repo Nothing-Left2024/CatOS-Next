@@ -37,10 +37,11 @@
 #define STAT_ERR   0x01
 
 /* A real IDE drive answers IDENTIFY within a few hundred status polls; the
- * old 4,000,000 made four empty slots burn ~5.7 s under QEMU and over a
+ * old 4,000,000 made floating/empty slots burn ~5.7 s under QEMU and over a
  * minute under VMware (each inb is a VM-exit there), which looks like a boot
- * hang at 62%.  400,000 is still >100x the worst-case real-device latency. */
-#define WAIT_MAX    400000u
+ * hang at 62%.  1,000,000 is still far above worst-case real-device latency
+ * while floating buses are skipped instantly by the 0xFF check below. */
+#define WAIT_MAX    1000000u
 
 /* selected slot (filled by ata_identify) */
 static uint16_t g_base = 0x1F0;   /* data register */
@@ -88,11 +89,13 @@ static void ata_select(uint32_t lba) {
  * Returns 0 + *sectors on success. */
 static int ata_try_identify(uint16_t base, uint16_t ctrl,
                             uint8_t dev, uint32_t *sectors) {
-    /* Fast absent-device check: a floating IDE bus reads 0xFF, a disabled
-     * channel reads 0x00.  Without this, probing empty slots on VMware
-     * (where every inb is a VM-exit) burns seconds per slot. */
+    /* Fast absent-device check: a floating IDE bus reads 0xFF (all status
+     * bits set, an impossible combination for a real controller).  Do NOT
+     * treat 0x00 as absent: VMware's virtual IDE controller reports 0x00
+     * before a device is selected even when a disk is attached, which used
+     * to make every disk invisible ("no disk detected"). */
     uint8_t st0 = inb(base + 7);
-    if (st0 == 0xFFu || st0 == 0x00u) return -1;
+    if (st0 == 0xFFu) return -1;
     if (wait_ready_local(base) != 0) return -1;
 
     outb(base + 6, dev);                    /* select device (no LBA bit) */

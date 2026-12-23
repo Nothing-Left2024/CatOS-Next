@@ -11,9 +11,11 @@ Scenarios:
     fat    - write / read / copy / move / remove on the FAT32 volume
     net    - NIC probe + IP configuration
     gui    - CDE launches into graphics mode and returns to text shell
+    elf    - static i386 ELF32 via the Linux ABI int 0x80
+    sata   - AHCI/SATA disk: detect, format, 8 KiB write, reboot persistence
 
 Usage:
-    python build/run_tests.py                # all five
+    python build/run_tests.py                # all scenarios
     python build/run_tests.py boot shell     # selected
     python build/run_tests.py --list
 """
@@ -30,7 +32,7 @@ os.environ['QRUN_ISO'] = '1'  # force the El Torito path, like a real machine
 import qrun                                        # noqa: E402
 from testlib import Results, fail_fast              # noqa: E402
 
-ALL = ('boot', 'shell', 'fat', 'net', 'gui', 'elf')
+ALL = ('boot', 'shell', 'fat', 'net', 'gui', 'elf', 'sata')
 
 
 # ---------------------------------------------------------------- helpers
@@ -218,6 +220,76 @@ def s_elf(q, r):
             os.environ['QRUN_NO_DISK'] = old
 
 
+def s_sata(q, r):
+    # AHCI/SATA controller + disk: the only mass-storage path QEMU's default
+    # machine does not exercise (VMware attaches its virtual disk via AHCI).
+    # Give QEMU an ich9-ahci controller with a fresh blank raw disk, then
+    # verify detection, FAT32 format, an 8 KiB DMA write/read-back, and that
+    # the data survives a cold reboot (i.e. real writes, not cached in RAM).
+    saved = {k: os.environ.get(k) for k in ('QRUN_DRIVE', 'QRUN_EXTRA', 'QRUN_NO_DISK')}
+    img = os.path.join(HERE, 'sata_test.img')
+    disk_path = img.replace('\\', '/')
+    try:
+        with open(img, 'wb') as fh:
+            fh.truncate(64 * 1024 * 1024)
+        os.environ['QRUN_DRIVE'] = (
+            '-drive id=hd0,file=%s,format=raw,if=none '
+            '-device ide-hd,drive=hd0,bus=ahci.0' % disk_path)
+        os.environ['QRUN_EXTRA'] = '-device ich9-ahci,id=ahci'
+        os.environ.pop('QRUN_NO_DISK', None)
+
+        if not fresh_boot():
+            r.check('sata scenario boot', False)
+            return
+        ser = serial_text()
+        r.check('AHCI controller brought up', 'progif=' in ser and '[ahci]' in ser,
+                str([l for l in ser.splitlines() if '[ahci]' in l][:3]))
+        r.check('SATA disk identified via AHCI',
+                'QEMU HARDDISK' in ser and '[blk] ahci' in ser,
+                str([l for l in ser.splitlines() if '[ahci]' in l or '[blk]' in l][:3]))
+        scr = cmd(q, 'disk', 2.0)
+        r.contains(scr, 'ahci', 'disk lists the AHCI backend')
+        r.contains(scr, 'QEMU HARDDISK', 'disk lists the SATA model')
+
+        # format asks "Proceed? (y/n)" even with --no-resource; answer it.
+        cmd(q, 'format hd0 --no-resource', 7.0)
+        scr = cmd(q, 'y', 12.0)
+        r.contains(scr, 'FAT32 volume formatted', 'SATA disk formatted to FAT32')
+        scr = cmd(q, 'disk 0', 2.0)
+        r.contains(scr, 'mounted volume', 'SATA FAT32 volume mounted')
+
+        scr = cmd(q, 'run /bin/bigwrite.ce', 3.0)
+        r.contains(scr, 'bigwrite: wrote 8192', '8 KiB DMA write on SATA')
+        r.contains(scr, 'OK', '8 KiB read-back verified on SATA')
+        cmd(q, 'touch /sataok.txt', 1.5)
+        scr = cmd(q, 'ls', 2.0)
+        ents = dir_entries(scr)
+        r.check('file created on SATA disk',
+                'sataok.txt' in ents and 'bigfile.dat' in ents, str(ents))
+        r.check('SATA I/O left no faults', not faults(serial_text()),
+                str(faults(serial_text())[:3]))
+
+        # Cold reboot: the mounted volume and its files must still be there.
+        if not fresh_boot():
+            r.check('sata reboot after format', False)
+            return
+        cmd(q, 'disk 0', 2.0)
+        scr = cmd(q, 'ls', 2.0)
+        ents = dir_entries(scr)
+        r.check('SATA data survives reboot',
+                'sataok.txt' in ents and 'bigfile.dat' in ents, str(ents))
+        r.check('SATA reboot clean', not faults(serial_text()),
+                str(faults(serial_text())[:3]))
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        # Leave the (gitignored) blank image in place; the next run truncates
+        # it back to zeros, so no delete is needed.
+
+
 SCENARIOS = {
     'boot': s_boot,
     'shell': s_shell,
@@ -225,6 +297,7 @@ SCENARIOS = {
     'net': s_net,
     'gui': s_gui,
     'elf': s_elf,
+    'sata': s_sata,
 }
 
 
