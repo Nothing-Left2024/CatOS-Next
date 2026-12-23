@@ -13,7 +13,8 @@ Scenarios:
     gui    - CDE launches into graphics mode and returns to text shell
     elf    - static i386 ELF32 via the Linux ABI int 0x80
     sata   - AHCI/SATA disk: detect, format, 8 KiB write, reboot persistence
-    longmode - CPUID.LM + 32->64->32 round-trip (needs qemu-system-x86_64)
+    longmode - CPUID.LM + 32->64->32 round-trip + 64-bit ring-3 syscall
+               (needs qemu-system-x86_64)
 
 Usage:
     python build/run_tests.py                # all scenarios
@@ -314,6 +315,11 @@ def s_longmode(q, r):
         r.contains(scr, 'long mode supported', 'CPUID reports LM support')
         r.contains(scr, 'LM64_OK', '32->64->32 round-trip succeeded')
         r.check('64-bit stub reached COM1', 'LM64_OK' in serial_text(),
+                str(serial_text()[-120:]))
+        scr = cmd(q, 'lm64test', 3.0)
+        r.contains(scr, 'LM64_USER_OK (64-bit user syscall round-trip)',
+                   '64-bit ring-3 syscall write/exit + return to 32-bit kernel')
+        r.check('64-bit user message reached COM1', 'LM64_USER_OK' in serial_text(),
                 str(serial_text()[-120:]))
         r.check('long mode left no faults', not faults(serial_text()),
                 str(faults(serial_text())[:3]))
