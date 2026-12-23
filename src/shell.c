@@ -43,6 +43,7 @@
 #include "ioapic.h"
 #include "longmode.h"
 #include "lm64.h"
+#include "elf64.h"
 
 /* ---------- tiny libc ---------- */
 static void dbg(const char *s) {
@@ -130,6 +131,7 @@ static const help_cmd_t help_cmds[] = {
     { "cpu",             "CPUs detected, per-CPU ticks and IPI counts",  1 },
     { "lmtest",          "x86-64 long mode probe + 32<->64 round-trip",  1 },
     { "lm64test",        "64-bit ring-3 user mode + syscall write/exit", 1 },
+    { "run64",           "run a static x86-64 ELF64 in 64-bit ring-3",   1 },
     { "smptest",         "N2 AP job / timer / IPI / TLB shootdown test", 1 },
     { "memtest",         "allocator self test",                         1 },
     { "pagesweep",       "map/unmap every page frame once",             1 },
@@ -541,6 +543,20 @@ static void cmd_lmtest(void) {
     vga_write("lmtest: ");
     if (rc == 0) vga_write("LM64_OK (entered long mode and returned safely)\n");
     else         vga_write("LM64_FAIL (round-trip failed)\n");
+}
+
+/* Run a static x86-64 ELF64 executable via the 64-bit ring-3 bridge. */
+static void cmd_run64(const char *arg) {
+    if (!*arg) { vga_write("usage: run64 <path.elf>\n"); return; }
+    if (!lm_supported()) { vga_write("run64: long mode NOT supported by this CPU\n"); return; }
+    int rc = elf64_run(arg);
+    if (rc == 0) { vga_write("run64: done (exit 0)\n"); return; }
+    vga_write("run64: failed (rc=");
+    char b[12]; int i = 0, v = -rc;
+    if (v == 0) b[i++] = '0';
+    while (v > 0 && i < 10) { b[i++] = (char)('0' + v % 10); v /= 10; }
+    for (int j = i - 1; j >= 0; j--) vga_putc(b[j]);
+    vga_write(")\n");
 }
 
 /* 64-bit ring-3 user program with syscall write/exit trap & return. */
@@ -3551,6 +3567,7 @@ int shell_exec_line(const char *line, int nested) {
         else if (!strcmp_(cmd, "cpu"))        cmd_cpu();
         else if (!strcmp_(cmd, "lmtest"))     cmd_lmtest();
         else if (!strcmp_(cmd, "lm64test"))   cmd_lm64test();
+        else if (!strcmp_(cmd, "run64"))      cmd_run64(arg);
         else if (!strcmp_(cmd, "smptest"))    cmd_smptest();
         else if (!strcmp_(cmd, "memtest"))    cmd_memtest();
         else if (!strcmp_(cmd, "pagesweep"))  cmd_pagesweep();

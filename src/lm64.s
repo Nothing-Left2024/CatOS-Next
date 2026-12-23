@@ -1,16 +1,26 @@
-/* lm64.s - 64-bit user-mode execution with syscall trap / return.
+/* lm64.s - re-entrant 64-bit user-mode execution with syscall bridge.
  *
- * Complements longmode.s (which proves a 32->64->32 round-trip).  Here the
- * CPU enters IA-32e with a 4-level PML4 identity map and transitions into a
- * 64-bit ring-3 user code segment (0x43); user code executes `syscall`, which
- * traps via IA32_LSTAR into a 64-bit ring-0 stub.  The stub services write()
- * to COM1 and iretq's back to ring 3, and on exit() returns to the 32-bit
- * kernel by lretq to a compatibility-mode teardown stub.
+ * Architecture (all identity-mapped in the low 1 GiB):
+ *   1. _lm64_run() enters IA-32e from 32-bit protected mode and uses iretq
+ *      to start a 64-bit ring-3 user program (CS=0x43, SS=0x4B).
+ *   2. A user `syscall` traps via IA32_LSTAR into _lm64_syscall (ring-0,
+ *      64-bit).  It saves the full syscall frame into the C-visible struct
+ *      lm64_regs, switches to the 32-bit kernel stack, and lretq's back to
+ *      32-bit compatibility mode (_lm64_sc32).
+ *   3. _lm64_sc32 calls the C function lm64_syscall_handle(), which services
+ *      the Linux x86-64 syscall using the full kernel API.  Return 0 -> the
+ *      CPU re-enters IA-32e and iretq's back to ring-3 to continue; return
+ *      nonzero -> teardown returns to the original 32-bit C caller.
  *
- * Calling convention: int lm64_run(uint32_t pml4_phys,
- *                                  uint32_t user_entry, uint32_t user_rsp)
- *   returns 0 on success (user exit() reached), -1 if long mode unsupported.
- * All addresses are identity-mapped (virtual == physical) for the low 1 GiB.
+ * Every syscall is therefore a 32 -> 64 -> 32 -> 64 round-trip.  This is
+ * slower than a pure 64-bit handler but keeps the resident 32-bit kernel and
+ * its entire driver/FS/MM stack reusable from C with zero duplication.
+ *
+ * int lm64_run(uint32_t pml4_phys, uint32_t user_entry, uint32_t user_rsp)
+ *   returns 0 when the user program exits, -1 if long mode is unsupported.
+ *
+ * MinGW pe-i386 .code64 NOTE: cross-section symbol references must use
+ * leaq sym(%rip), %reg (DISP32 relocation); never absolute movq $sym.
  */
 
 .section .text
@@ -24,13 +34,15 @@ _lm64_run:
     pushl %esi
     pushl %edi
 
-    /* Save the 32-bit CR0/CR3 and ESP; reused by the syscall stub's kernel
-     * stack and by the compatibility-mode teardown. */
+    /* _lm64_saved_esp points at the saved %edi; the syscall bridge switches
+     * to this stack and _lm64_done32 unwinds these exact four pushes. */
     movl  %esp, _lm64_saved_esp
     movl  %cr0, %eax
     movl  %eax, _lm_saved_cr0
     movl  %cr3, %eax
     movl  %eax, _lm_saved_cr3
+    movl  8(%ebp), %eax
+    movl  %eax, _lm64_pml4_phys
     movl  12(%ebp), %eax
     movl  %eax, _lm64_uentry
     movl  16(%ebp), %eax
@@ -38,14 +50,14 @@ _lm64_run:
 
     cli
 
-    /* Program the syscall MSRs (writable in protected mode).
-     *   STAR[47:32] = 0x30 -> syscall loads CS = 0x30 (64-bit kernel code)
-     *   LSTAR       = _lm64_syscall (64-bit ring-0 handler)
+    /* Program syscall MSRs (writable in protected mode).
+     *   STAR[47:32] = 0x30 -> syscall loads CS=0x30 (64-bit kernel code)
+     *   LSTAR       = _lm64_syscall
      *   SFMASK      = 0x200 -> clear IF on syscall entry */
     movl  $0xC0000081, %ecx
     rdmsr
-    andl  $0x0000FFFF, %eax         /* keep STAR[31:0] (syscall/sysret compat) */
-    orl   $0x00300000, %eax         /* STAR[47:32] = 0x0030 */
+    andl  $0x0000FFFF, %eax
+    orl   $0x00300000, %eax
     wrmsr
     movl  $0xC0000082, %ecx
     movl  $_lm64_syscall, %eax
@@ -56,7 +68,9 @@ _lm64_run:
     xorl  %edx, %edx
     wrmsr
 
-    /* Enter IA-32e (same ordering as longmode.s). */
+    /* Enter IA-32e (Intel SDM 9.8.1).  CR0.WP must be cleared while on the
+     * PAE identity map so supervisor writes that update accessed/dirty bits
+     * do not #PF before a 64-bit IDT exists. */
     movl  %cr0, %eax
     andl  $0x7FFEFFFF, %eax        /* CR0.PG = 0, CR0.WP = 0 */
     movl  %eax, %cr0
@@ -68,7 +82,7 @@ _lm64_run:
     movl  %eax, _lm64_saved_efer
     orl   $0x101, %eax             /* EFER.LME | EFER.SCE (enable syscall) */
     wrmsr
-    movl  8(%ebp), %eax            /* pml4_phys */
+    movl  _lm64_pml4_phys, %eax
     movl  %eax, %cr3
     movl  %cr0, %eax
     orl   $0x80000000, %eax        /* CR0.PG = 1 */
@@ -80,14 +94,14 @@ _lm64_run:
 .code64
 .global _lm64_kentry
 _lm64_kentry:
-    /* Build a 64-bit iretq frame to enter 64-bit user mode (CS=0x43, SS=0x4B).
-     * RSP here is still the 32-bit kernel stack, which is below 2 MiB and
-     * mapped by the PML4 identity map, so pushing works fine. */
     leaq  _lm64_ursp(%rip), %rax
     movq  (%rax), %rax             /* RSP = user_rsp */
     pushq $0x4B                    /* SS: 64-bit user data, DPL=3 */
     pushq %rax                     /* RSP */
-    pushq $0x00000202u             /* RFLAGS: IF=1 */
+    /* Keep IF=0 for the whole long-mode episode: the resident IDT is 32-bit,
+     * so a hardware interrupt while in 64-bit mode would use an invalid gate
+     * and #GP.  _lm64_done32 re-enables interrupts on return to 32-bit. */
+    pushq $0x00000002u             /* RFLAGS: IF=0 */
     pushq $0x43                    /* CS: 64-bit user code, DPL=3 */
     leaq  _lm64_uentry(%rip), %rax
     movq  (%rax), %rax             /* RIP = user_entry */
@@ -97,62 +111,77 @@ _lm64_kentry:
 /* ---- 64-bit syscall handler (entered with user RSP) --------------- */
 .global _lm64_syscall
 _lm64_syscall:
-    /* syscall does NOT switch stacks: RSP is still the user stack.  Save the
-     * return context (RCX = next RIP, R11 = RFLAGS, RSP = user RSP). */
-    leaq  _lm64_uret(%rip), %r10
-    movq  %rcx, (%r10)
-    leaq  _lm64_urflags(%rip), %r10
-    movq  %r11, (%r10)
-    leaq  _lm64_ursp(%rip), %r10
-    movq  %rsp, (%r10)
-    /* Switch to the saved 32-bit kernel stack (zero-extends to RSP). */
+    /* Save the complete Linux x86-64 syscall frame into lm64_regs (C struct:
+     * rax@0 rdi@8 rsi@16 rdx@24 r10@32 r8@40 r9@48 rcx@56 r11@64 rsp@72).
+     * Only rcx and r11 are clobberable by syscall; spill rcx/r11/r10 on the
+     * user stack first so r11 can hold &lm64_regs without losing anything. */
+    pushq %r10                     /* arg4 */
+    pushq %r11                     /* return RFLAGS */
+    pushq %rcx                     /* return RIP */
+    leaq  _lm64_regs(%rip), %r11   /* r11 = &lm64_regs */
+    leaq  24(%rsp), %rcx           /* original user RSP (before 3 pushes) */
+    movq  %rcx, 72(%r11)
+    movq  %rax, 0(%r11)
+    movq  %rdi, 8(%r11)
+    movq  %rsi, 16(%r11)
+    movq  %rdx, 24(%r11)
+    movq  %r8,  40(%r11)
+    movq  %r9,  48(%r11)
+    popq  %rcx                     /* return RIP */
+    movq  %rcx, 56(%r11)
+    popq  %rcx                     /* return RFLAGS */
+    movq  %rcx, 64(%r11)
+    popq  %rcx                     /* arg4 (original r10) */
+    movq  %rcx, 32(%r11)
+
+    /* Switch to the saved 32-bit kernel stack. */
     leaq  _lm64_saved_esp(%rip), %r10
     movl  (%r10), %esp
 
-    cmpq  $1, %rax                 /* write(fd=1, buf=rsi, len=rdx) */
-    je    .L64_write
-    cmpq  $60, %rax                /* exit(status=rdi) */
-    je    .L64_exit
-    /* Unknown syscall: fall through to exit. */
-
-.L64_exit:
-    cli
-    /* lretq to the 32-bit compatibility teardown (same trick as longmode.s). */
+    /* lretq to the 32-bit compatibility-mode C dispatch trampoline. */
     pushq $0x08
-    leaq  _lm64_done32(%rip), %rax
+    leaq  _lm64_sc32(%rip), %rax
     pushq %rax
     lretq
 
-.L64_write:
-    /* Emit rdx bytes from rsi to COM1 (ignore fd; only fd 1 is used). */
-    movq  %rsi, %r8
-    movq  %rdx, %r9
-.L64_wloop:
-    testq %r9, %r9
-    jz    .L64_wdone
-.L64_wwait:
-    movw  $0x3FD, %dx
-    inb   %dx, %al
-    testb $0x20, %al
-    jz    .L64_wwait
-    movb  (%r8), %al
-    movw  $0x3F8, %dx
-    outb  %al, %dx
-    incq  %r8
-    decq  %r9
-    jmp   .L64_wloop
-.L64_wdone:
-    /* Return to ring 3 via iretq, using the saved user context. */
-    leaq  _lm64_ursp(%rip), %rax
-    movq  (%rax), %rax
+/* ---- 32-bit compatibility mode: call C syscall dispatcher --------- */
+.code32
+.global _lm64_sc32
+_lm64_sc32:
+    call  _lm64_syscall_handle
+    testl %eax, %eax
+    jnz   _lm64_done32             /* nonzero => user exited, tear down */
+
+    /* Re-enter IA-32e and resume ring-3 at the saved RIP/RFLAGS/RSP. */
+    movl  %cr0, %eax
+    andl  $0x7FFEFFFF, %eax        /* CR0.PG = 0, CR0.WP = 0 */
+    movl  %eax, %cr0
+    movl  %cr4, %eax
+    orl   $0x20, %eax              /* CR4.PAE */
+    movl  %eax, %cr4
+    movl  $0xC0000080, %ecx
+    rdmsr
+    orl   $0x101, %eax             /* EFER.LME | EFER.SCE */
+    wrmsr
+    movl  _lm64_pml4_phys, %eax
+    movl  %eax, %cr3
+    movl  %cr0, %eax
+    orl   $0x80000000, %eax        /* CR0.PG = 1 */
+    movl  %eax, %cr0
+    ljmp  $0x30, $_lm64_reentry64
+
+/* ---- 64-bit ring-0: return to ring-3 after C dispatch ------------- */
+.code64
+.global _lm64_reentry64
+_lm64_reentry64:
+    leaq  _lm64_regs(%rip), %r10
+    movq  72(%r10), %rax           /* user RSP */
     pushq $0x4B
     pushq %rax
-    leaq  _lm64_urflags(%rip), %rax
-    movq  (%rax), %rax
+    movq  64(%r10), %rax           /* user RFLAGS */
     pushq %rax
     pushq $0x43
-    leaq  _lm64_uret(%rip), %rax
-    movq  (%rax), %rax
+    movq  56(%r10), %rax           /* user RIP */
     pushq %rax
     iretq
 
@@ -160,7 +189,7 @@ _lm64_syscall:
 .code32
 .global _lm64_done32
 _lm64_done32:
-    /* Tear down IA-32e exactly as longmode.s:_lm_back32, restoring CR0.WP. */
+    /* Tear down IA-32e, restoring CR0.WP/CR3/EFER exactly. */
     movl  %cr0, %eax
     andl  $0x7FFFFFFF, %eax        /* CR0.PG = 0 */
     movl  %eax, %cr0
@@ -168,7 +197,7 @@ _lm64_done32:
     andl  $~0x20, %eax             /* CR4.PAE = 0 */
     movl  %eax, %cr4
     movl  $0xC0000080, %ecx
-    movl  _lm64_saved_efer, %eax   /* restore EFER (clears LME and SCE) */
+    movl  _lm64_saved_efer, %eax
     xorl  %edx, %edx
     wrmsr
     movl  _lm_saved_cr3, %eax
@@ -186,14 +215,12 @@ _lm64_done32:
 
 .section .bss
 .global _lm64_saved_esp
-_lm64_saved_esp: .long 0
+_lm64_saved_esp:   .quad 0
 .global _lm64_saved_efer
-_lm64_saved_efer: .long 0
+_lm64_saved_efer:  .quad 0
+.global _lm64_pml4_phys
+_lm64_pml4_phys:   .quad 0
 .global _lm64_uentry
-_lm64_uentry:    .quad 0
+_lm64_uentry:      .quad 0
 .global _lm64_ursp
-_lm64_ursp:      .quad 0
-.global _lm64_uret
-_lm64_uret:      .quad 0
-.global _lm64_urflags
-_lm64_urflags:   .quad 0
+_lm64_ursp:        .quad 0
