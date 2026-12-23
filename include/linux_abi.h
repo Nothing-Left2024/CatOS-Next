@@ -74,7 +74,20 @@
 #define __NR_stat              106
 #define __NR_fstat             108
 #define __NR_lseek             19
+#define __NR_mprotect          125
+#define __NR_access            33
+#define __NR_chdir             12
+#define __NR_getcwd            183
+#define __NR_fcntl             55
 #endif
+
+/* mmap(2) protection and flags (i386 Linux) */
+#define LINUX_PROT_READ   0x1
+#define LINUX_PROT_WRITE  0x2
+#define LINUX_PROT_EXEC   0x4
+#define LINUX_MAP_PRIVATE 0x02
+#define LINUX_MAP_FIXED   0x10
+#define LINUX_MAP_ANON    0x20
 
 /* open(2) flags (i386 Linux) */
 #define LINUX_O_ACCMODE  0x003

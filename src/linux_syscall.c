@@ -16,6 +16,7 @@
 #include "fs.h"
 #include "fat.h"
 #include "vfs.h"
+#include "vma.h"
 
 /* copy a user-space arg block into a local array (user window is mapped) */
 static void ls_args(uint32_t *up, uint32_t *out) {
@@ -340,6 +341,66 @@ static int ls_socketcall(uint32_t *a) {
     return n;
 }
 
+/* ---------------- L3: memory / path / misc syscalls ---------------- */
+
+/* mmap2(addr, len, prot, flags, fd, pgoffset): anonymous private mappings
+ * go to the high 1 GiB VMA window.  vma_mmap returns 0 on failure. */
+static int ls_mmap2(uint32_t *a) {
+    uint32_t addr = a[0], len = a[1], prot = a[2], flags = a[3];
+    /* MAP_ANONYMOUS (0x20) required; file-backed mmap not supported yet. */
+    if (!(flags & LINUX_MAP_ANON)) return -LINUX_ENOTSUP;
+    int vflags = VMA_MAP_ANON;
+    if (flags & LINUX_MAP_FIXED) vflags |= VMA_MAP_FIXED;
+    int owner = proc_mem_owner(proc_current_pid());
+    uint32_t r = vma_mmap(owner, addr, len, (int)prot & 7, vflags);
+    return r ? (int)r : -LINUX_ENOMEM;
+}
+
+static int ls_munmap(uint32_t *a) {
+    int owner = proc_mem_owner(proc_current_pid());
+    return vma_munmap(owner, a[0], a[1]) == 0 ? 0 : -LINUX_EINVAL;
+}
+
+static int ls_mprotect(uint32_t *a) {
+    int owner = proc_mem_owner(proc_current_pid());
+    return vma_mprotect(owner, a[0], a[1], (int)a[2] & 7) == 0 ? 0 : -LINUX_EINVAL;
+}
+
+static int ls_access(uint32_t *a) {
+    const char *path = (const char *)(uintptr_t)a[0];
+    if (!path || !*path) return -LINUX_EFAULT;
+    uint32_t clus = 0, size = 0;
+    if (vfs_exists(path)) return 0;
+    if (fs_resolve_file(path, &clus, &size) == 0) return 0;
+    return -LINUX_ENOENT;
+}
+
+static int ls_chdir(uint32_t *a) {
+    const char *path = (const char *)(uintptr_t)a[0];
+    if (!path) return -LINUX_EFAULT;
+    return fs_chdir(path) == 0 ? 0 : -LINUX_ENOENT;
+}
+
+static int ls_getcwd(uint32_t *a) {
+    char *buf = (char *)(uintptr_t)a[0];
+    int size = (int)a[1];
+    if (!buf || size <= 0) return -LINUX_EFAULT;
+    char tmp[FS_PATH_MAX];
+    fs_pwd(tmp, (int)sizeof(tmp));
+    int n = 0; while (tmp[n] && n < size) n++;
+    if (n >= size) return -LINUX_EINVAL;
+    for (int i = 0; i <= n; i++) buf[i] = tmp[i];
+    return n + 1;   /* Linux getcwd includes the NUL */
+}
+
+static int ls_fcntl(uint32_t *a) {
+    int fd = (int)a[0], cmd = (int)a[1];
+    if (cmd == 1) return 0;   /* F_GETFD */
+    if (cmd == 2) return 0;   /* F_SETFD */
+    if (fd < 0 || fd >= LS_MAX_FD) return -LINUX_EBADF;
+    return -LINUX_EINVAL;
+}
+
 /* Core dispatcher.  Returns >=0 or -errno. */
 int linux_syscall(int nr, uint32_t *args) {
     uint32_t a[6];
@@ -359,6 +420,14 @@ int linux_syscall(int nr, uint32_t *args) {
         case __NR_stat:      return ls_stat(a);
         case __NR_fstat:     return ls_fstat(a);
         case __NR_getdents64:return ls_getdents64(a);
+        case __NR_mmap2:     return ls_mmap2(a);
+        case __NR_munmap:    return ls_munmap(a);
+        case __NR_mprotect:  return ls_mprotect(a);
+        case __NR_access:    return ls_access(a);
+        case __NR_chdir:     return ls_chdir(a);
+        case __NR_getcwd:    return ls_getcwd(a);
+        case __NR_fcntl:     return ls_fcntl(a);
+        case __NR_wait4:     return proc_wait((int)a[0]);
         case __NR_gettimeofday: return ls_gettimeofday(a);
         case __NR_time:      return ls_time(a);
         case __NR_uname:     return ls_uname(a);
@@ -376,6 +445,13 @@ frame_t *linux_syscall_gate(int nr, uint32_t *up, frame_t *f) {
     if (nr == __NR_exit || nr == __NR_exit_group) {
         uint32_t code = up ? up[0] : 0;
         return proc_exit_current(f, (int)(code & 0xFF));
+    }
+    if (nr == __NR_fork || nr == __NR_vfork) {
+        /* fork creates a second frame (child eax=0); parent continues here
+         * with eax=child pid.  Same gate-level handling as CE fork. */
+        int child = proc_fork(f);
+        f->eax = (uint32_t)child;
+        return f;
     }
     f->eax = (uint32_t)linux_syscall(nr, up);
     return f;

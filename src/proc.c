@@ -1395,6 +1395,18 @@ int proc_spawn_elf(const char *path, int argc, char **argv) {
         esp -= 4; if (user_write(p->pd, esp, &ac, 4) != 0) goto fail;       /* argc */
         p->user_esp = esp;
     }
+    /* Reserve the ELF image's VA range as an occupied VMA so later mmap2()
+     * calls never hand out anonymous pages overlapping our own code/data.
+     * (Without this, vma_mmap starts at 0x40000000 -- the same base the ELF
+     * was rebased to -- and mprotect/munmap corrupt the running image.) */
+    {
+        uint32_t span = max_va - min_va;
+        span = (span + 0xFFFu) & ~0xFFFu;
+        vma_reset(slot);
+        vma_mmap(slot, USER_HIGH_BASE, span,
+                 VMA_PROT_READ | VMA_PROT_WRITE | VMA_PROT_EXEC,
+                 VMA_MAP_ANON | VMA_MAP_FIXED);
+    }
     uint32_t entry = USER_HIGH_BASE + (eh->e_entry - min_va);
     kfree(img);
     p->user_entry = entry;

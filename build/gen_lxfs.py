@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """gen_lxfs.py - emit a static i386 ELF32 Linux-ABI test binary exercising L3
-file syscalls: open/read/write/close/stat/getdents64/lseek.
+file/memory/path syscalls: open/read/write/close/stat/getdents64/mmap2/mprotect/munmap/getcwd/access.
 
 Uses nasm -f bin (position-independent: call/pop base, all data via [ebp+rel])
 wrapped in a minimal ET_EXEC/EM_386 ELF32 header.  The kernel loader rebases
@@ -103,6 +103,59 @@ base:
     mov ebx, [ebp + fd - base]
     int 0x80
 
+    ; ---- mmap2(0, 4096, RW, PRIVATE|ANON, -1, 0) -> 192 ----
+    ; ebp is our PIC base AND mmap2's 6th arg, so save/restore around int80.
+    push ebp
+    mov eax, 192
+    xor ebx, ebx            ; addr=0
+    mov ecx, 4096           ; len
+    mov edx, 3              ; PROT_READ|WRITE
+    mov esi, 0x22           ; MAP_PRIVATE|MAP_ANONYMOUS
+    mov edi, -1             ; fd
+    xor ebp, ebp            ; pgoffset=0
+    int 0x80
+    pop ebp
+    mov [ebp + mmaddr - base], eax
+    cmp eax, 0x40000000
+    jb fail_hex
+
+    ; ---- mprotect(mmaddr, 4096, PROT_READ) -> 125 ----
+    mov eax, 125
+    mov ebx, [ebp + mmaddr - base]
+    mov ecx, 4096
+    mov edx, 1
+    int 0x80
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jnz fail_hex
+
+    ; ---- munmap(mmaddr, 4096) -> 91 ----
+    mov eax, 91
+    mov ebx, [ebp + mmaddr - base]
+    mov ecx, 4096
+    int 0x80
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jnz fail_hex
+
+    ; ---- getcwd(buf, 128) -> 183 ----
+    mov eax, 183
+    lea ebx, [ebp + cwdbuf - base]
+    mov ecx, 128
+    int 0x80
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jle fail_hex
+
+    ; ---- access("/etc/startmenu", F_OK) -> 33 ----
+    mov eax, 33
+    lea ebx, [ebp + path - base]
+    xor ecx, ecx
+    int 0x80
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jnz fail_hex
+
     mov eax, 4
     mov ebx, 1
     lea ecx, [ebp + s_ok - base]
@@ -168,6 +221,8 @@ hexdig:   db "0123456789ABCDEF"
 hexchr:   db 0
 nl:       db 10
 rc:       dd 0
+mmaddr:   dd 0
+cwdbuf:   times 128 db 0
 fd:       dd 0
 dfd:      dd 0
 nread:    dd 0
