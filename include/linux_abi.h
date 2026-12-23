@@ -71,7 +71,19 @@
 #define __NR_vfork             190
 #define __NR_exit_group        252
 #define __NR_socketcall        102
+#define __NR_stat              106
+#define __NR_fstat             108
+#define __NR_lseek             19
 #endif
+
+/* open(2) flags (i386 Linux) */
+#define LINUX_O_ACCMODE  0x003
+#define LINUX_O_RDONLY   0x000
+#define LINUX_O_WRONLY   0x001
+#define LINUX_O_RDWR     0x002
+#define LINUX_O_CREAT    0x040
+#define LINUX_O_TRUNC    0x200
+#define LINUX_O_APPEND   0x400
 
 /* Linux errno values (negative return convention). */
 #define LINUX_ENOSYS   38
@@ -85,6 +97,9 @@
 #define LINUX_EAGAIN   11
 #define LINUX_EINTR     4
 #define LINUX_ENOTSUP  95
+#define LINUX_EISDIR   21
+#define LINUX_ESPIPE   29
+#define LINUX_EIO      5
 
 /* A syscall takes six 32-bit args; Linux uses -errno on failure. */
 typedef struct {

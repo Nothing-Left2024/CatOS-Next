@@ -206,6 +206,10 @@ def s_elf(q, r):
         cmd(q, 'echo WARM', 1.5)
         scr = cmd(q, 'run /bin/lxhello.elf', 4.0)
         r.contains(scr, 'HELLO_LINUX_ABI_ELF', 'ELF32 Linux ABI program ran')
+        scr2 = cmd(q, 'run /bin/lxtest_file.elf', 5.0)
+        r.contains(scr2, 'L3_STAT_OK', 'L3 stat() syscall works')
+        r.contains(scr2, 'L3_DENTS_OK', 'L3 getdents64() syscall works')
+        r.contains(scr2, 'L3_FILE_OK', 'L3 open/read/write/close syscalls work')
     finally:
         if old is None:
             os.environ.pop('QRUN_NO_DISK', None)

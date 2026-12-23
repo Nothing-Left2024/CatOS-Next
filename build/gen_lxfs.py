@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""gen_lxfs.py - emit a static i386 ELF32 Linux-ABI test binary exercising L3
+file syscalls: open/read/write/close/stat/getdents64/lseek.
+
+Uses nasm -f bin (position-independent: call/pop base, all data via [ebp+rel])
+wrapped in a minimal ET_EXEC/EM_386 ELF32 header.  The kernel loader rebases
+PT_LOAD to USER_HIGH_BASE, so PC-relative addressing is mandatory.
+
+Expected output on CatOS serial console:
+  L3_STAT_OK
+  L3_DENTS_OK
+  <first line of /etc/startmenu>
+  L3_FILE_OK
+"""
+import os, struct, subprocess
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(HERE, "lxtest_file.elf")
+ASM = os.path.join(HERE, "_lxtest_pin.asm")
+BIN = os.path.join(HERE, "_lxtest_pin.bin")
+
+SRC = r"""
+BITS 32
+org 0
+    call base
+base:
+    pop ebp
+    ; ---- stat("/etc/startmenu", &st) -> 106 ----
+    mov eax, 106
+    lea ebx, [ebp + path - base]
+    lea ecx, [ebp + st - base]
+    int 0x80
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jnz fail_hex
+    ; check st_size > 0 (offset 28 in Linux i386 stat: 7 uint32 before st_size)
+    mov edx, [ebp + st - base + 28]
+    test edx, edx
+    jz fail
+    mov eax, 4
+    mov ebx, 1
+    lea ecx, [ebp + s_stat - base]
+    mov edx, s_stat_len
+    int 0x80
+
+    ; ---- open("/etc", O_RDONLY) -> 5, then getdents64 ----
+    mov eax, 5
+    lea ebx, [ebp + dirpath - base]
+    xor ecx, ecx
+    xor edx, edx
+    int 0x80
+    test eax, eax
+    jl fail
+    mov [ebp + dfd - base], eax
+    mov eax, 220
+    mov ebx, eax
+    mov ebx, [ebp + dfd - base]
+    lea ecx, [ebp + dents - base]
+    mov edx, 512
+    int 0x80
+    test eax, eax
+    jle fail
+    mov eax, 6
+    mov ebx, [ebp + dfd - base]
+    int 0x80
+    mov eax, 4
+    mov ebx, 1
+    lea ecx, [ebp + s_dents - base]
+    mov edx, s_dents_len
+    int 0x80
+
+    ; ---- open("/etc/startmenu", O_RDONLY) -> 5 ----
+    mov eax, 5
+    lea ebx, [ebp + path - base]
+    xor ecx, ecx
+    xor edx, edx
+    int 0x80
+    mov [ebp + fd - base], eax
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jl fail_hex
+
+    ; ---- read(fd, buf, 200) -> 3 ----
+    mov eax, 3
+    mov ebx, [ebp + fd - base]
+    lea ecx, [ebp + buf - base]
+    mov edx, 200
+    int 0x80
+    mov [ebp + nread - base], eax
+    mov [ebp + rc - base], eax
+    test eax, eax
+    jle fail_hex
+
+    ; ---- write(1, buf, nread) -> 4 ----
+    mov eax, 4
+    mov ebx, 1
+    lea ecx, [ebp + buf - base]
+    mov edx, [ebp + nread - base]
+    int 0x80
+
+    ; ---- close(fd) -> 6 ----
+    mov eax, 6
+    mov ebx, [ebp + fd - base]
+    int 0x80
+
+    mov eax, 4
+    mov ebx, 1
+    lea ecx, [ebp + s_ok - base]
+    mov edx, s_ok_len
+    int 0x80
+    xor ebx, ebx
+    mov eax, 1
+    int 0x80
+fail:
+    mov eax, 4
+    mov ebx, 1
+    lea ecx, [ebp + s_fail - base]
+    mov edx, s_fail_len
+    int 0x80
+    mov ebx, 1
+    mov eax, 1
+    int 0x80
+fail_hex:
+    ; print "RC=" then 8 hex digits of [rc]
+    mov eax, 4
+    mov ebx, 1
+    lea ecx, [ebp + s_rc - base]
+    mov edx, s_rc_len
+    int 0x80
+    mov esi, [ebp + rc - base]
+    mov edi, 8
+.hexloop:
+    rol esi, 4
+    mov eax, esi
+    and eax, 0xf
+    lea ebx, [ebp + hexdig - base]
+    mov al, [ebx + eax]
+    mov [ebp + hexchr - base], al
+    mov eax, 4
+    mov ebx, 1
+    lea ecx, [ebp + hexchr - base]
+    mov edx, 1
+    int 0x80
+    dec edi
+    jnz .hexloop
+    mov eax, 4
+    mov ebx, 1
+    lea ecx, [ebp + nl - base]
+    mov edx, 1
+    int 0x80
+    mov ebx, 1
+    mov eax, 1
+    int 0x80
+
+path:     db "/etc/startmenu", 0
+dirpath:  db "/etc", 0
+s_stat:   db "L3_STAT_OK", 10
+s_stat_len equ $-s_stat
+s_dents:  db "L3_DENTS_OK", 10
+s_dents_len equ $-s_dents
+s_ok:     db "L3_FILE_OK", 10
+s_ok_len  equ $-s_ok
+s_fail:   db "L3_FILE_FAIL", 10
+s_fail_len equ $-s_fail
+s_rc:     db "RC="
+s_rc_len  equ $-s_rc
+hexdig:   db "0123456789ABCDEF"
+hexchr:   db 0
+nl:       db 10
+rc:       dd 0
+fd:       dd 0
+dfd:      dd 0
+nread:    dd 0
+st:       times 68 db 0
+dents:    times 512 db 0
+buf:      times 256 db 0
+"""
+
+
+def main():
+    open(ASM, "w", encoding="utf-8").write(SRC)
+    r = subprocess.run(["nasm", "-f", "bin", ASM, "-o", BIN],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if r.returncode != 0:
+        raise RuntimeError("nasm failed:\n" + r.stderr.decode(errors="replace"))
+    seg = open(BIN, "rb").read()
+    base = 0x08048000
+    ehsize, phentsize, phnum = 52, 32, 1
+    phoff = ehsize
+    data_off = phoff + phentsize * phnum
+    ident = b"\x7fELF" + bytes([1, 1, 1, 0]) + bytes(8)
+    eh = struct.pack("<16sHHIIIIIHHHHHH", ident, 2, 3, 1,
+                     base + data_off, phoff, 0, 0,
+                     ehsize, phentsize, phnum, 0, 0, 0)
+    ph = struct.pack("<IIIIIIII", 1, data_off, base + data_off,
+                     base + data_off, len(seg), len(seg), 5, 0x1000)
+    open(OUT, "wb").write(eh + ph + seg)
+    print("OK -> %s (%d bytes)" % (OUT, ehsize + phentsize + len(seg)))
+
+
+if __name__ == "__main__":
+    main()

@@ -19,6 +19,7 @@ FILES = [
     ("/bin/sysinfo.ce",  os.path.join(ROOT, "extapp", "bin", "sysinfo.ce")),
     ("/bin/syscall_probe.ce", os.path.join(ROOT, "extapp", "bin", "syscall_probe.ce")),
     ("/bin/lxhello.elf", os.path.join(ROOT, "build", "hello_linux.elf")),
+    ("/bin/lxtest_file.elf", os.path.join(ROOT, "build", "lxtest_file.elf")),
     ("/bin/demo.ce",     os.path.join(ROOT, "extapp", "bin", "demo.ce")),
     ("/bin/curl.ce",     os.path.join(ROOT, "extapp", "bin", "curl.ce")),
     ("/bin/netinfo.ce",  os.path.join(ROOT, "extapp", "bin", "netinfo.ce")),
@@ -94,8 +95,23 @@ def ensure_play_ce():
         sys.exit(1)
 
 
+def ensure_lxelf():
+    """Generate the static i386 Linux-ABI ELF test fixtures if absent."""
+    for script, out in (
+        ("build/gen_lxhello.py", "build/hello_linux.elf"),
+        ("build/gen_lxfs.py", "build/lxtest_file.elf"),
+    ):
+        if os.path.exists(os.path.join(ROOT, out)):
+            continue
+        rc = subprocess.call([sys.executable, os.path.join(ROOT, script)])
+        if rc != 0 or not os.path.exists(os.path.join(ROOT, out)):
+            print("ERROR: could not generate " + out, file=sys.stderr)
+            sys.exit(1)
+
+
 def main():
     ensure_play_ce()
+    ensure_lxelf()
     blobs = []
     for path, src in FILES:
         if not os.path.exists(src):

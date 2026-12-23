@@ -13,20 +13,56 @@
 #include "rtc.h"
 #include "net.h"
 #include "io.h"
+#include "fs.h"
+#include "fat.h"
+#include "vfs.h"
 
 /* copy a user-space arg block into a local array (user window is mapped) */
 static void ls_args(uint32_t *up, uint32_t *out) {
     for (int i = 0; i < 6; i++) out[i] = up ? up[i] : 0;
 }
 
-/* write(fd=1/2, buf, len): echo to the VGA console one byte at a time.
- * Other fds are not wired up yet (file writes go through the CE API). */
-static int ls_write(uint32_t *a) {
-    int fd = (int)a[0];
-    const char *buf = (const char *)(uintptr_t)a[1];
-    int len = (int)a[2];
-    if ((fd != 1 && fd != 2) || !buf || len < 0) return -LINUX_EBADF;
-    if (len > 65536) len = 65536;
+/* ---------------- L3: per-process file descriptor table ----------------
+ * fd 0/1/2 are stdio (stdin = EOF, stdout/stderr = VGA + COM1).
+ * fd >= 3 are files opened on the FAT32 volume.  We keep a small static
+ * table keyed by slot; files are read/written through fat_read_file /
+ * fat_write_file using a static scratch buffer (the kernel has no
+ * __chkstk_ms, so no large stack arrays). */
+#define LS_MAX_FD  8
+#define LS_FILE_BUF (128u * 1024u)
+typedef struct {
+    int      used;
+    uint32_t cluster;
+    uint32_t size;
+    uint32_t offset;
+    uint32_t flags;
+    int      is_dir;
+    char     path[FS_PATH_MAX];
+} ls_fd_t;
+static ls_fd_t ls_fds[LS_MAX_FD];
+static char ls_file_buf[LS_FILE_BUF + 1];
+
+static void ls_noop_foreach_cb(int is_dir, const char *name, uint32_t size, void *ud) {
+    (void)is_dir; (void)name; (void)size; (void)ud;
+}
+
+static int ls_fd_slot(int fd) {
+    if (fd < 3 || fd >= LS_MAX_FD) return -1;
+    int s = fd - 3;
+    return ls_fds[s].used ? s : -1;
+}
+static int ls_alloc_fd(void) {
+    for (int s = 0; s < LS_MAX_FD - 3; s++)
+        if (!ls_fds[s].used) {
+            for (int i = 0; i < (int)(sizeof(ls_fd_t) / 4); i++)
+                ((uint32_t *)&ls_fds[s])[i] = 0;
+            ls_fds[s].used = 1;
+            return s + 3;
+        }
+    return -1;
+}
+
+static void ls_console_write(const char *buf, int len) {
     for (int i = 0; i < len; i++) {
         vga_putc(buf[i]);
         /* Mirror to COM1 so headless/serial test harnesses see Linux-ABI
@@ -34,16 +70,214 @@ static int ls_write(uint32_t *a) {
         for (int w = 0; w < 10000; w++) if (inb(0x3F8 + 5) & 0x20) break;
         outb(0x3F8, (uint8_t)buf[i]);
     }
+}
+
+/* write(fd, buf, len): console for 1/2, file for fd>=3. */
+static int ls_write(uint32_t *a) {
+    int fd = (int)a[0];
+    const char *buf = (const char *)(uintptr_t)a[1];
+    int len = (int)a[2];
+    if (!buf || len < 0) return -LINUX_EFAULT;
+    if (len > 65536) len = 65536;
+    if (fd == 1 || fd == 2) { ls_console_write(buf, len); return len; }
+    int s = ls_fd_slot(fd);
+    if (s < 0) return -LINUX_EBADF;
+    ls_fd_t *f = &ls_fds[s];
+    if ((f->flags & LINUX_O_ACCMODE) == LINUX_O_RDONLY) return -LINUX_EBADF;
+    /* Read existing content, splice the write at offset (or append), write back. */
+    uint32_t old = 0;
+    if (f->size && f->size <= LS_FILE_BUF) {
+        if (fat_read_file(f->cluster, f->size, ls_file_buf) != 0) return -LINUX_EIO;
+        old = f->size;
+    }
+    uint32_t pos = (f->flags & LINUX_O_APPEND) ? old : f->offset;
+    if (pos > old) pos = old;
+    uint32_t need = pos + (uint32_t)len;
+    if (need > LS_FILE_BUF) return -LINUX_ENOMEM;
+    for (int i = 0; i < len; i++) ls_file_buf[pos + i] = buf[i];
+    if (fat_write_file(f->cluster, ls_file_buf, need) != 0) return -LINUX_EIO;
+    f->size = need;
+    f->offset = need;
     return len;
 }
 
-/* read(fd=0, buf, len): stub for S0; the terminal read path is added in S1
- * via the libc layer.  Return 0 (EOF) so callers never hang. */
+/* read(fd, buf, len): EOF for stdin, file bytes for fd>=3. */
 static int ls_read(uint32_t *a) {
     int fd = (int)a[0];
-    if (fd != 0) return -LINUX_EBADF;
+    char *buf = (char *)(uintptr_t)a[1];
+    int len = (int)a[2];
+    if (fd == 0) return 0;   /* stdin: EOF so callers never hang */
+    int s = ls_fd_slot(fd);
+    if (s < 0) return -LINUX_EBADF;
+    ls_fd_t *f = &ls_fds[s];
+    if ((f->flags & LINUX_O_ACCMODE) == LINUX_O_WRONLY) return -LINUX_EBADF;
+    if (!buf || len < 0) return -LINUX_EFAULT;
+    if (f->offset >= f->size) return 0;
+    uint32_t avail = f->size - f->offset;
+    uint32_t n = (uint32_t)len < avail ? (uint32_t)len : avail;
+    if (n > LS_FILE_BUF) n = LS_FILE_BUF;
+    if (fat_read_file(f->cluster, f->size, ls_file_buf) != 0) return -LINUX_EIO;
+    for (uint32_t i = 0; i < n; i++) buf[i] = ls_file_buf[f->offset + i];
+    f->offset += n;
+    return (int)n;
+}
+
+/* open(path, flags, mode): map onto the FAT32 volume. */
+static int ls_open(uint32_t *a) {
+    const char *path = (const char *)(uintptr_t)a[0];
+    uint32_t flags = a[1];
+    if (!path || !*path) return -LINUX_EFAULT;
+    char abs[FS_PATH_MAX];
+    int plen = 0;
+    while (path[plen] && plen < (int)sizeof(abs) - 1) { abs[plen] = path[plen]; plen++; }
+    abs[plen] = 0;
+    uint32_t clus = 0, size = 0;
+    int exist = (fs_resolve_file(abs, &clus, &size) == 0);
+    int is_dir = 0;
+    if (!exist) {
+        /* fs_resolve_file rejects directories; check if this is one. */
+        if (fs_foreach(abs, ls_noop_foreach_cb, 0) == 0) { is_dir = 1; exist = 1; }
+    }
+    if (!exist) {
+        if (!(flags & LINUX_O_CREAT)) return -LINUX_ENOENT;
+        if (fs_write_text(abs, "", 0) != 0) return -LINUX_EIO;
+        if (fs_resolve_file(abs, &clus, &size) != 0) return -LINUX_ENOENT;
+    }
+    int fd = ls_alloc_fd();
+    if (fd < 0) return -LINUX_ENOMEM;
+    ls_fd_t *f = &ls_fds[fd - 3];
+    f->is_dir = is_dir;
+    f->cluster = clus;
+    f->size = size;
+    f->offset = (flags & LINUX_O_APPEND) ? size : 0;
+    f->flags = flags;
+    int p = 0;
+    while (abs[p] && p < (int)sizeof(f->path) - 1) { f->path[p] = abs[p]; p++; }
+    f->path[p] = 0;
+    if ((flags & LINUX_O_TRUNC) && (flags & (LINUX_O_WRONLY | LINUX_O_RDWR))) {
+        if (fat_write_file(clus, "", 0) != 0) { f->used = 0; return -LINUX_EIO; }
+        f->size = 0; f->offset = 0;
+    }
+    return fd;
+}
+
+static int ls_close(uint32_t *a) {
+    int fd = (int)a[0];
+    int s = ls_fd_slot(fd);
+    if (s < 0) return -LINUX_EBADF;
+    ls_fds[s].used = 0;
     return 0;
 }
+
+static int ls_lseek(uint32_t *a) {
+    int fd = (int)a[0];
+    int off = (int)a[1];
+    int whence = (int)a[2];   /* 0=SET 1=CUR 2=END */
+    int s = ls_fd_slot(fd);
+    if (s < 0) return -LINUX_EBADF;
+    ls_fd_t *f = &ls_fds[s];
+    uint32_t base = 0;
+    if (whence == 1) base = f->offset;
+    else if (whence == 2) base = f->size;
+    else if (whence != 0) return -LINUX_EINVAL;
+    int64_t np = (int64_t)base + off;
+    if (np < 0) return -LINUX_EINVAL;
+    f->offset = (uint32_t)np;
+    return (int)f->offset;
+}
+
+/* Linux i386 stat struct (68 bytes) */
+typedef struct {
+    uint32_t st_dev, st_ino, st_mode, st_nlink, st_uid, st_gid, st_rdev;
+    uint32_t st_size, st_blksize, st_blocks, st_atime, st_mtime, st_ctime;
+} ls_stat_t;
+
+static void ls_stat_fill(ls_stat_t *st, uint32_t size, int is_dir) {
+    for (int i = 0; i < (int)(sizeof(*st) / 4); i++) ((uint32_t *)st)[i] = 0;
+    st->st_mode = is_dir ? 0x41ED : 0x81A4;  /* S_IFDIR|0755 / S_IFREG|0644 */
+    st->st_nlink = is_dir ? 2 : 1;
+    st->st_size = size;
+    st->st_blksize = 512;
+    st->st_blocks = (size + 511) / 512;
+    st->st_mtime = st->st_atime = st->st_ctime = rtc_epoch();
+}
+
+static int ls_stat(uint32_t *a) {
+    const char *path = (const char *)(uintptr_t)a[0];
+    ls_stat_t *st = (ls_stat_t *)(uintptr_t)a[1];
+    if (!path || !st) return -LINUX_EFAULT;
+    uint32_t clus = 0, size = 0;
+    if (fs_resolve_file(path, &clus, &size) != 0) {
+        /* vfs_stat handles the /cd ISO mount */
+        int is_dir = 0;
+        if (vfs_stat(path, &size, &is_dir) != 0) return -LINUX_ENOENT;
+        ls_stat_fill(st, size, is_dir);
+        return 0;
+    }
+    int is_dir = (fs_foreach(path, ls_noop_foreach_cb, 0) == 0);
+    ls_stat_fill(st, size, is_dir);
+    return 0;
+}
+
+static int ls_fstat(uint32_t *a) {
+    int fd = (int)a[0];
+    ls_stat_t *st = (ls_stat_t *)(uintptr_t)a[1];
+    if (!st) return -LINUX_EFAULT;
+    if (fd == 0 || fd == 1 || fd == 2) {
+        ls_stat_fill(st, 0, 0);   /* character device-ish stdio */
+        st->st_mode = 0x21A4;     /* S_IFCHR|0644 */
+        return 0;
+    }
+    int s = ls_fd_slot(fd);
+    if (s < 0) return -LINUX_EBADF;
+    ls_stat_fill(st, ls_fds[s].size, 0);
+    return 0;
+}
+
+/* getdents64(fd, dirp, count): emit Linux dirent64 records for a directory.
+ * We resolve the directory from the fd's path (fd must be opened on a dir). */
+struct linux_dirent64 {
+    uint64_t d_ino;
+    int64_t  d_off;
+    uint16_t d_reclen;
+    uint8_t  d_type;
+    uint8_t  d_name[];
+};
+typedef struct {
+    uint8_t *out;
+    int max, used, skip;
+} ls_dents_ctx_t;
+static void ls_dents_cb(int is_dir, const char *name, uint32_t size, void *ud) {
+    (void)size;
+    ls_dents_ctx_t *c = (ls_dents_ctx_t *)ud;
+    int nlen = 0; while (name[nlen] && nlen < 200) nlen++;
+    int reclen = (int)(sizeof(struct linux_dirent64) + nlen + 2);
+    reclen = (reclen + 7) & ~7;
+    if (c->used + reclen > c->max) return;
+    if (c->skip > 0) { c->skip--; return; }
+    uint8_t *p = c->out + c->used;
+    for (int i = 0; i < reclen; i++) p[i] = 0;
+    struct linux_dirent64 *d = (struct linux_dirent64 *)p;
+    d->d_ino = 1;
+    d->d_off = c->used + reclen;
+    d->d_reclen = (uint16_t)reclen;
+    d->d_type = is_dir ? 4 : 8;   /* DT_DIR / DT_REG */
+    for (int i = 0; i < nlen; i++) d->d_name[i] = name[i];
+    c->used += reclen;
+}
+static int ls_getdents64(uint32_t *a) {
+    int fd = (int)a[0];
+    uint8_t *buf = (uint8_t *)(uintptr_t)a[1];
+    int count = (int)a[2];
+    int s = ls_fd_slot(fd);
+    if (s < 0 || !ls_fds[s].is_dir || !buf || count <= 0) return -LINUX_EINVAL;
+    ls_dents_ctx_t c = { buf, count, 0, (int)ls_fds[s].offset };
+    if (fs_foreach(ls_fds[s].path, ls_dents_cb, &c) != 0) return -LINUX_ENOENT;
+    ls_fds[s].offset = (uint32_t)c.skip;
+    return c.used;
+}
+
+
 
 /* gettimeofday/time: wall-clock epoch seconds from the CMOS RTC (S2), plus
  * a 100 Hz PIT tick fraction for microseconds. */
@@ -119,6 +353,12 @@ int linux_syscall(int nr, uint32_t *args) {
         case __NR_getegid:   return 0;
         case __NR_write:     return ls_write(a);
         case __NR_read:      return ls_read(a);
+        case __NR_open:      return ls_open(a);
+        case __NR_close:     return ls_close(a);
+        case __NR_lseek:     return ls_lseek(a);
+        case __NR_stat:      return ls_stat(a);
+        case __NR_fstat:     return ls_fstat(a);
+        case __NR_getdents64:return ls_getdents64(a);
         case __NR_gettimeofday: return ls_gettimeofday(a);
         case __NR_time:      return ls_time(a);
         case __NR_uname:     return ls_uname(a);
