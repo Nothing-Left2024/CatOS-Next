@@ -58,6 +58,9 @@ lm64_regs_t lm64_regs;
 #define NR64_BRK             12
 #define NR64_RT_SIGACTION    13
 #define NR64_RT_SIGPROCMASK  14
+#define NR64_IOCTL           16
+#define NR64_READV           19
+#define NR64_WRITEV          20
 #define NR64_ACCESS          21
 #define NR64_DUP             32
 #define NR64_DUP2            33
@@ -65,6 +68,11 @@ lm64_regs_t lm64_regs;
 #define NR64_EXIT            60
 #define NR64_UNAME           63
 #define NR64_FCNTL           72
+#define NR64_GETUID          102
+#define NR64_GETGID          104
+#define NR64_GETEUID         107
+#define NR64_GETEGID         108
+#define NR64_GETPPID         110
 #define NR64_GETCWD          79
 #define NR64_CHDIR           80
 #define NR64_MKDIR           83
@@ -82,6 +90,8 @@ lm64_regs_t lm64_regs;
 #define NR64_SET_ROBUST_LIST 273
 #define NR64_PRLIMIT64       302
 #define NR64_GETRANDOM       318
+#define NR64_OPENAT          257
+#define NR64_RSEQ            334
 
 static void lm64_com1_write(const char *buf, uint32_t len) {
     for (uint32_t i = 0; i < len; i++) {
@@ -196,12 +206,60 @@ int lm64_syscall_handle(void) {
     case NR64_GETTID:
         lm64_regs.rax = 1;
         return 0;
+    case NR64_GETPPID:
+    case NR64_GETUID:
+    case NR64_GETEUID:
+    case NR64_GETGID:
+    case NR64_GETEGID:
+        lm64_regs.rax = 0;
+        return 0;
     case NR64_SET_TID_ADDRESS:
         lm64_regs.rax = 1;
         return 0;
     case NR64_SET_ROBUST_LIST:
     case NR64_ARCH_PRCTL:
+    case NR64_PRLIMIT64:
         lm64_regs.rax = 0;
+        return 0;
+    case NR64_RT_SIGACTION:
+    case NR64_RT_SIGPROCMASK:
+        /* No signal delivery in this single-process bridge; accept the
+         * glibc startup registration and clear any old sigset. */
+        if (nr == NR64_RT_SIGPROCMASK) {
+            uint64_t *oldset = (uint64_t *)(uintptr_t)lm64_regs.rdx;
+            if (oldset) *oldset = 0;
+        }
+        lm64_regs.rax = 0;
+        return 0;
+    case NR64_IOCTL:
+        lm64_regs.rax = (uint64_t)-25;  /* -ENOTTY for stdio */
+        return 0;
+    case NR64_READV:
+    case NR64_WRITEV: {
+        /* iovec is { void *base; size_t len; } (16 bytes) on x86-64. */
+        typedef struct { uint64_t base, len; } lm64_iov_t;
+        lm64_iov_t *iov = (lm64_iov_t *)(uintptr_t)lm64_regs.rsi;
+        uint32_t cnt = (uint32_t)lm64_regs.rdx;
+        if (!iov || cnt > 16) { lm64_regs.rax = (uint64_t)-14; return 0; }
+        int64_t total = 0;
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint32_t sa[3] = { (uint32_t)a[0], (uint32_t)iov[i].base,
+                               (uint32_t)iov[i].len };
+            int r = linux_syscall(nr == NR64_WRITEV ? __NR_write : __NR_read, sa);
+            if (r < 0) { lm64_regs.rax = (uint64_t)(int64_t)r; return 0; }
+            total += r;
+        }
+        lm64_regs.rax = (uint64_t)total;
+        return 0;
+    }
+    case NR64_OPENAT:
+        /* openat(dirfd, path, flags, mode); AT_FDCWD=-100 => open(path,...) */
+        if ((int64_t)lm64_regs.rdi != -100 &&
+            ((const char *)(uintptr_t)lm64_regs.rsi)[0] != '/') {
+            lm64_regs.rax = (uint64_t)-9;  /* -EBADF: no dirfd support */
+            return 0;
+        }
+        lm64_regs.rax = (uint64_t)(int64_t)linux_syscall(__NR_open, a + 1);
         return 0;
     case NR64_FUTEX:
         lm64_regs.rax = 0;              /* single-threaded: no wait needed */

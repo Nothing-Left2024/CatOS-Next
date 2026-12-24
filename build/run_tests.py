@@ -334,8 +334,20 @@ def s_longmode(q, r):
                    '64-bit brk/mmap heap 64-bit load/store round-trip')
         r.contains(scr, 'X64_STAT_TIME_OK',
                    '64-bit fstat/clock_gettime/getrandom ABI')
+        r.contains(scr, 'X64_GLIBC_ABI_OK',
+                   'glibc startup ABI: sigaction/sigprocmask/openat/writev/auxv')
         r.check('gcc ELF64 output reached COM1', 'GCC_X64_ELF64_OK' in serial_text(),
                 str(serial_text()[-120:]))
+        scr = cmd(q, 'run64 /bin/lxpie64.elf', 3.0)
+        r.contains(scr, 'PIE64_RELOC_OK',
+                   'ET_DYN PIE + R_X86_64_RELATIVE dynamic relocation')
+        r.contains(scr, 'run64: done (exit 0)', 'PIE exited cleanly')
+        scr = cmd(q, 'run64 /bin/lxgccpie64.elf', 3.0)
+        r.contains(scr, 'GCC_PIE_RELOC_OK',
+                   'gcc-compiled PIE absolute pointer R_X86_64_RELATIVE')
+        scr = cmd(q, 'run64 /bin/lxfile64.elf', 3.0)
+        r.contains(scr, 'X64_FILE_IO_OK',
+                   '64-bit openat/write/lseek/read/close/unlink FAT32 round-trip')
         r.check('long mode left no faults', not faults(serial_text()),
                 str(faults(serial_text())[:3]))
         r.check('shell survived round-trip', is_prompt(scr), scr[-160:])
